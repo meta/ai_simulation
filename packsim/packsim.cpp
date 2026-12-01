@@ -39,6 +39,7 @@
 #include "packsim/util/json-lines-event-sink.h" // @oss-enable
 // @oss-disable
 // @oss-disable
+// @oss-disable
 // clang-format on
 #include "packsim/util/file-io.h"
 #include "packsim/util/packsim-logger.h"
@@ -331,6 +332,20 @@ int main(int argc, char* argv[]) {
     const packsim::ProfileTraceWriteOptions profileTraceOptions{
         .defaultDirectory = defaultProfileDirectory(), .runId = runId};
 
+    // Logs where the trace is. A build with a blob store first uploads it,
+    // unless the config turns the upload off or the run is in a test
+    // environment, and logs the links that open it.
+    const auto publishProfileTrace =
+        [&](packsim::thrift::ProfileTraceResult& trace) {
+          // @oss-disable
+              // @oss-disable
+            // @oss-disable
+                // @oss-disable
+          // @oss-disable
+          // @oss-disable
+          XLOGF(INFO, "Kineto trace: {}", *trace.localPath()); // @oss-enable
+        };
+
     // A failing run still writes the trace: its events up to the stop are
     // recorded, and a failure is where a trace helps most.
     try {
@@ -345,7 +360,9 @@ int main(int argc, char* argv[]) {
     } catch (const std::exception&) {
       // The trace must not replace the run's own error.
       try {
-        sim.writeProfileTrace(profileTraceOptions);
+        if (auto trace = sim.writeProfileTrace(profileTraceOptions)) {
+          publishProfileTrace(*trace);
+        }
       } catch (const std::exception& e) {
         XLOGF(
             WARN,
@@ -357,6 +374,9 @@ int main(int argc, char* argv[]) {
 
     // Before getThriftResult(), which moves out the data the trace reads.
     auto profileTrace = sim.writeProfileTrace(profileTraceOptions);
+    if (profileTrace.has_value()) {
+      publishProfileTrace(*profileTrace);
+    }
 
     if (sim.shouldOutputResults()) {
       auto result = sim.getThriftResult();
