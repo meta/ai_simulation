@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -391,10 +392,60 @@ class WorkloadNodeRankRoutingTest : public WorkloadNodeMessageTrackerTest {
     node.pendingRanks_[kWorkloadId].emplace(rank);
   }
 
+  // A node with the fixture's endpoint and a second one on its own NIC and
+  // port.
+  std::unique_ptr<WorkloadNode> createTwoEndpointNode() {
+    auto nodeCfg = createNodeConfig();
+    packsim::thrift::EndpointConfig epCfg;
+    epCfg.nicIds()->emplace_back(
+        std::initializer_list<uint32_t>{1, 0, 1, 1, 2, 0, 0, 0});
+    epCfg.portIdx() = 1;
+    epCfg.lpmSpec() = packsim::thrift::LpmTableSpec{};
+    nodeCfg.endpointCfgs()->emplace_back(std::move(epCfg));
+    const FlexNodeParams params{
+        .simCtx = &simCtx_,
+        .name = "workload_node_two_endpoints_test",
+        .flexId = FlexDeviceId("1:0:1:1:0:0:0:0"),
+        .lpmTable = nullptr,
+        .topo = nullptr,
+    };
+    return std::make_unique<WorkloadNode>(params, nodeCfg, nicMap_);
+  }
+
   static constexpr uint32_t kWorkloadId = 17;
 
   packsim::workload::thrift::Workload workload_;
 };
+
+TEST_F(
+    WorkloadNodeRankRoutingTest,
+    AWriteDeliveredByAddressIsStampedWithTheEndpointItArrivedOn) {
+  auto node = createTwoEndpointNode();
+  auto* rank = installRank(*node, AckDisposition::FALL_THROUGH);
+  Message msg;
+  msg.workloadId = kWorkloadId;
+  msg.isWrite = true;
+  msg.writeAddr = 0x1000;
+
+  node->getEndpoint(1)->onMessageReceived(&msg);
+
+  EXPECT_EQ(msg.endpointId, 1u);
+  EXPECT_EQ(rank->receivedMessage, &msg);
+}
+
+TEST_F(
+    WorkloadNodeRankRoutingTest,
+    APostedReceiveKeepsTheEndpointItWasPostedOn) {
+  auto node = createTwoEndpointNode();
+  installRank(*node, AckDisposition::FALL_THROUGH);
+  Message msg;
+  msg.workloadId = kWorkloadId;
+  msg.endpointId = 0;
+
+  node->getEndpoint(1)->onMessageReceived(&msg);
+
+  EXPECT_EQ(msg.endpointId, 0u);
+}
 
 TEST_F(WorkloadNodeRankRoutingTest, ClaimedAckSkipsGenericHandler) {
   auto node = createWorkloadNode();

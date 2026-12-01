@@ -147,10 +147,19 @@ WorkloadNode::WorkloadNode(
             std::nullopt));
   }
 
-  for (const auto& ep : endpoints_) {
-    ep->setOnMessageReceivedCallback(
-        [this](Message* msg) { onMessageReceived(msg); });
-    ep->setOnMessageAckedCallback(
+  for (uint32_t endpointIdx = 0; endpointIdx < endpoints_.size();
+       ++endpointIdx) {
+    endpoints_[endpointIdx]->setOnMessageReceivedCallback(
+        [this, endpointIdx](Message* msg) {
+          // A WRITE delivered at its landing address is built by the
+          // transport, which does not know which of this node's endpoints it
+          // arrived on; a posted receive carries its endpoint already.
+          if (msg != nullptr && msg->writeAddr.has_value()) {
+            msg->endpointId = endpointIdx;
+          }
+          onMessageReceived(msg);
+        });
+    endpoints_[endpointIdx]->setOnMessageAckedCallback(
         [this](Message* msg) { onMessageAcked(msg); });
   }
 }
