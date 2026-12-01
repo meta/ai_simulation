@@ -87,6 +87,15 @@ on `main` has the detail.
   `RoceWritePacket`, in `packsim/packet/roce.h`, of the new type
   `PacketType::ROCE_WRITE`. `PacketPtr::is<RocePacket>()` matches it, and a
   `pktType == PacketType::ROCE` test does not. Unset, nothing changes.
+- `SimpleNicDatapath::TxNocHooks`, in `packsim/nic/simple-nic-datapath.h`, for a
+  NIC whose memory sits behind an on-chip fabric shared with other traffic. A
+  new constructor takes a function that gives the share of the read bandwidth
+  each payload read gets, kept between `SimpleNicDatapath::kMinNocGain` and 1
+  (a NaN share throws `std::invalid_argument`), and a subscriber told when a
+  run of those reads starts and when its transfers,
+  without the fixed read latency, have had their time.
+  `SimpleMemory::getReadTiming` times a read at such a share and returns its
+  transfer time beside its delay. Unset, nothing changes.
 - `RoceV2TransportConfig.creditFlowControl` in
   `packsim/if/roce_v2_config.thrift`: credit-based flow control of RoCEv2
   SENDs and WRITEs with immediate. Every ACK reports the receives the
@@ -160,6 +169,8 @@ on `main` has the detail.
   its context's queue, the handle reads as stale at once, so `getEventTimeFs()`
   returns 0. Debug builds abort when a context cancels another context's event
   during a run.
+- `SimpleNicDatapath` can no longer be copied or moved, since it may hold the
+  event that ends a busy period; hold it by pointer.
 - `RoceSocketBase::ackRcvd` takes the receive credit the ACK carries, and
   `emitAckPacket` the credit to report, as a third argument, and `isPsnOk`
   takes whether the received packet's message holds a posted receive, before
@@ -183,6 +194,9 @@ on `main` has the detail.
 - `PdesEngine::eventPool()` in `packsim/kernel/pdes/PdesEngine.h`.
   `EventPool::get()`, in `packsim/kernel/pdes/EventPool.h`, returns the same
   per-thread pool.
+- `SimpleMemory::getReadDelayNs`, both forms. `SimpleMemory::getReadTiming`
+  times a read instead, with the fixed latency the caller gives, and returns its
+  transfer time beside its delay.
 
 ### Fixed
 

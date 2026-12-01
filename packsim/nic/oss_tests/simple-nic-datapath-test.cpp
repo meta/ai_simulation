@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <tuple>
@@ -78,6 +79,14 @@ uint64_t nsToFs(const uint64_t ns) {
 uint64_t getAddressLatencyNs(const uint64_t addr, const size_t /*sizeBytes*/) {
   return addr == kAddr ? kAddressLatencyNs : 0;
 }
+
+// A busy edge the subscriber heard, and when, in ns.
+struct BusyEdge {
+  bool isOpening{false};
+  uint64_t atNs{0};
+
+  bool operator==(const BusyEdge&) const = default;
+};
 
 } // namespace
 
@@ -430,6 +439,194 @@ TEST_F(SimpleNicDatapathTest, NonFiniteWriteLatencyIsRejected) {
       [&] { SimpleNicDatapath datapath(simCtx_, nicConfig); },
       ThrowsMessage<std::invalid_argument>(HasSubstr(
           "NicConfig.writeLatencyNs must be finite and not negative")));
+}
+
+// Payload reads of a NIC whose memory sits behind an on-chip fabric.
+class SimpleNicDatapathTxNocTest : public SimpleNicDatapathTest {
+ protected:
+  // Hooks that record the busy edges in edges_, at the full rate.
+  SimpleNicDatapath::TxNocHooks recordBusyEdges() {
+    return {.onTxBusyChanged = [this](const bool busy) {
+      edges_.emplace_back(busy, simCtx_.nowNs());
+    }};
+  }
+
+  // Reserve a read of `bytes` on `datapath` at `atNs` of simulated time.
+  void readAt(
+      SimpleNicDatapath& datapath,
+      const uint64_t bytes,
+      const uint64_t atNs) {
+    simCtx_.schedule(Time::fromNs(atNs), [&datapath, bytes] {
+      std::ignore = datapath.reserveTx(makeRead(bytes));
+    });
+  }
+
+  std::vector<BusyEdge> edges_;
+};
+
+TEST_F(SimpleNicDatapathTxNocTest, AShareStretchesTheTransferButNotTheLatency) {
+  // Arrange
+  SimpleNicDatapath datapath(
+      simCtx_, makeNicConfig(), {}, {.getTxNocGainFn = [] { return 0.5; }});
+
+  // Act
+  const Time delay = datapath.reserveTx(makeRead(kPayloadBytes));
+
+  // Assert: the 100 ns transfer takes 200 ns at half the rate, after the
+  // 500 ns latency.
+  EXPECT_EQ(delay.getFs(), nsToFs(700));
+}
+
+TEST_F(SimpleNicDatapathTxNocTest, AShareBelowTheFloorIsRaisedToIt) {
+  // Arrange
+  SimpleNicDatapath datapath(
+      simCtx_, makeNicConfig(), {}, {.getTxNocGainFn = [] { return 0.0; }});
+
+  // Act
+  const Time delay = datapath.reserveTx(makeRead(kPayloadBytes));
+
+  // Assert: the 100 ns transfer takes 5000 ns at 2% of the rate.
+  EXPECT_EQ(delay.getFs(), nsToFs(5500));
+}
+
+TEST_F(SimpleNicDatapathTxNocTest, AShareAboveOneRunsAtTheFullRate) {
+  // Arrange
+  SimpleNicDatapath datapath(
+      simCtx_, makeNicConfig(), {}, {.getTxNocGainFn = [] { return 2.0; }});
+
+  // Act
+  const Time delay = datapath.reserveTx(makeRead(kPayloadBytes));
+
+  // Assert: the 100 ns transfer takes 100 ns, not 50 ns at twice the rate.
+  EXPECT_EQ(delay.getFs(), nsToFs(600));
+}
+
+TEST_F(SimpleNicDatapathTxNocTest, ANanShareIsRejected) {
+  // Arrange
+  SimpleNicDatapath datapath(
+      simCtx_, makeNicConfig(), {}, {.getTxNocGainFn = [] {
+        return std::nan("");
+      }});
+
+  // Act + Assert
+  EXPECT_THAT(
+      [&] { std::ignore = datapath.reserveTx(makeRead(kPayloadBytes)); },
+      ThrowsMessage<std::invalid_argument>(
+          HasSubstr("TxNocHooks.getTxNocGainFn returned NaN")));
+}
+
+TEST_F(SimpleNicDatapathTxNocTest, ARejectedShareClosesTheWindowItOpened) {
+  // Arrange
+  SimpleNicDatapath::TxNocHooks hooks = recordBusyEdges();
+  hooks.getTxNocGainFn = [] { return std::nan(""); };
+  SimpleNicDatapath datapath(simCtx_, makeNicConfig(), {}, hooks);
+
+  // Act
+  EXPECT_THROW(
+      std::ignore = datapath.reserveTx(makeRead(kPayloadBytes)),
+      std::invalid_argument);
+
+  // Assert: the busy edge the read raised is paired at once.
+  const std::vector<BusyEdge> expected{
+      {.isOpening = true, .atNs = 0}, {.isOpening = false, .atNs = 0}};
+  EXPECT_EQ(edges_, expected);
+}
+
+TEST_F(SimpleNicDatapathTxNocTest, ARunOfReadsReportsOneBusyEdgePair) {
+  // Arrange
+  SimpleNicDatapath datapath(simCtx_, makeNicConfig(), {}, recordBusyEdges());
+  readAt(datapath, kPayloadBytes, /*atNs=*/0);
+  readAt(datapath, kPayloadBytes, /*atNs=*/0);
+
+  // Act
+  scheduler_.run();
+
+  // Assert
+  const std::vector<BusyEdge> expected{
+      {.isOpening = true, .atNs = 0}, {.isOpening = false, .atNs = 200}};
+  EXPECT_EQ(edges_, expected);
+}
+
+TEST_F(SimpleNicDatapathTxNocTest, TheBusyWindowLastsTheTransferNotTheLatency) {
+  // Arrange
+  SimpleNicDatapath datapath(simCtx_, makeNicConfig(), {}, recordBusyEdges());
+  readAt(datapath, kPayloadBytes, /*atNs=*/0);
+
+  // Act
+  scheduler_.run();
+
+  // Assert: the window closes after the 100 ns transfer, not the 600 ns read.
+  const std::vector<BusyEdge> expected{
+      {.isOpening = true, .atNs = 0}, {.isOpening = false, .atNs = 100}};
+  EXPECT_EQ(edges_, expected);
+}
+
+TEST_F(SimpleNicDatapathTxNocTest, AReadOfNothingReportsNoBusyEdges) {
+  // Arrange
+  SimpleNicDatapath datapath(simCtx_, makeNicConfig(), {}, recordBusyEdges());
+  readAt(datapath, /*bytes=*/0, /*atNs=*/0);
+
+  // Act
+  scheduler_.run();
+
+  // Assert
+  EXPECT_TRUE(edges_.empty());
+}
+
+TEST_F(SimpleNicDatapathTxNocTest, ADatapathDestroyedMidWindowReportsNoClose) {
+  // Arrange
+  auto datapath = std::make_unique<SimpleNicDatapath>(
+      simCtx_,
+      makeNicConfig(),
+      SimpleNicDatapath::PayloadLatencyFns{},
+      recordBusyEdges());
+  readAt(*datapath, kPayloadBytes, /*atNs=*/0);
+  simCtx_.schedule(Time::fromNs(50), [&datapath] { datapath.reset(); });
+
+  // Act
+  scheduler_.run();
+
+  // Assert
+  const std::vector<BusyEdge> expected{{.isOpening = true, .atNs = 0}};
+  EXPECT_EQ(edges_, expected);
+}
+
+TEST_F(SimpleNicDatapathTxNocTest, TheBusyEdgeComesBeforeTheShareIsRead) {
+  // Arrange: the fabric grants half the rate once this NIC's memory is busy.
+  bool isBusy = false;
+  SimpleNicDatapath datapath(
+      simCtx_,
+      makeNicConfig(),
+      {},
+      {.getTxNocGainFn = [&isBusy] { return isBusy ? 0.5 : 1.0; },
+       .onTxBusyChanged = [&isBusy](const bool busy) { isBusy = busy; }});
+
+  // Act
+  const Time delay = datapath.reserveTx(makeRead(kPayloadBytes));
+
+  // Assert: the read that opens the run is timed at the share granted once the
+  // memory is busy, 200 ns for the 100 ns transfer, after the 500 ns latency.
+  // Reading the share first would give 600 ns.
+  EXPECT_EQ(delay.getFs(), nsToFs(700));
+}
+
+TEST_F(SimpleNicDatapathTxNocTest, AReadAfterTheWindowClosesOpensANewOne) {
+  // Arrange
+  SimpleNicDatapath datapath(simCtx_, makeNicConfig(), {}, recordBusyEdges());
+  readAt(datapath, kPayloadBytes, /*atNs=*/0);
+  readAt(datapath, kPayloadBytes, /*atNs=*/150);
+
+  // Act
+  scheduler_.run();
+
+  // Assert: the first window closes after its 100 ns transfer, and the read at
+  // 150 ns opens a second one.
+  const std::vector<BusyEdge> expected{
+      {.isOpening = true, .atNs = 0},
+      {.isOpening = false, .atNs = 100},
+      {.isOpening = true, .atNs = 150},
+      {.isOpening = false, .atNs = 250}};
+  EXPECT_EQ(edges_, expected);
 }
 
 } // namespace packsim

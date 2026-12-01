@@ -7,31 +7,32 @@
 
 #include "packsim/nic/simple-memory.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include <folly/logging/xlog.h>
 
 namespace packsim {
-uint64_t SimpleMemory::getReadDelayNs(
-    const size_t readSize,
-    const uint64_t timeNs) {
-  return getReadDelayNs(readSize, timeNs, readLatencyNs_);
-}
 
-uint64_t SimpleMemory::getReadDelayNs(
-    const size_t readSize,
-    const uint64_t timeNs,
-    const double latencyNs) {
-  const double time = timeNs;
+namespace {
+// Guards the division only: a share of zero or less would make the transfer
+// infinite or negative. The share a starved reader really runs at is the
+// caller's to floor.
+constexpr double kGainDivisorFloor = 1e-9;
+} // namespace
 
-  // Delay solely due to memory bandwidth
-  const double bwDelay = readSize / readBytesPerNs_;
+SimpleMemory::ReadTiming SimpleMemory::getReadTiming(const ReadRequest& read) {
+  const double time = read.timeNs;
+
+  // Delay solely due to memory bandwidth, at the share the read gets
+  const double bwDelay = read.sizeBytes /
+      (readBytesPerNs_ * std::max(read.gain, kGainDivisorFloor));
   const auto prevLastReadCompleteNs = lastReadCompleteNs_;
   // If last read completes after read latency, can ignore the latency
-  if ((time + latencyNs) < lastReadCompleteNs_) {
+  if ((time + read.latencyNs) < lastReadCompleteNs_) {
     lastReadCompleteNs_ += bwDelay;
   } else {
-    lastReadCompleteNs_ = time + bwDelay + latencyNs;
+    lastReadCompleteNs_ = time + bwDelay + read.latencyNs;
   }
   // if the read size is too small, we need to add a minimum delay
   // to avoid a race condition between 2 packets on the wire as they
@@ -42,7 +43,12 @@ uint64_t SimpleMemory::getReadDelayNs(
       std::floor(lastReadCompleteNs_) < std::floor(prevLastReadCompleteNs)) {
     XLOGF(FATAL, "lastReadCompleteNs_ is less than prevLastReadCompleteNs_");
   }
-  return lastReadCompleteNs_ - time;
+  return ReadTiming{
+      .delayNs = static_cast<uint64_t>(lastReadCompleteNs_ - time),
+      .transferNs = read.sizeBytes == 0
+          ? 0
+          : std::max<uint64_t>(1, static_cast<uint64_t>(bwDelay)),
+  };
 }
 
 uint64_t SimpleMemory::getWriteDelayNs(

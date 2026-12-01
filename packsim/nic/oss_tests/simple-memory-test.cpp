@@ -83,36 +83,44 @@ TEST(SimpleMemory, ComputeMinQueueDepthCountsPacketsPerFetch) {
 }
 
 // --------------------------------------------------------------------------
-// getReadDelayNs: latency + bandwidth, with back-to-back requests pipelining
+// getReadTiming: latency + bandwidth, with back-to-back requests pipelining
 // --------------------------------------------------------------------------
 
 TEST(SimpleMemory, ReadDelayIncludesLatencyAndBandwidth) {
   SimpleMemory memory(/* readWriteBytesPerNs= */ 2.0,
                       /* readWriteLatencyNs= */ 500.0);
   // First read from idle memory: latency + 1000 / 2 bandwidth = 500 + 500.
-  EXPECT_EQ(
-      memory.getReadDelayNs(/* readSize= */ 1000, /* timeNs= */ 0), 1000u);
+  const auto timing = memory.getReadTiming(
+      {.sizeBytes = 1000, .timeNs = 0, .latencyNs = memory.getReadLatencyNs()});
+  EXPECT_EQ(timing.delayNs, 1000u);
 }
 
 TEST(SimpleMemory, BackToBackReadsQueueAndHideLatency) {
   SimpleMemory memory(/* readWriteBytesPerNs= */ 2.0,
                       /* readWriteLatencyNs= */ 500.0);
+  const SimpleMemory::ReadRequest read{
+      .sizeBytes = 1000, .timeNs = 0, .latencyNs = memory.getReadLatencyNs()};
   // First read completes at 1000 ns (latency + bandwidth).
-  EXPECT_EQ(memory.getReadDelayNs(1000, /* timeNs= */ 0), 1000u);
+  EXPECT_EQ(memory.getReadTiming(read).delayNs, 1000u);
   // A second read issued at the same time queues behind the first: it only
   // adds the 500 ns bandwidth cost, since the latency is hidden by the
   // in-flight read.
-  EXPECT_EQ(memory.getReadDelayNs(1000, /* timeNs= */ 0), 1500u);
+  EXPECT_EQ(memory.getReadTiming(read).delayNs, 1500u);
 }
 
 TEST(SimpleMemory, ReadAfterCompletionPaysLatencyAgain) {
   SimpleMemory memory(/* readWriteBytesPerNs= */ 2.0,
                       /* readWriteLatencyNs= */ 500.0);
+  const double latencyNs = memory.getReadLatencyNs();
   // First read completes at 1000 ns.
-  EXPECT_EQ(memory.getReadDelayNs(1000, /* timeNs= */ 0), 1000u);
+  const auto first = memory.getReadTiming(
+      {.sizeBytes = 1000, .timeNs = 0, .latencyNs = latencyNs});
+  EXPECT_EQ(first.delayNs, 1000u);
   // A read issued well after the first completes pays the full latency again:
   // latency + bandwidth = 1000 ns.
-  EXPECT_EQ(memory.getReadDelayNs(1000, /* timeNs= */ 2000), 1000u);
+  const auto later = memory.getReadTiming(
+      {.sizeBytes = 1000, .timeNs = 2000, .latencyNs = latencyNs});
+  EXPECT_EQ(later.delayNs, 1000u);
 }
 
 TEST(SimpleMemory, SuppliedReadLatencyReplacesTheConfiguredOne) {
@@ -121,8 +129,8 @@ TEST(SimpleMemory, SuppliedReadLatencyReplacesTheConfiguredOne) {
   // A read that brings its own 700 ns latency pays that instead of the
   // configured 500 ns: 700 + 1000 / 2 = 1200 ns.
   EXPECT_EQ(
-      memory.getReadDelayNs(
-          /* readSize= */ 1000, /* timeNs= */ 0, /* latencyNs= */ 700.0),
+      memory.getReadTiming({.sizeBytes = 1000, .timeNs = 0, .latencyNs = 700.0})
+          .delayNs,
       1200u);
 }
 
@@ -130,11 +138,17 @@ TEST(SimpleMemory, ShortSuppliedLatencyStillQueuesBehindTheReadInFlight) {
   SimpleMemory memory(/* readWriteBytesPerNs= */ 2.0,
                       /* readWriteLatencyNs= */ 500.0);
   // A 700 ns read completes at 1200 ns.
-  EXPECT_EQ(memory.getReadDelayNs(1000, /* timeNs= */ 0, 700.0), 1200u);
+  EXPECT_EQ(
+      memory.getReadTiming({.sizeBytes = 1000, .timeNs = 0, .latencyNs = 700.0})
+          .delayNs,
+      1200u);
   // A 100 ns read issued at the same time would finish at 600 ns on its own,
   // but reads complete in the order they were issued: it adds its 500 ns
   // bandwidth cost behind the first and completes at 1700 ns.
-  EXPECT_EQ(memory.getReadDelayNs(1000, /* timeNs= */ 0, 100.0), 1700u);
+  EXPECT_EQ(
+      memory.getReadTiming({.sizeBytes = 1000, .timeNs = 0, .latencyNs = 100.0})
+          .delayNs,
+      1700u);
 }
 
 TEST(SimpleMemory, ZeroCostReadGetsMinimumOneNsDelay) {
@@ -144,7 +158,41 @@ TEST(SimpleMemory, ZeroCostReadGetsMinimumOneNsDelay) {
   // exact same instant.
   SimpleMemory memory(/* readWriteBytesPerNs= */ 1.0,
                       /* readWriteLatencyNs= */ 0.0);
-  EXPECT_EQ(memory.getReadDelayNs(/* readSize= */ 0, /* timeNs= */ 0), 1u);
+  EXPECT_EQ(memory.getReadTiming({.sizeBytes = 0, .timeNs = 0}).delayNs, 1u);
+}
+
+// --------------------------------------------------------------------------
+// getReadTiming: a read whose transfer gets a share of the bandwidth
+// --------------------------------------------------------------------------
+
+TEST(SimpleMemory, AShareStretchesTheTransferButNotTheLatency) {
+  SimpleMemory memory(/* readWriteBytesPerNs= */ 10.0,
+                      /* readWriteLatencyNs= */ 100.0);
+
+  // 1000 bytes at half of 10 B/ns take 200 ns, after the 100 ns latency.
+  const auto timing = memory.getReadTiming(
+      {.sizeBytes = 1000, .timeNs = 0, .latencyNs = 100.0, .gain = 0.5});
+
+  EXPECT_EQ(timing.transferNs, 200u);
+  EXPECT_EQ(timing.delayNs, 300u);
+}
+
+TEST(SimpleMemory, ATinyReadTransfersForAtLeastOneNs) {
+  SimpleMemory memory(/* readWriteBytesPerNs= */ 1000.0,
+                      /* readWriteLatencyNs= */ 0.0);
+
+  const auto timing = memory.getReadTiming({.sizeBytes = 1, .timeNs = 0});
+
+  EXPECT_EQ(timing.transferNs, 1u);
+}
+
+TEST(SimpleMemory, AReadOfNothingTransfersForNoTime) {
+  SimpleMemory memory(/* readWriteBytesPerNs= */ 1000.0,
+                      /* readWriteLatencyNs= */ 0.0);
+
+  const auto timing = memory.getReadTiming({.sizeBytes = 0, .timeNs = 0});
+
+  EXPECT_EQ(timing.transferNs, 0u);
 }
 
 // --------------------------------------------------------------------------
@@ -204,7 +252,9 @@ TEST(SimpleMemory, ReadAndWriteDelaysTrackStateIndependently) {
   // Issue a read, then a write at the same instant. The write must be treated
   // as fresh (1000 ns) rather than queued behind the read, proving read and
   // write completion times are tracked separately.
-  EXPECT_EQ(memory.getReadDelayNs(1000, /* timeNs= */ 0), 1000u);
+  const auto readTiming = memory.getReadTiming(
+      {.sizeBytes = 1000, .timeNs = 0, .latencyNs = memory.getReadLatencyNs()});
+  EXPECT_EQ(readTiming.delayNs, 1000u);
   EXPECT_EQ(memory.getWriteDelayNs(1000, /* timeNs= */ 0), 1000u);
 }
 

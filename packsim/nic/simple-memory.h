@@ -48,27 +48,41 @@ class SimpleMemory {
         readLatencyNs_(readLatencyNs),
         writeLatencyNs_(writeLatencyNs) {}
 
-  /**
-   * Get the delay for a read operation.
-   *
-   * @param readSize Size of the read in bytes
-   * @param timeNs   Current time in nanoseconds
-   * @return Delay in nanoseconds until read completes
-   */
-  uint64_t getReadDelayNs(size_t readSize, uint64_t timeNs);
+  // One read to time.
+  struct ReadRequest {
+    // Size of the read in bytes.
+    size_t sizeBytes{0};
+    // Current time in nanoseconds.
+    uint64_t timeNs{0};
+    // Fixed latency of this read in nanoseconds, e.g. getReadLatencyNs().
+    double latencyNs{0.0};
+    // Share of the read bandwidth the read's transfer gets, in (0, 1], e.g.
+    // 0.5 when an on-chip fabric shared with other traffic grants half of it.
+    // It scales the transfer only: not the fixed latency, and not the backlog
+    // of earlier reads.
+    double gain{1.0};
+  };
+
+  // When a read's bytes are available, and how long the memory spends moving
+  // them.
+  struct ReadTiming {
+    // Delay in nanoseconds until the read completes: its transfer, the backlog
+    // of earlier reads, and the fixed latency wherever that backlog does not
+    // already hide it.
+    uint64_t delayNs{0};
+    // The transfer alone in nanoseconds, at least 1 for a read of at least one
+    // byte: the fixed latency is a wait, not a transfer.
+    uint64_t transferNs{0};
+  };
 
   /**
-   * Get the delay for a read whose fixed latency the caller supplies, for a
-   * memory whose latency depends on the address read.
+   * Time a read.
    *
-   * @param readSize   Size of the read in bytes
-   * @param timeNs     Current time in nanoseconds
-   * @param latencyNs  Fixed latency of this read in nanoseconds, used in place
-   *                   of the configured read latency
-   * @return Delay in nanoseconds until read completes
+   * @param read  The read.
+   *
+   * @return      Its delay and its transfer time.
    */
-  [[nodiscard]] uint64_t
-  getReadDelayNs(size_t readSize, uint64_t timeNs, double latencyNs);
+  [[nodiscard]] ReadTiming getReadTiming(const ReadRequest& read);
 
   /**
    * Get the delay for a write operation.
