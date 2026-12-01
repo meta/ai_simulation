@@ -20,6 +20,7 @@
 
 #include <folly/CppAttributes.h>
 #include <folly/container/F14Map.h>
+#include <folly/logging/xlog.h>
 
 #include "packsim/if/gen-cpp2/config_types.h"
 #include "packsim/if/gen-cpp2/results_types.h"
@@ -546,6 +547,13 @@ class RoceTransportBase : public Transport {
 
   packsim::thrift::NicSummary getNicStatsSummaryResults() const override;
 
+  // Hands the function to every receive buffer, including those built later.
+  void setGetRxNocGainFn(const GetRxNocGainFn& fn) override;
+  // Reports one edge pair per run of backlogs that overlap across this NIC's
+  // receive buffers.
+  void setOnRxBacklogChangedCallback(
+      const OnRxBacklogChangedCallback& cb) override;
+
   /**
    * Always reports complete: it does not check its sockets' message lists. A
    * check would have to ignore the notify receives that stay posted after a
@@ -630,6 +638,32 @@ class RoceTransportBase : public Transport {
 
   // Sorted by physical port number so QP-to-port assignment is deterministic.
   std::map<uint16_t, SendPacketFn> portSendPacketFns_;
+
+ private:
+  // Give @p buffer this transport's receive-side gain function, or none.
+  void applyRxNocGainFn(NicRxBuffer& buffer);
+  // Subscribe to @p buffer's backlog edges, or unsubscribe.
+  void applyRxBacklogCallback(NicRxBuffer& buffer);
+  // Count one receive buffer's backlog edge, and raise onRxBacklogChanged()
+  // when the first buffer starts draining or the last one stops.
+  void onBufferBacklogChanged(bool backlogged);
+
+  double getRxNocGainFn() const {
+    XCHECK(getRxNocGainFn_) << "no RX NoC gain function registered";
+    return getRxNocGainFn_();
+  }
+  void onRxBacklogChanged(const bool backlogged) {
+    XCHECK(onRxBacklogChanged_) << "no RX backlog subscriber registered";
+    onRxBacklogChanged_(backlogged);
+  }
+
+  GetRxNocGainFn getRxNocGainFn_;
+  OnRxBacklogChangedCallback onRxBacklogChanged_;
+  // How many receive buffers are draining.
+  uint32_t rxBacklogCount_{0};
+  // Whether onRxBacklogChanged(true) was raised and its false is still to
+  // come.
+  bool isRxBacklogged_{false};
 };
 
 inline std::ostream& operator<<(std::ostream& os, const RoceSendInfo& info) {

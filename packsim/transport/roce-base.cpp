@@ -28,12 +28,19 @@
 #include "packsim/link-layer/cbfc/nic-rx-credit-bridge.h"
 #include "packsim/link-layer/eth-port.h"
 #include "packsim/nic/nic-datapath.h"
+#include "packsim/nic/simple-nic-datapath.h"
 #include "packsim/packet/ptr/PacketPtr.h"
 #include "packsim/packet/roce.h"
 
 namespace packsim {
 
 namespace {
+
+// The two headers cannot see each other, so the floor each side applies to a
+// granted share is checked here.
+static_assert(
+    NicRxBuffer::kMinNocGain == SimpleNicDatapath::kMinNocGain,
+    "the receive and transmit NoC gain floors must agree");
 
 // UDP destination port reserved for RoCEv2 (IANA-assigned).
 constexpr uint16_t kRoceV2UdpPort = 4791;
@@ -1524,9 +1531,72 @@ NicRxBuffer* RoceTransportBase::queueToMemory(EthernetPort* ethPort) {
   }
   buf->setOnPacketReleasedCallback(
       [this](const PacketPtr& pkt) { onPacketWrittenToMemory(pkt); });
+  // Buffers are built on a port's first packet, so a function or subscriber
+  // installed earlier has to reach them here.
+  applyRxNocGainFn(*buf);
+  applyRxBacklogCallback(*buf);
   auto ptr = buf.get();
   queueToMemoryPerPort_[ethPort->getPortNum()] = std::move(buf);
   return ptr;
+}
+
+void RoceTransportBase::setGetRxNocGainFn(const GetRxNocGainFn& fn) {
+  getRxNocGainFn_ = fn;
+  applyRxNocGainFn(defaultQueueToMemory_);
+  for (auto& [portNum, buffer] : queueToMemoryPerPort_) {
+    applyRxNocGainFn(*buffer);
+  }
+}
+
+void RoceTransportBase::setOnRxBacklogChangedCallback(
+    const OnRxBacklogChangedCallback& cb) {
+  onRxBacklogChanged_ = cb;
+  applyRxBacklogCallback(defaultQueueToMemory_);
+  for (auto& [portNum, buffer] : queueToMemoryPerPort_) {
+    applyRxBacklogCallback(*buffer);
+  }
+  // After the buffers have dropped their own backlogs: a buffer that dropped
+  // one mid-drain never sends the closing edge a count left standing would
+  // wait for.
+  rxBacklogCount_ = 0;
+  isRxBacklogged_ = false;
+}
+
+void RoceTransportBase::applyRxNocGainFn(NicRxBuffer& buffer) {
+  // No function is the default configuration: the buffer then drains at the
+  // full rate.
+  buffer.setGetNocGainFn(
+      getRxNocGainFn_
+          ? NicRxBuffer::GetNocGainFn([this] { return getRxNocGainFn(); })
+          : nullptr);
+}
+
+void RoceTransportBase::applyRxBacklogCallback(NicRxBuffer& buffer) {
+  // No subscriber is the default configuration: the buffer then reports no
+  // backlog.
+  buffer.setOnBacklogChangedCallback(
+      onRxBacklogChanged_ ? NicRxBuffer::OnBacklogChangedCallback(
+                                [this](const bool backlogged) {
+                                  onBufferBacklogChanged(backlogged);
+                                })
+                          : nullptr);
+}
+
+void RoceTransportBase::onBufferBacklogChanged(const bool backlogged) {
+  if (!backlogged && rxBacklogCount_ == 0) {
+    throw std::runtime_error(
+        fmt::format(
+            "Transport {}: a receive buffer reported the end of a backlog it "
+            "never started",
+            name_));
+  }
+  rxBacklogCount_ = backlogged ? rxBacklogCount_ + 1 : rxBacklogCount_ - 1;
+  const bool isBacklogged = rxBacklogCount_ > 0;
+  if (isBacklogged == isRxBacklogged_) {
+    return;
+  }
+  isRxBacklogged_ = isBacklogged;
+  onRxBacklogChanged(isBacklogged);
 }
 
 NicRxBuffer* RoceTransportBase::queueToMemory(const uint16_t portNum) {

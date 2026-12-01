@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <folly/CppAttributes.h>
+#include <folly/logging/xlog.h>
 #include <folly/portability/GTestProd.h>
 
 #include "packsim/if/gen-cpp2/config_types.h"
@@ -95,6 +96,37 @@ class NicRxBuffer {
   // (UEC §5.2.5.7). Non-owning: `observer` must outlive this buffer unless it
   // is cleared with nullptr first.
   void setCreditObserver(cbfc::ICreditObserver* FOLLY_NULLABLE observer);
+
+  // The share of its drain rate the on-chip fabric between the NIC and its
+  // memory grants this buffer now, in (0, 1], e.g. 0.5 when it gets half.
+  using GetNocGainFn = std::function<double()>;
+  // Raised with true when the buffer starts draining into memory, and with
+  // false once it has drained.
+  using OnBacklogChangedCallback = std::function<void(bool backlogged)>;
+
+  // Floor on the share, so a buffer granted nothing still drains. Equal to
+  // SimpleNicDatapath::kMinNocGain; roce-base.cpp checks that the two agree.
+  static constexpr double kMinNocGain = 0.02;
+
+  /**
+   * Drain at the share this function reports, kept between kMinNocGain and
+   * 1.0, instead of at the full rate. The efficiency draw is unchanged. A drain
+   * that reads a NaN share throws std::invalid_argument, after closing the
+   * backlog it opened.
+   *
+   * @param fn  The buffer's current share; nullptr drains at the full rate.
+   */
+  void setGetNocGainFn(const GetNocGainFn& fn);
+
+  /**
+   * Subscribe to the buffer's backlog edges. Replacing or clearing the
+   * subscriber drops a backlog already reported, so the next subscriber hears
+   * an opening edge before any closing one.
+   *
+   * @param cb  The subscriber; nullptr for none.
+   */
+  void setOnBacklogChangedCallback(const OnBacklogChangedCallback& cb);
+
   PfcState getPfcState(uint8_t queueIdx) const;
   bool allQueuesEmpty();
   uint8_t filter(const PacketPtr& pkt);
@@ -110,6 +142,8 @@ class NicRxBuffer {
   void updatePfc(uint8_t queueIdx);
   DataRate getEffectiveRate();
   void doPop(uint8_t queueIdx);
+  // Report the end of a backlog once the buffer has stopped draining.
+  void reportIdleIfDrained();
 
   SimContext* const simCtx_;
   DataRate drainRate_;
@@ -130,6 +164,20 @@ class NicRxBuffer {
         << "no packet-released subscriber registered on rx buffer";
     onPacketReleased_(pkt);
   }
+  void onBacklogChanged(const bool backlogged) {
+    XCHECK(onBacklogChanged_)
+        << "no backlog-changed subscriber registered on rx buffer";
+    onBacklogChanged_(backlogged);
+  }
+  double getNocGainFn() const {
+    XCHECK(getNocGainFn_) << "no NoC gain function registered on rx buffer";
+    return getNocGainFn_();
+  }
+
+  GetNocGainFn getNocGainFn_;
+  OnBacklogChangedCallback onBacklogChanged_;
+  // Whether onBacklogChanged(true) was raised and its false is still to come.
+  bool isBacklogged_{false};
 
   std::vector<PfcState> pfcStates_{PfcState::XON};
   OnPfcStateChangedCallback onPfcStateChanged_;

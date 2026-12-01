@@ -7,6 +7,8 @@
 
 #include "packsim/nic/nic-rx-buffer.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -129,6 +131,18 @@ void NicRxBuffer::setCreditObserver(
   creditObserver_ = observer;
 }
 
+void NicRxBuffer::setGetNocGainFn(const GetNocGainFn& fn) {
+  getNocGainFn_ = fn;
+}
+
+void NicRxBuffer::setOnBacklogChangedCallback(
+    const OnBacklogChangedCallback& cb) {
+  onBacklogChanged_ = cb;
+  // A buffer still draining reports a fresh opening edge at its next drain;
+  // one that has stopped reports nothing.
+  isBacklogged_ = false;
+}
+
 bool NicRxBuffer::allQueuesEmpty() {
   bool empty = true;
   for (uint8_t cos = 0; cos < cosQueues_->getNumQueues(); ++cos) {
@@ -148,10 +162,30 @@ void NicRxBuffer::schedulePop() {
     return;
   }
   const uint8_t queueIdx = *nextQueueIdx;
-  isSending_ = true;
-  const auto bps = getEffectiveRate();
   if (cosQueues_->isQueueEmpty(queueIdx)) {
     throw std::runtime_error("Empty() returned false but queue is empty");
+  }
+  isSending_ = true;
+  // Raised before the drain rate is read, so the first drain of a backlog is
+  // timed with this buffer's own transfer counted. Having no subscriber is the
+  // default configuration: then nothing is reported.
+  const bool opensBacklog = onBacklogChanged_ && !isBacklogged_;
+  if (opensBacklog) {
+    isBacklogged_ = true;
+    onBacklogChanged(/*backlogged=*/true);
+  }
+  DataRate bps;
+  try {
+    bps = getEffectiveRate();
+  } catch (...) {
+    // A drain that cannot be timed leaves the buffer idle, with no backlog
+    // open behind it.
+    isSending_ = false;
+    if (opensBacklog) {
+      isBacklogged_ = false;
+      onBacklogChanged(/*backlogged=*/false);
+    }
+    throw;
   }
   PacketPtr pkt;
   cosQueues_->peekPacketInQueue(queueIdx, &pkt);
@@ -171,6 +205,15 @@ void NicRxBuffer::doPop(const uint8_t queueIdx) {
   isSending_ = false;
   updatePfc(queueIdx);
   schedulePop();
+  reportIdleIfDrained();
+}
+
+void NicRxBuffer::reportIdleIfDrained() {
+  // schedulePop() leaves isSending_ false only when nothing is left to drain.
+  if (!isSending_ && isBacklogged_) {
+    isBacklogged_ = false;
+    onBacklogChanged(/*backlogged=*/false);
+  }
 }
 
 void NicRxBuffer::updatePfc(const uint8_t queueIdx) {
@@ -198,8 +241,25 @@ void NicRxBuffer::updatePfc(const uint8_t queueIdx) {
 }
 
 DataRate NicRxBuffer::getEffectiveRate() {
+  // Drawn before any scaling, so a gain function cannot shift the random
+  // sequence.
   const auto eff = simCtx_->random.sampleUniform<double>(minEff_, maxEff_);
-  return DataRate((drainRate_.getBps() * (eff / kPercentDivisor)));
+  const double bps = drainRate_.getBps() * (eff / kPercentDivisor);
+  // Having no gain function is the default configuration: the buffer drains
+  // at the full rate.
+  if (!getNocGainFn_) {
+    return DataRate(static_cast<uint64_t>(bps));
+  }
+  const double gain = getNocGainFn();
+  if (std::isnan(gain)) {
+    throw std::invalid_argument(
+        "the function given to NicRxBuffer::setGetNocGainFn returned NaN");
+  }
+  // At least 1 bps: a slow drain at the gain floor could otherwise truncate to
+  // DataRate(0), whose time per byte is a division by zero.
+  return DataRate(
+      std::max<uint64_t>(
+          1, static_cast<uint64_t>(bps * std::clamp(gain, kMinNocGain, 1.0))));
 }
 
 PfcState NicRxBuffer::getPfcState(const uint8_t queueIdx) const {

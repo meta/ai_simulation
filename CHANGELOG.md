@@ -96,6 +96,14 @@ on `main` has the detail.
   without the fixed read latency, have had their time.
   `SimpleMemory::getReadTiming` times a read at such a share and returns its
   transfer time beside its delay. Unset, nothing changes.
+- `Transport::setGetRxNocGainFn` and `Transport::setOnRxBacklogChangedCallback`,
+  in `packsim/transport/transport.h`: a RoCEv2 transport drains its received
+  packets into memory at the share the function gives, kept between
+  `NicRxBuffer::kMinNocGain` and 1 (a NaN share throws `std::invalid_argument`),
+  and tells the subscriber when its receive buffers start and stop draining.
+  Other transports reject a function or subscriber.
+  `NicRxBuffer::setGetNocGainFn` and `NicRxBuffer::setOnBacklogChangedCallback`
+  do the same for one buffer. Unset, nothing changes.
 - `RoceV2TransportConfig.creditFlowControl` in
   `packsim/if/roce_v2_config.thrift`: credit-based flow control of RoCEv2
   SENDs and WRITEs with immediate. Every ACK reports the receives the

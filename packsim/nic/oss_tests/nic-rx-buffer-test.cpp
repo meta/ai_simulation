@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -510,6 +511,165 @@ INSTANTIATE_TEST_SUITE_P(
            info) -> std::string {
       return apache::thrift::util::enumNameSafe(info.param);
     });
+
+// A buffer draining into memory behind an on-chip fabric that grants it a
+// share of its drain rate. makeBuffer() drains at 100 Gbps with no efficiency
+// loss.
+class NicRxBufferNocTest : public NicRxBufferBehaviorTest {
+ protected:
+  // A backlog edge the buffer raised, and when, in fs.
+  struct Edge {
+    bool isOpening{false};
+    uint64_t atFs{0};
+
+    bool operator==(const Edge&) const = default;
+  };
+
+  // Queue @p pkts at once, run until they have drained, and return when each
+  // left the buffer, in fs.
+  std::vector<uint64_t> drain(
+      NicRxBuffer& buffer,
+      const std::vector<PacketPtr>& pkts) {
+    std::vector<uint64_t> releasedFs;
+    buffer.setOnPacketReleasedCallback([&](const PacketPtr&) {
+      releasedFs.emplace_back(simCtx_.now().getFs());
+    });
+    for (const auto& pkt : pkts) {
+      buffer.queuePacket(pkt);
+    }
+    scheduler_.run();
+    return releasedFs;
+  }
+
+  // A subscriber that records the edges it hears in @p edges.
+  NicRxBuffer::OnBacklogChangedCallback recordInto(std::vector<Edge>& edges) {
+    return [this, &edges](const bool backlogged) {
+      edges.emplace_back(backlogged, simCtx_.now().getFs());
+    };
+  }
+};
+
+TEST_F(NicRxBufferNocTest, AShareScalesTheDrainRate) {
+  auto buffer = makeBuffer(kSizeBytes_, kXoffBytes_, kXonBytes_);
+  buffer->setGetNocGainFn([] { return 0.5; });
+  const auto pkt = makeUdpPacket(/* payloadSize= */ 1000, /* cos= */ 1);
+
+  const auto releasedFs = drain(*buffer, {pkt});
+
+  ASSERT_EQ(releasedFs.size(), 1u);
+  EXPECT_EQ(
+      releasedFs.at(0), DataRate("50Gbps").bytesToTime(pkt->getSize()).getFs());
+}
+
+TEST_F(NicRxBufferNocTest, AShareBelowTheFloorIsRaisedToIt) {
+  auto buffer = makeBuffer(kSizeBytes_, kXoffBytes_, kXonBytes_);
+  buffer->setGetNocGainFn([] { return 0.0; });
+  const auto pkt = makeUdpPacket(/* payloadSize= */ 1000, /* cos= */ 1);
+
+  const auto releasedFs = drain(*buffer, {pkt});
+
+  // 2% of 100 Gbps.
+  ASSERT_EQ(releasedFs.size(), 1u);
+  EXPECT_EQ(
+      releasedFs.at(0), DataRate("2Gbps").bytesToTime(pkt->getSize()).getFs());
+}
+
+TEST_F(NicRxBufferNocTest, AShareAboveOneDrainsAtTheFullRate) {
+  auto buffer = makeBuffer(kSizeBytes_, kXoffBytes_, kXonBytes_);
+  buffer->setGetNocGainFn([] { return 2.0; });
+  const auto pkt = makeUdpPacket(/* payloadSize= */ 1000, /* cos= */ 1);
+
+  const auto releasedFs = drain(*buffer, {pkt});
+
+  // 100 Gbps, not twice that.
+  ASSERT_EQ(releasedFs.size(), 1u);
+  EXPECT_EQ(
+      releasedFs.at(0),
+      DataRate("100Gbps").bytesToTime(pkt->getSize()).getFs());
+}
+
+TEST_F(NicRxBufferNocTest, ANanShareIsRejected) {
+  auto buffer = makeBuffer(kSizeBytes_, kXoffBytes_, kXonBytes_);
+  buffer->setGetNocGainFn([] { return std::nan(""); });
+  const auto pkt = makeUdpPacket(/* payloadSize= */ 1000, /* cos= */ 1);
+
+  EXPECT_THAT(
+      [&] { buffer->queuePacket(pkt); },
+      ThrowsMessage<std::invalid_argument>(
+          HasSubstr("NicRxBuffer::setGetNocGainFn returned NaN")));
+}
+
+TEST_F(NicRxBufferNocTest, ARejectedShareClosesTheBacklogItOpened) {
+  auto buffer = makeBuffer(kSizeBytes_, kXoffBytes_, kXonBytes_);
+  std::vector<Edge> edges;
+  buffer->setOnBacklogChangedCallback(recordInto(edges));
+  buffer->setGetNocGainFn([] { return std::nan(""); });
+  const auto pkt = makeUdpPacket(/* payloadSize= */ 1000, /* cos= */ 1);
+
+  EXPECT_THROW(buffer->queuePacket(pkt), std::invalid_argument);
+
+  // The backlog edge the drain raised is paired at once.
+  const std::vector<Edge> expected{
+      {.isOpening = true, .atFs = 0}, {.isOpening = false, .atFs = 0}};
+  EXPECT_EQ(edges, expected);
+}
+
+TEST_F(NicRxBufferNocTest, ABacklogReportsOneEdgePairUntilItHasDrained) {
+  auto buffer = makeBuffer(kSizeBytes_, kXoffBytes_, kXonBytes_);
+  std::vector<Edge> edges;
+  buffer->setOnBacklogChangedCallback(recordInto(edges));
+  const auto pkt = makeUdpPacket(/* payloadSize= */ 1000, /* cos= */ 1);
+
+  drain(*buffer, {pkt, makeUdpPacket(1000, 1), makeUdpPacket(1000, 1)});
+
+  const uint64_t drainFs =
+      DataRate("100Gbps").bytesToTime(pkt->getSize()).getFs();
+  const std::vector<Edge> expected{
+      {.isOpening = true, .atFs = 0},
+      {.isOpening = false, .atFs = 3 * drainFs}};
+  EXPECT_EQ(edges, expected);
+}
+
+TEST_F(NicRxBufferNocTest, ReplacingTheSubscriberMidDrainPairsItsEdges) {
+  auto buffer = makeBuffer(kSizeBytes_, kXoffBytes_, kXonBytes_);
+  std::vector<Edge> firstEdges;
+  std::vector<Edge> laterEdges;
+  buffer->setOnBacklogChangedCallback(recordInto(firstEdges));
+  // 1 ns in, well inside the first packet's drain.
+  simCtx_.schedule(Time::fromNs(1), [&] {
+    buffer->setOnBacklogChangedCallback(recordInto(laterEdges));
+  });
+  const auto pkt = makeUdpPacket(/* payloadSize= */ 1000, /* cos= */ 1);
+
+  drain(*buffer, {pkt, makeUdpPacket(1000, 1)});
+
+  const uint64_t drainFs =
+      DataRate("100Gbps").bytesToTime(pkt->getSize()).getFs();
+  const std::vector<Edge> firstExpected{{.isOpening = true, .atFs = 0}};
+  const std::vector<Edge> laterExpected{
+      {.isOpening = true, .atFs = drainFs},
+      {.isOpening = false, .atFs = 2 * drainFs}};
+  EXPECT_EQ(firstEdges, firstExpected);
+  EXPECT_EQ(laterEdges, laterExpected);
+}
+
+TEST_F(NicRxBufferNocTest, TheOpeningEdgeComesBeforeTheShareIsRead) {
+  auto buffer = makeBuffer(kSizeBytes_, kXoffBytes_, kXonBytes_);
+  bool isBacklogged = false;
+  buffer->setOnBacklogChangedCallback(
+      [&](const bool backlogged) { isBacklogged = backlogged; });
+  // The fabric grants half the rate once the buffer reports its backlog.
+  buffer->setGetNocGainFn([&] { return isBacklogged ? 0.5 : 1.0; });
+  const auto pkt = makeUdpPacket(/* payloadSize= */ 1000, /* cos= */ 1);
+
+  const auto releasedFs = drain(*buffer, {pkt});
+
+  // Half of 100 Gbps: the share was read after the opening edge. Reading it
+  // first would give the full 100 Gbps.
+  ASSERT_EQ(releasedFs.size(), 1u);
+  EXPECT_EQ(
+      releasedFs.at(0), DataRate("50Gbps").bytesToTime(pkt->getSize()).getFs());
+}
 
 // Credit-bridge wiring reacts to store and drain events, not to how fast the
 // buffer drains, so these cases are not swept over efficiency and queue index.

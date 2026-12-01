@@ -8,8 +8,10 @@
 #include "packsim/transport/transport.h"
 
 #include <memory>
+#include <stdexcept>
 #include <utility>
 
+#include <fmt/format.h>
 #include <folly/logging/xlog.h>
 
 #include "packsim/kernel/data-rate.h"
@@ -50,6 +52,31 @@ void Transport::setNicDatapath(std::unique_ptr<INicDatapath> datapath) {
   XCHECK(datapath != nullptr) << "a transport needs a NIC datapath";
   ownedNicDatapath_ = std::move(datapath);
   sharedNicDatapath_ = nullptr;
+}
+
+void Transport::setGetRxNocGainFn(const GetRxNocGainFn& fn) {
+  // Clearing a function this transport never takes leaves nothing to undo.
+  if (!fn) {
+    return;
+  }
+  throw std::runtime_error(
+      fmt::format(
+          "Transport {}: this transport does not model the on-chip fabric "
+          "between its receive buffers and memory",
+          name_));
+}
+
+void Transport::setOnRxBacklogChangedCallback(
+    const OnRxBacklogChangedCallback& cb) {
+  // Clearing a subscriber this transport never takes leaves nothing to undo.
+  if (!cb) {
+    return;
+  }
+  throw std::runtime_error(
+      fmt::format(
+          "Transport {}: this transport does not report its receive "
+          "buffers' backlog",
+          name_));
 }
 
 } // namespace packsim

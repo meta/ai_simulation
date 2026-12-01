@@ -497,6 +497,37 @@ class Transport {
     sharedNicDatapath_ = &datapath;
   }
 
+  // The share of its drain rate into memory the on-chip fabric grants this
+  // NIC's receive buffers now, in (0, 1].
+  using GetRxNocGainFn = std::function<double()>;
+  // Raised with true when this NIC's receive buffers start draining into
+  // memory, and with false once all of them have drained.
+  using OnRxBacklogChangedCallback = std::function<void(bool backlogged)>;
+
+  /**
+   * Drain received packets into memory at the share this function reports,
+   * floored at NicRxBuffer::kMinNocGain, instead of at the full rate.
+   *
+   * @param fn  This NIC's current share; nullptr drains at the full rate.
+   *
+   * @throw std::runtime_error  @p fn is set and the transport does not model
+   *                            the drain's share; only a RoceTransportBase
+   *                            does.
+   */
+  virtual void setGetRxNocGainFn(const GetRxNocGainFn& fn);
+
+  /**
+   * Subscribe to when this NIC's receive buffers are draining into memory.
+   * Replacing or clearing the subscriber drops a backlog already reported.
+   *
+   * @param cb  The subscriber; nullptr for none.
+   *
+   * @throw std::runtime_error  @p cb is set and the transport does not report
+   *                            the backlog; only a RoceTransportBase does.
+   */
+  virtual void setOnRxBacklogChangedCallback(
+      const OnRxBacklogChangedCallback& cb);
+
   // The configuration of the NIC this transport runs on.
   [[nodiscard]] const packsim::thrift::NicConfig& getNicConfig()
       const noexcept {
