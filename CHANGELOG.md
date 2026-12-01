@@ -10,6 +10,11 @@ on `main` has the detail.
 
 ### Added
 
+- `Simulation.profiler` (`ProfilerConfig`) in `packsim/if/config.thrift` and
+  `SimulationResult.profileTrace` (`ProfileTraceResult`) in
+  `packsim/if/results.thrift`: the settings of an in-simulator profiler that
+  records a Kineto-format trace, and where its trace went. Both are optional;
+  unset, configs and results serialize as before.
 - The `dataflow` workload in `packsim/if/workload.thrift`: each rank runs a
   program of RECV, SEND, COMPUTE and JOIN operations in queues, and an
   operation starts once the operations it depends on have completed. It

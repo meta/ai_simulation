@@ -168,6 +168,48 @@ struct NetworkLevelFeatureConfig {
   1: bool enablePerMessageTracking = false;
 }
 
+// Where a profiled run writes its trace: one file for every rank, or one file
+// per rank.
+enum ProfileOutputMode {
+  // One file holding every rank and the flows between ranks.
+  MERGED = 0,
+  // One file per rank, each naming its rank and the world size, as tools that
+  // analyze a directory of per-rank traces expect.
+  PER_RANK = 1,
+}
+
+// Settings of the in-simulator profiler, which records a Kineto-format Chrome
+// JSON trace of the workloads that support it. The profiler never schedules an
+// event or draws a random number, so every simulation output is the same with
+// it on or off.
+struct ProfilerConfig {
+  // Local path of the trace, ending in .json or .json.gz (gzip). In PER_RANK
+  // mode the path without that suffix (and without .pt.trace) names a
+  // directory that holds one rank<r>.pt.trace.json.gz file per rank. Empty:
+  // <workload>.<N>r[.<B>B].<runId>.pt.trace.json.gz in the directory of the
+  // result file, where <N> is the first workload's rank count and <B> its size
+  // in bytes for a workload that records one; in PER_RANK mode, the directory
+  // of that name without .pt.trace.json.gz.
+  1: string tracePath = "";
+  // How much to record: 0 keeps the events real Kineto records, 1 adds the
+  // engine commands and phases, 2 adds per-chunk and per-packet events.
+  2: uint32 verbosity = 0;
+  // Ranks to record; empty records every rank.
+  3: list<uint32> ranks;
+  // Events that end before windowStartNs, or begin at or after windowEndNs,
+  // are not recorded. A kept span is not clipped. Unset: no bound.
+  4: optional uint64 windowStartNs;
+  5: optional uint64 windowEndNs;
+  // The most events kept per simulation context. Later events are counted as
+  // dropped, not kept.
+  6: uint64 maxEventsPerContext = 4000000;
+  // Whether to upload the trace to the blob store and log links that open it
+  // in a trace viewer. Set false in tests, so that they write the trace
+  // locally only.
+  7: bool upload = true;
+  8: ProfileOutputMode outputMode = ProfileOutputMode.MERGED;
+}
+
 // @oss-disable
 @thrift.ReserveIds{ids = [128, 131, 132, 133, 201, 202]} // @oss-enable
 struct Simulation {
@@ -240,6 +282,11 @@ struct Simulation {
   // @oss-disable
   // @oss-disable
   // @oss-disable
+
+  // Set to record a profiler trace of the run; unset, nothing is recorded and
+  // every output is the same as without this field. The packsim binary's
+  // --packsim_profile flags set it.
+  210: optional ProfilerConfig profiler;
 }
 
 @cpp.Type{template = "folly::F14FastMap"}

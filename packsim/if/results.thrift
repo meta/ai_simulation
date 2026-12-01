@@ -249,6 +249,27 @@ struct TraceSample {
   2: double value = 0.0;
 }
 
+// Where the profiler's trace of a run went; see config.ProfilerConfig.
+struct ProfileTraceResult {
+  // Local path of the trace file. In per-rank mode, the directory that holds
+  // the per-rank files.
+  1: string localPath = "";
+  // Blob-store path of the uploaded trace, or of the directory of per-rank
+  // files; empty when the trace was not uploaded.
+  2: string blobPath = "";
+  // Link that opens the uploaded trace in Perfetto (in per-rank mode, the
+  // first recorded rank's file); empty when the trace was not uploaded.
+  3: string perfettoUrl = "";
+  // Link that opens the same file in the trace viewer; empty when the trace
+  // was not uploaded or the build has no trace viewer.
+  4: string traceViewUrl = "";
+  // Events written to the trace.
+  5: uint64 events = 0;
+  // Events not kept because a simulation context reached
+  // ProfilerConfig.maxEventsPerContext.
+  6: uint64 droppedEvents = 0;
+}
+
 // @oss-disable
 @thrift.ReserveIds{ids = [25, 27, 28, 29, 30]} // @oss-enable
 struct SimulationResult {
@@ -281,6 +302,8 @@ struct SimulationResult {
   26: MultiPortNicStatsByName multiPortNicStats;
   // @oss-disable
   // @oss-disable
+  // Set only when the run had a profiler (config.Simulation.profiler).
+  31: optional ProfileTraceResult profileTrace;
 }
 
 @cpp.Type{template = "folly::F14FastMap"}
