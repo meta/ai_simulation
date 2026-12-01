@@ -107,6 +107,15 @@ class WorkloadRank {
   virtual uint64_t getExpectedBytes() = 0;
   virtual bool complete() = 0;
   virtual void progress() {}
+  /**
+   * Record the rank's end-of-run profiler events, built from its stats, into
+   * its context's recorder (SimContext::profiler). Called once, after the
+   * run, on one thread. The default records nothing.
+   *
+   * @throw std::exception if the rank's stats are incomplete, as after a run
+   *        stopped part way.
+   */
+  virtual void recordProfile() {}
   void notify(uint32_t toRank);
   void postRecvNotify(uint32_t fromRank);
   bool isNotifyMsg(Message* msg) const;

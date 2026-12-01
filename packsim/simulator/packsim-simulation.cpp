@@ -720,6 +720,25 @@ void PackSimSimulation::installProfileRecorders() {
   }
 }
 
+void PackSimSimulation::recordEndOfRunProfile() {
+  for (const auto& node : flexTopo_.getAllWorkloadNodes()) {
+    for (WorkloadRank* rank : node->getWorkloads()) {
+      // A run stopped part way can leave a rank's stats incomplete; its other
+      // events are still worth writing.
+      try {
+        rank->recordProfile();
+      } catch (const std::exception& e) {
+        XLOGF(
+            WARN,
+            "Profiler trace: no end-of-run events for rank {} of workload {}: {}",
+            rank->rank_,
+            rank->workloadName_,
+            folly::exceptionStr(e));
+      }
+    }
+  }
+}
+
 std::string PackSimSimulation::profileTraceStem() const {
   const auto& workloads = *simCfg_->newWorkloadSchedule()->workloads();
   if (workloads.empty()) {
@@ -752,6 +771,10 @@ PackSimSimulation::writeProfileTrace(const ProfileTraceWriteOptions& options) {
   const auto* profiler = apache::thrift::get_pointer(simCfg_->profiler());
   if (profiler == nullptr) {
     return std::nullopt;
+  }
+  if (!profileEndOfRunRecorded_) {
+    profileEndOfRunRecorded_ = true;
+    recordEndOfRunProfile();
   }
   std::vector<const ProfileRecorder*> recorders;
   for (const auto& ctx : flexTopo_.simCtxs_) {

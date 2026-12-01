@@ -121,6 +121,9 @@ class PackSimSimulation {
   // Give every simulation context a ProfileRecorder when the config sets
   // Simulation.profiler.
   void installProfileRecorders();
+  // Have every workload rank record its end-of-run profiler events
+  // (WorkloadRank::recordProfile).
+  void recordEndOfRunProfile();
   // The trace's base name: "<workload>.<ranks>r", plus ".<bytes>B" for a
   // workload that records its size.
   std::string profileTraceStem() const;
@@ -154,6 +157,9 @@ class PackSimSimulation {
   std::atomic_bool complete_{false};
 
   bool thriftResultConsumed_{false};
+  // Whether writeProfileTrace() has had the ranks record their end-of-run
+  // events, which it does once however often it is called.
+  bool profileEndOfRunRecorded_{false};
 
   const std::unique_ptr<DependencyInfos> depInfos_;
   std::unique_ptr<GlobalDagCoordinator> globalDagCoordinator_;
