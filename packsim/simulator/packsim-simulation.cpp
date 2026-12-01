@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -21,6 +22,7 @@
 #include <stdexcept>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -47,7 +49,9 @@
 #include "packsim/if/gen-cpp2/results_types.h"
 #include "packsim/if/gen-cpp2/workload_types.h"
 // @oss-disable
+#include "packsim/kernel/chrome-trace-writer.h"
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/profile-recorder.h"
 #include "packsim/kernel/random.h"
 // @oss-disable
 // @oss-disable
@@ -57,6 +61,7 @@
 // @oss-disable
 #include "packsim/util/memory-usage.h"
 #include "packsim/util/packsim-logger.h"
+#include "packsim/util/profiler-flags.h"
 #include "packsim/util/sim-fix.h"
 // @oss-disable
 #include "packsim/workloads/rank/qp-listing.h"
@@ -144,6 +149,52 @@ std::string getWorkloadNameFromRankResult(
   return *result.name();
 }
 
+constexpr uint32_t kMaxProfileVerbosity = 2;
+constexpr std::string_view kTraceSuffix = ".pt.trace.json.gz";
+
+// The per-rank trace directory a trace path names: the path without its
+// ".json" or ".json.gz" suffix, and without a ".pt.trace" before that, e.g.
+// "out/run.pt.trace.json.gz" names "out/run".
+std::filesystem::path perRankDirectoryOf(const std::string& tracePath) {
+  std::string_view path = tracePath;
+  for (const std::string_view suffix : {".gz", ".json", ".pt.trace"}) {
+    if (path.ends_with(suffix)) {
+      path.remove_suffix(suffix.size());
+    }
+  }
+  return std::filesystem::path(path);
+}
+
+// The "packsim" member of the trace header.
+folly::dynamic makeProfileRunMetadata(
+    const packsim::thrift::ProfilerConfig& profiler,
+    const std::string& runId,
+    const std::string& workload) {
+  folly::dynamic ranks = "all";
+  if (!profiler.ranks()->empty()) {
+    ranks = folly::dynamic::array();
+    for (const uint32_t rank : *profiler.ranks()) {
+      ranks.push_back(rank);
+    }
+  }
+  folly::dynamic window = nullptr;
+  if (profiler.windowStartNs().has_value() ||
+      profiler.windowEndNs().has_value()) {
+    window = folly::dynamic::array(
+        profiler.windowStartNs().has_value()
+            ? folly::dynamic(*profiler.windowStartNs())
+            : folly::dynamic(nullptr),
+        profiler.windowEndNs().has_value()
+            ? folly::dynamic(*profiler.windowEndNs())
+            : folly::dynamic(nullptr));
+  }
+  std::string buildRevision;
+  // @oss-disable
+  return folly::dynamic::object("runId", runId)("buildRevision", buildRevision)(
+      "workload", workload)("verbosity", *profiler.verbosity())(
+      "ranks", std::move(ranks))("windowNs", std::move(window));
+}
+
 // Whether the DAG coordinator can restart a DAG. It restarts one that completes
 // an iteration while any DAG has completed fewer than `minIterationsPerDag`.
 bool canRestartDag(const DependencyInfos* depInfos) noexcept {
@@ -193,6 +244,9 @@ PackSimSimulation::PackSimSimulation(packsim::thrift::Simulation* simCfg)
     });
   }
 
+  // Before the ranks are built, so that their engines can keep a pointer to
+  // their context's recorder.
+  installProfileRecorders();
   buildWorkloadRanks();
 
   // @oss-disable
@@ -639,6 +693,134 @@ void PackSimSimulation::dumpIncompleteState() {
 
 WorkloadNode* PackSimSimulation::getEndpoint(const FlexDeviceId& idx) {
   return flexTopo_.getWorkloadNode(idx);
+}
+
+void PackSimSimulation::installProfileRecorders() {
+  const auto* profiler = apache::thrift::get_pointer(simCfg_->profiler());
+  if (profiler == nullptr) {
+    return;
+  }
+  if (*profiler->verbosity() > kMaxProfileVerbosity) {
+    throw std::invalid_argument(
+        fmt::format(
+            "Simulation.profiler.verbosity {} is not 0, 1 or 2",
+            *profiler->verbosity()));
+  }
+  if (const auto error = ProfilerFlags::windowError(*profiler)) {
+    throw std::invalid_argument(fmt::format("Simulation.profiler: {}", *error));
+  }
+  const ProfileRecorderOptions options{
+      .verbosity = *profiler->verbosity(),
+      .windowStartNs = profiler->windowStartNs().to_optional(),
+      .windowEndNs = profiler->windowEndNs().to_optional(),
+      .maxEvents = *profiler->maxEventsPerContext(),
+      .ranks = *profiler->ranks()};
+  for (const auto& ctx : flexTopo_.simCtxs_) {
+    ctx->profiler = std::make_unique<ProfileRecorder>(options);
+  }
+}
+
+std::string PackSimSimulation::profileTraceStem() const {
+  const auto& workloads = *simCfg_->newWorkloadSchedule()->workloads();
+  if (workloads.empty()) {
+    return "packsim";
+  }
+  // clang-format off
+  // @oss-disable
+    // @oss-disable
+        // @oss-disable
+      // @oss-disable
+      // @oss-disable
+          // @oss-disable
+          // @oss-disable
+          // @oss-disable
+    // @oss-disable
+  // @oss-disable
+  // clang-format on
+  return fmt::format(
+      "{}.{}r",
+      *workloads.front().name(),
+      workloads.front().rankToId()->size());
+}
+
+std::optional<packsim::thrift::ProfileTraceResult>
+PackSimSimulation::writeProfileTrace(const ProfileTraceWriteOptions& options) {
+  if (thriftResultConsumed_) {
+    throw std::logic_error(
+        "writeProfileTrace() called after getThriftResult(), which moves out data the trace reads");
+  }
+  const auto* profiler = apache::thrift::get_pointer(simCfg_->profiler());
+  if (profiler == nullptr) {
+    return std::nullopt;
+  }
+  std::vector<const ProfileRecorder*> recorders;
+  for (const auto& ctx : flexTopo_.simCtxs_) {
+    if (ctx->profiler != nullptr) {
+      recorders.emplace_back(ctx->profiler.get());
+    }
+  }
+  const ChromeTraceWriter writer(recorders);
+  const std::string stem = profileTraceStem();
+  const bool perRank =
+      *profiler->outputMode() == packsim::thrift::ProfileOutputMode::PER_RANK;
+  std::filesystem::path path(*profiler->tracePath());
+  if (path.empty()) {
+    path = std::filesystem::path(options.defaultDirectory) / stem;
+    // The run id keeps two runs into one directory from replacing each
+    // other's trace.
+    if (!options.runId.empty()) {
+      path += fmt::format(".{}", options.runId);
+    }
+    if (!perRank) {
+      path += kTraceSuffix;
+    }
+  }
+  if (perRank) {
+    path = perRankDirectoryOf(path.string());
+  }
+  ChromeTraceWriteOptions writeOptions{
+      .runMetadata = makeProfileRunMetadata(*profiler, options.runId, stem)};
+
+  packsim::thrift::ProfileTraceResult result;
+  result.localPath() = path.string();
+  try {
+    if (perRank) {
+      for (const uint32_t rank : writer.ranks()) {
+        writeOptions.rank = rank;
+        const auto stats = writer.writeFile(
+            (path / fmt::format("rank{}{}", rank, kTraceSuffix)).string(),
+            writeOptions);
+        *result.events() += stats.events;
+        result.droppedEvents() = stats.droppedEvents;
+      }
+    } else {
+      const auto stats = writer.writeFile(path.string(), writeOptions);
+      result.events() = stats.events;
+      result.droppedEvents() = stats.droppedEvents;
+    }
+  } catch (const std::exception& e) {
+    XLOGF(
+        WARN,
+        "Profiler trace not written to {}: {}",
+        path.string(),
+        folly::exceptionStr(e));
+    return std::nullopt;
+  }
+  if (*result.droppedEvents() > 0) {
+    XLOGF(
+        WARN,
+        "The profiler dropped {} events: a simulation context reached "
+        "maxEventsPerContext ({}); record fewer ranks, a time window or a "
+        "lower verbosity",
+        *result.droppedEvents(),
+        *profiler->maxEventsPerContext());
+  }
+  XLOGF(
+      INFO,
+      "Profiler trace written to {} ({} events)",
+      path.string(),
+      *result.events());
+  return result;
 }
 
 std::string PackSimSimulation::getTraceEventsJson() const {

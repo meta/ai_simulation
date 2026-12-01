@@ -8,7 +8,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -39,6 +42,7 @@
 // clang-format on
 #include "packsim/util/file-io.h"
 #include "packsim/util/packsim-logger.h"
+#include "packsim/util/profiler-flags.h"
 #include "packsim/validations/validation.h"
 #include "packsim/validations/validator.h"
 
@@ -95,6 +99,38 @@ DEFINE_bool(
     validate_stop_on_error,
     false,
     "When validating (--validate), stop at the first validation that reports an error");
+DEFINE_bool(
+    packsim_profile,
+    false,
+    "Record a Kineto-format trace of the run (sets Simulation.profiler with its defaults)");
+DEFINE_string(
+    packsim_profile_trace,
+    "",
+    "Local path of the profiler trace, ending in .json or .json.gz; turns the profiler on");
+DEFINE_uint32(
+    packsim_profile_verbosity,
+    0,
+    "Profiler verbosity: 0 records what real Kineto records, 1 adds engine commands and phases, 2 adds chunks and packets");
+DEFINE_string(
+    packsim_profile_ranks,
+    "",
+    "Ranks the profiler records, e.g. 0,3,8-15; empty records every rank");
+DEFINE_string(
+    packsim_profile_window_ns,
+    "",
+    "Simulated-time window the profiler records, <start>:<end> in ns; either side may be empty");
+DEFINE_uint64(
+    packsim_profile_max_events,
+    4000000,
+    "The most events the profiler keeps per simulation context");
+DEFINE_bool(
+    packsim_profile_upload,
+    true,
+    "Upload the profiler trace to the blob store and log viewer links; false keeps it local. A build without a blob store ignores it");
+DEFINE_bool(
+    packsim_profile_per_rank,
+    false,
+    "Write the profiler trace as one file per rank instead of one merged file");
 // @oss-disable
     // @oss-disable
     // @oss-disable
@@ -107,6 +143,39 @@ namespace {
 constexpr auto kSnapshotPathPrefix = "_packsim_runs/snapshots"; // @oss-enable
 // log2(bytes per GiB): right-shift a byte count by this to get GiB.
 constexpr uint64_t kBytesToGiBShift = 30;
+
+bool isFlagGiven(const char* name) {
+  return !gflags::GetCommandLineFlagInfoOrDie(name).is_default;
+}
+
+template <typename T>
+std::optional<T> givenFlag(const char* name, const T& value) {
+  return isFlagGiven(name) ? std::optional<T>(value) : std::nullopt;
+}
+
+packsim::ProfilerFlagValues readProfilerFlags() {
+  return {
+      .profile = FLAGS_packsim_profile,
+      .tracePath =
+          givenFlag("packsim_profile_trace", FLAGS_packsim_profile_trace),
+      .verbosity = givenFlag(
+          "packsim_profile_verbosity", FLAGS_packsim_profile_verbosity),
+      .ranks = givenFlag("packsim_profile_ranks", FLAGS_packsim_profile_ranks),
+      .windowNs = givenFlag(
+          "packsim_profile_window_ns", FLAGS_packsim_profile_window_ns),
+      .maxEventsPerContext = givenFlag(
+          "packsim_profile_max_events", FLAGS_packsim_profile_max_events),
+      .upload =
+          givenFlag("packsim_profile_upload", FLAGS_packsim_profile_upload),
+      .perRank = FLAGS_packsim_profile_per_rank};
+}
+
+// The directory of a profiler trace whose config names no path: that of the
+// local result file, or the working directory.
+std::string defaultProfileDirectory() {
+  const auto parent = std::filesystem::path(FLAGS_output_file).parent_path();
+  return parent.empty() ? "." : parent.string();
+}
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -159,6 +228,13 @@ int main(int argc, char* argv[]) {
 
   if (!configLoaded) {
     XLOGF(ERR, "No config provided; exiting...");
+    return EXIT_FAILURE;
+  }
+
+  try {
+    packsim::ProfilerFlags::apply(readProfilerFlags(), cfg);
+  } catch (const std::invalid_argument& e) {
+    XLOGF(ERR, "{}", e.what());
     return EXIT_FAILURE;
   }
 
@@ -252,19 +328,42 @@ int main(int argc, char* argv[]) {
   try {
     packsim::PacksimLogger::log(packsim::LogDataType::BEGIN);
     packsim::PackSimSimulation sim(&cfg);
+    const packsim::ProfileTraceWriteOptions profileTraceOptions{
+        .defaultDirectory = defaultProfileDirectory(), .runId = runId};
 
-    // @oss-disable
+    // A failing run still writes the trace: its events up to the stop are
+    // recorded, and a failure is where a trace helps most.
+    try {
       // @oss-disable
+        // @oss-disable
+        // @oss-disable
+        // @oss-disable
       // @oss-disable
+        // @oss-disable
       // @oss-disable
-    // @oss-disable
-      // @oss-disable
-    // @oss-disable
-    sim.run(); // @oss-enable
+      sim.run(); // @oss-enable
+    } catch (const std::exception&) {
+      // The trace must not replace the run's own error.
+      try {
+        sim.writeProfileTrace(profileTraceOptions);
+      } catch (const std::exception& e) {
+        XLOGF(
+            WARN,
+            "Profiler trace not written after the failed run: {}",
+            folly::exceptionStr(e));
+      }
+      throw;
+    }
+
+    // Before getThriftResult(), which moves out the data the trace reads.
+    auto profileTrace = sim.writeProfileTrace(profileTraceOptions);
 
     if (sim.shouldOutputResults()) {
       auto result = sim.getThriftResult();
       result.runId() = runId;
+      if (profileTrace.has_value()) {
+        result.profileTrace() = std::move(*profileTrace);
+      }
       if (!blobOutput.empty()) {
         // @oss-disable
             // @oss-disable

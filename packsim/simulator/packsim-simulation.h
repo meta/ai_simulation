@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -34,6 +35,18 @@
 namespace packsim {
 
 // @oss-disable
+
+// Where PackSimSimulation::writeProfileTrace() writes, and the run it names.
+struct ProfileTraceWriteOptions {
+  // The trace's directory when ProfilerConfig.tracePath is empty, e.g. the
+  // directory of the result file.
+  std::string defaultDirectory;
+  // The run id the trace's metadata records, e.g.
+  // "PACKSIM_RUN_3f2a9c01d4e5b678". When ProfilerConfig.tracePath is empty,
+  // the trace's name also carries it: "<stem>.<runId>.pt.trace.json.gz", or
+  // "<stem>.pt.trace.json.gz" when it is empty.
+  std::string runId;
+};
 
 class PackSimSimulation {
  public:
@@ -69,6 +82,24 @@ class PackSimSimulation {
 
   packsim::thrift::SimulationResult getThriftResult();
 
+  /**
+   * Write the profiler's trace of the events recorded so far, after a run
+   * that completed or failed. With ProfilerConfig.outputMode MERGED the trace
+   * is one file; with PER_RANK it is a directory with one file per rank. A
+   * file that cannot be written only logs a warning: the trace never fails a
+   * simulation.
+   *
+   * @param options  The default directory and the run id.
+   *
+   * @return         Where the trace went, or nothing when the simulation has
+   *                 no profiler or the trace could not be written.
+   *
+   * @throw std::logic_error if called after getThriftResult(), which moves
+   *        out data the trace reads.
+   */
+  std::optional<packsim::thrift::ProfileTraceResult> writeProfileTrace(
+      const ProfileTraceWriteOptions& options);
+
   bool shouldOutputResults() const noexcept;
 
   bool finished() const noexcept {
@@ -87,6 +118,12 @@ class PackSimSimulation {
    *                     returns, which wakes the thread from its wait at once.
    */
   void logProgress(const std::stop_token& stopToken);
+  // Give every simulation context a ProfileRecorder when the config sets
+  // Simulation.profiler.
+  void installProfileRecorders();
+  // The trace's base name: "<workload>.<ranks>r", plus ".<bytes>B" for a
+  // workload that records its size.
+  std::string profileTraceStem() const;
   std::string getTraceEventsJson() const;
   void getWorkloadResults(packsim::thrift::SimulationResult& res) const;
   /**

@@ -10,6 +10,11 @@ on `main` has the detail.
 
 ### Added
 
+- The `--packsim_profile` flags of the `packsim` binary, which write into
+  `Simulation.profiler`: with the profiler on, the run writes a Kineto-format
+  Chrome JSON trace (gzip by default) next to the result file, also when the
+  run fails, and records it in `SimulationResult.profileTrace`. Recording
+  schedules no event, so every simulation output is the same with it on.
 - `Simulation.profiler` (`ProfilerConfig`) in `packsim/if/config.thrift` and
   `SimulationResult.profileTrace` (`ProfileTraceResult`) in
   `packsim/if/results.thrift`: the settings of an in-simulator profiler that

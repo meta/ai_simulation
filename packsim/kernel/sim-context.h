@@ -9,12 +9,14 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <utility>
 
 #include <folly/CppAttributes.h>
 
 #include "packsim/kernel/duration.h"
 #include "packsim/kernel/pdes/SimulationContext.h"
+#include "packsim/kernel/profile-recorder.h"
 #include "packsim/kernel/random.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/time.h"
@@ -166,6 +168,10 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
   // context write it, and it is read after the run, so it is not atomic.
   uint64_t messagesCompletedInError{0};
   Tracer tracer;
+  // The profiler's event buffer for this context; null when the simulation
+  // has no profiler (Simulation.profiler). Only this context's events record
+  // into it.
+  std::unique_ptr<ProfileRecorder> profiler;
 
  private:
   Scheduler* const scheduler_;
