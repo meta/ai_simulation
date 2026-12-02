@@ -83,6 +83,8 @@ class RingBuffer {
     destroyAll();
   }
 
+  // Exchange contents with `other` in O(1), without copying or moving any
+  // element.
   void swap(RingBuffer& other) noexcept {
     std::swap(storage_, other.storage_);
     std::swap(capacity_, other.capacity_);
@@ -91,14 +93,24 @@ class RingBuffer {
     std::swap(size_, other.size_);
   }
 
+  // Number of elements held.
   [[nodiscard]] size_t size() const noexcept {
     return size_;
   }
 
+  // Whether the buffer holds no elements.
   [[nodiscard]] bool empty() const noexcept {
     return size_ == 0;
   }
 
+  /**
+   * The element `i` places behind the front, without a bounds check.
+   *
+   * @param i  Index from the front, e.g. 0 for the front. Must be less than
+   *           `size()`.
+   *
+   * @return   The element at index `i`.
+   */
   T& operator[](size_t i) noexcept {
     return slot((head_ + i) & mask_);
   }
@@ -107,6 +119,16 @@ class RingBuffer {
     return slot((head_ + i) & mask_);
   }
 
+  /**
+   * The element `i` places behind the front, bounds-checked like
+   * `std::deque::at`.
+   *
+   * @param i  Index from the front, e.g. 0 for the front.
+   *
+   * @return   The element at index `i`.
+   *
+   * @throw std::out_of_range if `i` is not less than `size()`.
+   */
   T& at(size_t i) {
     checkBounds(i);
     return (*this)[i];
@@ -117,6 +139,7 @@ class RingBuffer {
     return (*this)[i];
   }
 
+  // The oldest element. The buffer must not be empty.
   T& front() noexcept {
     return (*this)[0];
   }
@@ -125,6 +148,12 @@ class RingBuffer {
     return (*this)[0];
   }
 
+  /**
+   * Append a copy of `v` at the back, growing the buffer when it is full.
+   * `v` may be an element of this buffer.
+   *
+   * @param v  The element to copy in.
+   */
   void push_back(const T& v) {
     if (size_ + 1 > capacity_) {
       // v may alias an element of this buffer; copy it before ensureCapacity
@@ -139,6 +168,12 @@ class RingBuffer {
     ++size_;
   }
 
+  /**
+   * Move `v` in at the back, growing the buffer when it is full. `v` may be
+   * an element of this buffer.
+   *
+   * @param v  The element to move in.
+   */
   void push_back(T&& v) {
     if (size_ + 1 > capacity_) {
       // v may alias an element of this buffer; move it out before
@@ -165,12 +200,17 @@ class RingBuffer {
     ++size_;
   }
 
+  /**
+   * Destroy the front element. The buffer must not be empty: as with
+   * `std::deque`, popping an empty buffer is undefined.
+   */
   void pop_front() {
     slot(head_).~T();
     head_ = (head_ + 1) & mask_;
     --size_;
   }
 
+  // Destroy every element, keeping the capacity for reuse.
   void clear() {
     destroyAll();
     head_ = 0;
@@ -218,6 +258,7 @@ class RingBuffer {
     size_t i_{0};
   };
 
+  // Iterators over the elements, front to back.
   Iter<T&, RingBuffer*> begin() {
     return {this, 0};
   }
