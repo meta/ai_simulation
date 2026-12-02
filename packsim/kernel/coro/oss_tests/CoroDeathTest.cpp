@@ -9,11 +9,13 @@
 #include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 
 #include <gtest/gtest.h>
 
 #include "packsim/kernel/coro/ResumeMode.h"
+#include "packsim/kernel/coro/SimBarrier.h"
 #include "packsim/kernel/coro/SimCancellableDelay.h"
 #include "packsim/kernel/coro/SimCoordRoutedBarrier.h"
 #include "packsim/kernel/coro/SimEvent.h"
@@ -75,6 +77,7 @@ using SimFutureDeathTest = CoroTestFixture;
 using SimQueueDeathTest = CoroTestFixture;
 using SimStopwatchDeathTest = CoroTestFixture;
 using SimCoordRoutedBarrierDeathTest = CoroTestFixture;
+using SimBarrierDeathTest = CoroTestFixture;
 
 // SimResultTask<void>'s fatal-only error contract: an uncaught exception
 // inside the coroutine body calls std::terminate(). Mirrors the SimTask
@@ -613,6 +616,34 @@ TEST_F(
         // XCHECK fires before any read of arrivals_.
       },
       "in-flight postArrival callbacks");
+}
+
+// Destructor aborts loudly if the last reference to a SimBarrier drops while a
+// round is only partly arrived -- pins the always-on XCHECK documented in
+// SimBarrier.h. The arrived participant's resume callback is still queued in
+// the barrier, so without the check that coroutine would never resume and
+// nothing would say why.
+//
+// Drives the state directly, like DestructorAbortsOnQueuedButUnfiredPostArrival
+// above: await_suspend with a noop_coroutine handle records one of two
+// arrivals. An arrival short of the last one schedules nothing, so the
+// statement never runs the scheduler.
+TEST_F(SimBarrierDeathTest, DestructorAbortsOnPartialArrival) {
+  // NOLINTNEXTLINE(facebook-gtest-expect-death)
+  ASSERT_DEATH(
+      {
+        Scheduler localScheduler;
+        SimContext localPart(&localScheduler, "participant");
+
+        auto barrier = std::make_shared<SimBarrier>(2);
+        // One of two arrivals: arrived_ is 1, one waiter is queued.
+        barrier->arrive(&localPart).await_suspend(std::noop_coroutine());
+
+        // Dropping the last reference runs ~SimBarrier(), whose arrival-count
+        // XCHECK fires.
+        barrier.reset();
+      },
+      "SimBarrier destructed with non-zero arrival count");
 }
 
 } // namespace packsim::coro
