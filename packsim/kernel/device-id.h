@@ -41,16 +41,19 @@ class FlexDeviceId {
    * Constructs a device ID from a vector of integers.
    *
    * @param vals Integer values to initialize the device ID
-   * @throws std::runtime_error if vals has more than kNumFlexDeviceIdFields
-   *         values
-   * @throws folly::ConversionError if a value exceeds 65535
+   * @throw std::runtime_error if vals has more than kNumFlexDeviceIdFields
+   *        values
+   * @throw folly::ConversionError if a value exceeds 65535
    */
   explicit FlexDeviceId(const std::vector<uint32_t>& vals);
 
   /**
-   * Constructs a device ID from a string representation.
+   * Constructs a device ID from the IPv6 text form `toString()` produces, each
+   * field one hextet written in hex, e.g. "1:2::3" for fields
+   * {1, 2, 0, 0, 0, 0, 0, 3} and "ffff::" for {65535, 0, 0, 0, 0, 0, 0, 0}.
    *
    * @param str String representation of the device ID
+   * @throw folly::IPAddressFormatException if str is not an IPv6 address
    */
   /* implicit */ FlexDeviceId(char const* str);
 
@@ -62,7 +65,8 @@ class FlexDeviceId {
   folly::ByteArray16 serialize() const;
 
   /**
-   * Converts the device ID to a string representation.
+   * Converts the device ID to its compressed IPv6 text form, e.g. "1:2::3"
+   * for fields {1, 2, 0, 0, 0, 0, 0, 3}.
    *
    * @return String representation of the device ID
    */
