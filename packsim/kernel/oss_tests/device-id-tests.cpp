@@ -48,7 +48,9 @@ TEST(FlexDeviceId, TooManyValuesThrows) {
       FlexDeviceId::kNumFlexDeviceIdFields + 1, 1);
   EXPECT_THAT(
       [&] { FlexDeviceId{tooMany}; },
-      ThrowsMessage<std::runtime_error>(HasSubstr("Too many values")));
+      ThrowsMessage<std::runtime_error>(
+          HasSubstr("Too many values for device ID vector: got 9, at most 8")))
+      << "the message names how many values arrived and the field limit";
 }
 
 TEST(FlexDeviceId, ValueAboveHextetRangeThrows) {

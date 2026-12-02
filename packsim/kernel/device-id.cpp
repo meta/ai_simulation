@@ -28,7 +28,12 @@ FlexDeviceId::FlexDeviceId(const folly::IPAddressV6& ipv6) {
 
 FlexDeviceId::FlexDeviceId(const std::vector<uint32_t>& vals) {
   if (vals.size() > kNumFlexDeviceIdFields) {
-    throw std::runtime_error("Too many values for device ID vector");
+    throw std::runtime_error(
+        folly::to<std::string>(
+            "Too many values for device ID vector: got ",
+            vals.size(),
+            ", at most ",
+            kNumFlexDeviceIdFields));
   }
   for (size_t i = 0; i < vals.size(); ++i) {
     values[i] = folly::to<uint16_t>(vals[i]);
