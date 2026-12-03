@@ -1,5 +1,7 @@
 # PackSim
 
+![PackSim](../website/static/img/packsim_banner.png)
+
 PackSim is a packet-level, discrete-event simulator for AI training fabrics. It
 models an RDMA network end to end — endpoints and their NICs, the queue pairs
 and transport running on them, the switches and their buffers, and the links
