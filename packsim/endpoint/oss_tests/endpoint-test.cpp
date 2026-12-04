@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -22,6 +23,7 @@
 #include "packsim/kernel/sim-context.h"
 #include "packsim/link-layer/eth-channel.h"
 #include "packsim/link-layer/eth-port.h"
+#include "packsim/link-layer/oss_tests/lambda-port-observer.h"
 #include "packsim/node/flex-node.h"
 #include "packsim/node/port-reachability.h"
 #include "packsim/transport/roce-base.h"
@@ -183,6 +185,8 @@ class CanPortsReachTest : public EndpointTestBase {
     auto switchPort =
         std::make_unique<EthernetPort>(&simCtx_, portSpeed, switchId);
     switchPort->setNode(switchNode);
+    // A port needs an observer before its channel state can change.
+    switchPort->setObserver(&switchPortObserver_);
 
     // Create channel connecting them (100ns delay)
     auto channel = std::make_shared<EthernetChannel>(100);
@@ -212,6 +216,10 @@ class CanPortsReachTest : public EndpointTestBase {
 
   FlexDeviceId switch1Id_;
   FlexDeviceId switch2Id_;
+
+  // Ignores the events of the switch-side ports. Declared before them so that
+  // it outlives them.
+  LambdaPortObserver switchPortObserver_;
 
   // Keep ports alive
   std::vector<std::unique_ptr<EthernetPort>> ports_;
@@ -306,6 +314,43 @@ TEST_F(CanPortsReachTest, SymmetricConnectivity) {
       << "reachability must be symmetric, else a path usable in one direction would be rejected in the other";
   EXPECT_TRUE(canReach1to2)
       << "ports 1 and 2 share switch1 and must be reachable";
+}
+
+// Reachability comes from the topology's forwarding, not from link state, so a
+// transport may keep the answers for a destination for the whole run: taking a
+// link down and bringing it back up changes none of them.
+TEST_F(CanPortsReachTest, LinkStateChangesLeaveEveryAnswerUnchanged) {
+  // Whether each port reaches each port, one row per source port.
+  const auto reachByPortPair = [this] {
+    std::vector<std::vector<bool>> reach(
+        ports_.size(), std::vector<bool>(ports_.size()));
+    for (size_t src = 0; src < ports_.size(); ++src) {
+      for (size_t dst = 0; dst < ports_.size(); ++dst) {
+        reach[src][dst] = endpoint_->canPortsReach(
+            ports_[src]->getFlexDeviceId(), ports_[dst]->getFlexDeviceId());
+      }
+    }
+    return reach;
+  };
+  const std::vector<std::vector<bool>> expected{
+      {true, true, false, false},
+      {true, true, false, false},
+      {false, false, true, true},
+      {false, false, true, true},
+  };
+  ASSERT_EQ(reachByPortPair(), expected)
+      << "ports 1 and 2 reach each other through switch1, and ports 3 and 4 through switch2";
+
+  for (size_t link = 0; link < ports_.size(); ++link) {
+    for (const ChannelState state : {ChannelState::DOWN, ChannelState::UP}) {
+      ports_[link]->setChannelState(state);
+      switchPorts_[link]->setChannelState(state);
+
+      EXPECT_EQ(reachByPortPair(), expected)
+          << "after the link of port " << link + 1 << " went "
+          << (state == ChannelState::DOWN ? "down" : "up");
+    }
+  }
 }
 
 // canPortsReach precondition errors need only the NIC config, not the traced
