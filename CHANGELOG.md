@@ -193,6 +193,9 @@ on `main` has the detail.
   `emitAckPacket` the credit to report, as a third argument, and `isPsnOk`
   takes whether the received packet's message holds a posted receive, before
   `ackRequested`; an override or a caller must change with them.
+- `Socket::onPacketSent` and `Socket::onPacketWrittenToMemory`, in
+  `packsim/transport/transport.h`, are no longer pure virtual and do nothing
+  unless overridden.
 
 ### Removed
 

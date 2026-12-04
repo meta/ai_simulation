@@ -190,9 +190,24 @@ class Socket {
   virtual ~Socket() = default;
 
   /* Port interface */
-  virtual void onPacketSent(const PacketPtr& pkt) = 0;
+  /**
+   * Transmit completion of a packet this socket built: the NIC has sent it
+   * or, on some transports, dropped it on the send path. A transport may
+   * report every packet, only some, or none. The default does nothing.
+   *
+   * @param pkt  The packet.
+   */
+  virtual void onPacketSent(const PacketPtr& /*pkt*/) {}
   virtual void onPacketRcvd(const PacketPtr& pkt) = 0;
-  virtual void onPacketWrittenToMemory(const PacketPtr& pkt) = 0;
+  /**
+   * The payload write of a received packet has completed. Only a transport
+   * that passes the packet to onPacketRcvd() before writing its payload calls
+   * this. A transport that holds the packet until the write completes passes
+   * it to onPacketRcvd() then and never calls this. The default does nothing.
+   *
+   * @param pkt  The received packet.
+   */
+  virtual void onPacketWrittenToMemory(const PacketPtr& /*pkt*/) {}
 
   uint16_t getSrcPort() const noexcept {
     return srcPort_;
