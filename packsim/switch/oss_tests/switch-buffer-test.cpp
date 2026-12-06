@@ -26,6 +26,7 @@
 #include "packsim/kernel/ceil-divide.h"
 #include "packsim/packet/pfc.h"
 #include "packsim/switch/buffer-tracker.h"
+#include "packsim/switch/cell-divider.h"
 #include "packsim/switch/simple-switch-buffer.h"
 
 using ::testing::ElementsAre;
@@ -909,6 +910,26 @@ TEST(SwitchBufferCellSizeTest, TestCellSizeSetAtEveryLevel) {
   }
 }
 
+// The four-argument constructor charges no overhead: a packet as large as a
+// cell fills one cell, and every packet takes ceil(bytes / cell) cells.
+TEST(BufferTrackerTest, FourArgumentConstructorChargesNoPerPacketOverhead) {
+  constexpr uint32_t kCellSizeBytes = 100;
+  Scheduler scheduler;
+  SimContext simCtx{&scheduler, 0};
+  const std::vector<uint32_t> sizes{1U, kCellSizeBytes, 101U, 4096U, 9000U};
+  const std::vector<uint32_t> expected{1U, 1U, 2U, 41U, 90U};
+
+  const BufferTracker tracker(&simCtx, kCellSizeBytes, {0U}, 1U);
+
+  const CellDivider& divider = tracker.queueTracker(0, 0).cellDivider;
+  std::vector<uint32_t> counted;
+  counted.reserve(sizes.size());
+  for (const uint32_t bytes : sizes) {
+    counted.emplace_back(divider.getCellsFromBytes(bytes));
+  }
+  EXPECT_EQ(expected, counted);
+}
+
 // Every queue event bumps the cumulative counters of its queue, its port and
 // its buffer, so a serialized port and buffer must report the totals of their
 // children. Crossing 4 GiB takes a few thousand packets, so these run once
@@ -1165,9 +1186,13 @@ TEST_F(BufferSerializeTests, TestPortsSerializeInAscendingPortOrder) {
 
 class SwitchBufferCbfcTest : public ::testing::Test {
  protected:
-  SimpleSwitchBuffer& makeBuffer(uint32_t rsvdCells, uint32_t maxSharedCells) {
+  SimpleSwitchBuffer& makeBuffer(
+      uint32_t rsvdCells,
+      uint32_t maxSharedCells,
+      uint32_t perPacketOverheadBytes = 0) {
     packsim::thrift::SwitchBufferConfig cfg;
     cfg.cellSizeBytes() = 100U;
+    cfg.perPacketOverheadBytes() = perPacketOverheadBytes;
     cfg.totalCells() = 100U;
     cfg.headroomPoolCells() = 10U;
     packsim::thrift::PriorityGroupBufferConfig pg;
@@ -1254,6 +1279,23 @@ TEST_F(SwitchBufferCbfcTest, CbfcManagedQueueAdmitsLosslessTrafficToHeadroom) {
 
   buf.removePacket(0, 0, 400, lossless);
   EXPECT_EQ(0u, buf.queueTracker(0, 0).stats.usedCells);
+}
+
+// A CBFC-managed queue holds credits for every cell a packet takes, its
+// overhead included: ceil((400 + 48) / 100) = 5.
+TEST_F(SwitchBufferCbfcTest, CbfcManagedQueueHoldsCreditsForTheOverheadToo) {
+  auto& buf = makeBuffer(
+      /*rsvdCells=*/0, /*maxSharedCells=*/0, /*perPacketOverheadBytes=*/48);
+  buf.setPortCbfcManaged(0);
+
+  uint16_t held = 0;
+  ASSERT_TRUE(buf.admitPacket(
+      0,
+      0,
+      400,
+      {.trafficClass = BufferTrafficClass::LOSSLESS, .heldCreditsOut = &held}));
+
+  EXPECT_EQ(5u, held);
 }
 
 // An unmanaged queue releases headroom first regardless of where the departing
@@ -1355,6 +1397,33 @@ TEST_F(SwitchBufferCapTest, UnlimitedPortSharedCapAdmitsIntoPgSharedCells) {
 
   EXPECT_TRUE(buf.admitPacket(0, 0, 100));
   EXPECT_EQ(1u, buf.queueStats(0, 0).usedSharedCells);
+}
+
+TEST_F(SwitchBufferCapTest, PerPacketOverheadIsChargedWithThePacket) {
+  packsim::thrift::PriorityGroupBufferConfig pg;
+  pg.maxSharedCells() = kUnlimitedCells;
+  auto cfg = makeConfig(pg);
+  cfg.ports()->at(0U).portMaxSharedCells() = kUnlimitedCells;
+  cfg.perPacketOverheadBytes() = 48U;
+  auto& buf = build(cfg);
+
+  ASSERT_TRUE(buf.admitPacket(0, 0, 100));
+
+  EXPECT_EQ(2u, buf.queueStats(0, 0).usedSharedCells);
+}
+
+TEST_F(SwitchBufferCapTest, PerPacketOverheadIsReleasedWithThePacket) {
+  packsim::thrift::PriorityGroupBufferConfig pg;
+  pg.maxSharedCells() = kUnlimitedCells;
+  auto cfg = makeConfig(pg);
+  cfg.ports()->at(0U).portMaxSharedCells() = kUnlimitedCells;
+  cfg.perPacketOverheadBytes() = 48U;
+  auto& buf = build(cfg);
+  ASSERT_TRUE(buf.admitPacket(0, 0, 100));
+
+  buf.removePacket(0, 0, 100);
+
+  EXPECT_EQ(0u, buf.queueStats(0, 0).usedCells);
 }
 
 TEST_F(SwitchBufferCapTest, PacketBeyondLosslessPgHeadroomIsDropped) {

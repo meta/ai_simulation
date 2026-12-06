@@ -248,6 +248,16 @@ struct SwitchBufferConfig {
   // thresholds (rsvdCells, maxHdrmCells, etc.) are in units of this size.
   9: uint32 cellSizeBytes = 254;
 
+  // Bytes the buffer stores with every packet besides the packet itself, such
+  // as a per-packet descriptor, counted with the packet when its cells are: a
+  // packet of B bytes takes ceil((B + perPacketOverheadBytes) / cellSizeBytes)
+  // cells. With 256-byte cells and 32 bytes of overhead, a 4,096-byte packet
+  // takes 17 cells instead of 16. 0, the default, counts the packet alone. On
+  // a port that runs credit-based flow control (CBFC), a credit is one cell,
+  // so each link's CbfcConfig.pktOvhdBytes must be at least this; otherwise a
+  // packet in headroom takes more cells than its sender paid credits for.
+  10: uint32 perPacketOverheadBytes = 0;
+
   // Total cells in this buffer, split as described above.
   20: uint32 totalCells;
 

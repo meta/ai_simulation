@@ -17,6 +17,11 @@ on `main` has the detail.
 - RoCEv2 reads `NicConfig.ackCoalescingFactor`: a data packet whose PSN is a
   multiple of it also asks for one cumulative ACK, sent once every packet up to
   it has arrived. The default, 2147483647, keeps ACKs on last packets only.
+- `SwitchBufferConfig.perPacketOverheadBytes` in
+  `packsim/if/switch_config.thrift`: bytes a switch buffer stores with every
+  packet besides the packet itself, such as a per-packet descriptor. A packet
+  of B bytes then takes `ceil((B + perPacketOverheadBytes) / cellSizeBytes)`
+  cells. Unset, it is 0 and packets take the cells they did before.
 - The `--packsim_profile` flags of the `packsim` binary, which write into
   `Simulation.profiler`: with the profiler on, the run writes a Kineto-format
   Chrome JSON trace (gzip by default) next to the result file, also when the

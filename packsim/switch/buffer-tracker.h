@@ -195,7 +195,8 @@ struct QueueTracker {
   SwitchStats* bufferStats{};
   SwitchStats* portStats{};
   // Counts the cells a packet takes in this queue. `BufferTracker` sets it
-  // from the buffer's cell size, together with `stats.cellSize`.
+  // from the buffer's cell size and per-packet overhead, together with
+  // `stats.cellSize`.
   CellDivider cellDivider;
   double alpha{0};
   // PFC resume threshold: when set, PFC resumes (XON) when available shared
@@ -276,7 +277,8 @@ class BufferTracker {
   void initialize(
       uint32_t cellSize,
       const std::vector<uint16_t>& ports,
-      uint8_t queuesPerPort);
+      uint8_t queuesPerPort,
+      uint32_t perPacketOverheadBytes);
 
   SimContext* const simCtx_;
   uint32_t cellSize_{254};

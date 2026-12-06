@@ -52,6 +52,10 @@ constexpr uint32_t kMaxFrameBytes = 9000;
 uint32_t getReferenceCells(const uint32_t bytes, const uint32_t cellSize) {
   return static_cast<uint32_t>((uint64_t{bytes} + cellSize - 1) / cellSize);
 }
+
+// A per-packet overhead that takes a packet of a whole number of cells into
+// one more cell.
+constexpr uint32_t kOverheadBytes = 48;
 } // namespace
 
 TEST(CellDividerGetCellsFromBytes, ComputesKnownCellCounts) {
@@ -67,6 +71,40 @@ TEST(CellDividerGetCellsFromBytes, ComputesKnownCellCounts) {
 TEST(CellDividerGetCellsFromBytes, DoesNotWrapNearUint32Max) {
   // `bytes + cellSize - 1` would wrap in 32 bits here.
   EXPECT_EQ(CellDivider(2).getCellsFromBytes(kMaxBytes), 2147483648U);
+}
+
+TEST(CellDividerGetCellsFromBytes, CountsThePerPacketOverheadWithThePacket) {
+  const CellDivider divider(256, kOverheadBytes);
+  EXPECT_EQ(divider.getCellsFromBytes(0), 1U);
+  EXPECT_EQ(divider.getCellsFromBytes(208), 1U);
+  EXPECT_EQ(divider.getCellsFromBytes(209), 2U);
+  EXPECT_EQ(divider.getCellsFromBytes(4096), 17U);
+}
+
+TEST(
+    CellDividerGetCellsFromBytes,
+    CountsAnOverheadSumPastUint32MaxAsUint32Max) {
+  EXPECT_EQ(
+      CellDivider(2, kOverheadBytes).getCellsFromBytes(kMaxBytes - 1),
+      2147483648U);
+}
+
+TEST(CellDividerGetCellsFromBytes, CountsTheOverheadInOneByteCells) {
+  EXPECT_EQ(CellDivider(1, kOverheadBytes).getCellsFromBytes(100), 148U);
+}
+
+TEST(
+    CellDividerGetCellsFromBytes,
+    MatchesWideDivisionWithOverheadForEveryJumboFrameSize) {
+  for (const uint32_t cellSize : {64U, 254U, 420U, 4096U}) {
+    const CellDivider divider(cellSize, kOverheadBytes);
+    for (uint32_t bytes = 0; bytes <= kMaxFrameBytes; ++bytes) {
+      ASSERT_EQ(
+          divider.getCellsFromBytes(bytes),
+          getReferenceCells(bytes + kOverheadBytes, cellSize))
+          << "bytes=" << bytes << " cellSize=" << cellSize;
+    }
+  }
 }
 
 TEST(CellDividerGetCellsFromBytes, MatchesWideDivisionAroundCellBoundaries) {

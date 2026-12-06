@@ -454,14 +454,15 @@ BufferTracker::BufferTracker(
     const std::vector<uint16_t>& portNums,
     const uint8_t queuesPerPort)
     : simCtx_(simCtx) {
-  initialize(cellSize, portNums, queuesPerPort);
+  initialize(cellSize, portNums, queuesPerPort, /*perPacketOverheadBytes=*/0);
 }
 
 void BufferTracker::initialize(
     const uint32_t cellSize,
     const std::vector<uint16_t>& portNums,
-    const uint8_t queuesPerPort) {
-  const CellDivider cellDivider(cellSize);
+    const uint8_t queuesPerPort,
+    const uint32_t perPacketOverheadBytes) {
+  const CellDivider cellDivider(cellSize, perPacketOverheadBytes);
   cellSize_ = cellSize;
   queuesPerPort_ = queuesPerPort;
   const size_t numPorts = portNums.size();

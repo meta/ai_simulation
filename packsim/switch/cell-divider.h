@@ -16,14 +16,19 @@ namespace packsim {
 /**
  * Counts the buffer cells a packet occupies for one fixed cell size without a
  * hardware division: the cell size's reciprocal is computed once, and each
- * count is a multiplication. The count is the ceiling of `bytes / cellSize`
- * for every 32-bit byte count and cell size, with no wrap near `UINT32_MAX`.
+ * count is a multiplication. The count is the ceiling of
+ * `(bytes + perPacketOverheadBytes) / cellSize` for every 32-bit byte count
+ * and cell size, with no wrap near `UINT32_MAX`: a sum past it counts as
+ * `UINT32_MAX` bytes.
  *
  * Example usage:
  *
  *      const CellDivider divider(254);
  *      // A 1500-byte packet in 254-byte cells occupies 6 cells.
  *      const uint32_t cells = divider.getCellsFromBytes(1500);
+ *      // With 48 bytes stored beside each packet, it occupies 7.
+ *      const uint32_t withOverhead =
+ *          CellDivider(254, 48).getCellsFromBytes(1500);
  */
 class CellDivider {
  public:
@@ -31,23 +36,32 @@ class CellDivider {
   constexpr CellDivider() noexcept = default;
 
   /**
-   * @param cellSize   Size of each cell in bytes.
+   * @param cellSize                 Size of each cell in bytes.
+   * @param perPacketOverheadBytes   Bytes the buffer stores with every packet
+   *                                 besides the packet itself.
    *
-   * @throw            std::invalid_argument if `cellSize` is 0.
+   * @throw                          std::invalid_argument if `cellSize` is 0.
    */
-  explicit CellDivider(const uint32_t cellSize)
-      : reciprocal_(getReciprocal(cellSize)) {}
+  explicit CellDivider(
+      const uint32_t cellSize,
+      const uint32_t perPacketOverheadBytes = 0)
+      : reciprocal_(getReciprocal(cellSize)),
+        perPacketOverheadBytes_(perPacketOverheadBytes) {}
 
   /**
-   * Given a number of bytes, return the number of cells needed: the ceiling of
-   * `bytes / cellSize`.
+   * Given a packet's size, return the number of cells it needs: the ceiling of
+   * `(packetBytes + perPacketOverheadBytes) / cellSize`.
    *
-   * @param bytes   Number of bytes to pack.
+   * @param packetBytes   Size of the packet in bytes.
    *
-   * @return        Number of cells required.
+   * @return              Number of cells required.
    */
   [[nodiscard]] uint32_t getCellsFromBytes(
-      const uint32_t bytes) const noexcept {
+      const uint32_t packetBytes) const noexcept {
+    const uint32_t bytes = packetBytes >
+            std::numeric_limits<uint32_t>::max() - perPacketOverheadBytes_
+        ? std::numeric_limits<uint32_t>::max()
+        : packetBytes + perPacketOverheadBytes_;
     if (reciprocal_ == 0) {
       return bytes;
     }
@@ -84,6 +98,8 @@ class CellDivider {
 
   // The cell size's reciprocal from `getReciprocal`; 0 for one-byte cells.
   uint64_t reciprocal_{0};
+  // Bytes counted with every packet besides its own.
+  uint32_t perPacketOverheadBytes_{0};
 };
 
 } // namespace packsim

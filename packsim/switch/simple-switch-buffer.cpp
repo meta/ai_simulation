@@ -96,7 +96,8 @@ void SimpleSwitchBuffer::buildBufferTracker(
     maxQueues = std::max(numQueues, maxQueues);
   }
 
-  bufTracker_.initialize(cellSize, ports, maxQueues);
+  bufTracker_.initialize(
+      cellSize, ports, maxQueues, *cfg.perPacketOverheadBytes());
 }
 
 uint16_t SimpleSwitchBuffer::wredDrop(
