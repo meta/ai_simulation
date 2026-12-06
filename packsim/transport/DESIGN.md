@@ -71,6 +71,8 @@ struct RoceTransportConfig {
   bool selectiveGapRepair = false;
   // RoceV2TransportConfig.creditFlowControl.
   bool creditFlowControl = false;
+  // RoceV2TransportConfig.maxUnackedPktsPerQp; 0 for no limit.
+  uint32_t maxUnackedPktsPerQp = 0;
 
   static RoceTransportConfig fromThrift(
       const packsim::thrift::TransportConfig& transport);
@@ -79,7 +81,8 @@ struct RoceTransportConfig {
 
 With `NONE` for both, you get optimistic RoCE (no loss recovery, no rate
 limiting). `creditFlowControl` makes a SEND wait for receive credit that the
-peer reports in its ACKs; see `if/roce_v2_config.thrift`.
+peer reports in its ACKs, and `maxUnackedPktsPerQp` caps the data packets a
+queue pair has not had acknowledged; see `if/roce_v2_config.thrift`.
 `RoceTransportBase::makeSocket()` turns the config into a factory for each
 strategy it selects, and the `RoceSocketBase` constructor calls them, so every
 socket builds and owns its own components.
@@ -110,7 +113,8 @@ round-robins across active sockets, with these priorities:
 1. Skip sockets either strategy blocks (`isSendBlocked()` on the error
    recovery, e.g. RNR back-off, or on the congestion control)
 2. Retransmit pending packets first (error recovery)
-3. Send new data from the queue
+3. Send new data from the queue, as many packets as the per-QP window has room
+   for; a full window sends nothing
 4. Remove socket from active set when nothing remains
 
 ### Multi-port behaviour

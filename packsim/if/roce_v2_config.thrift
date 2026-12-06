@@ -130,4 +130,14 @@ struct RoceV2TransportConfig {
   // whether real networks and hardware behave this way is not yet clear and may
   // need validating.
   3: bool creditFlowControl = false;
+  // Most data packets a queue pair keeps unacknowledged. Once this many have
+  // left since the last PSN an ACK covers, the queue pair sends no new data
+  // until a coalesced ACK (NicConfig.ackCoalescingFactor) or the ACK of its
+  // last message sent whole arrives. 0, the default, sets no limit. A limit
+  // needs NicConfig.ackCoalescingFactor set and no larger, e.g. 64 with 4, so
+  // that every window holds a packet that asks for an ACK. With
+  // NicConfig.outofOrderPktSupport, an ACK can arrive before earlier packets
+  // do, and the ACK that leaves no sent message unacknowledged frees those
+  // packets too, so reordering can exceed the limit.
+  6: i32 maxUnackedPktsPerQp = 0;
 }

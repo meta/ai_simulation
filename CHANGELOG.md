@@ -10,6 +10,10 @@ on `main` has the detail.
 
 ### Added
 
+- `RoceV2TransportConfig.maxUnackedPktsPerQp`: the most data packets a RoCEv2
+  queue pair keeps unacknowledged. Beyond it, new data waits for a coalesced
+  ACK (`NicConfig.ackCoalescingFactor`, which a limit needs, at most the limit)
+  or for the ACK of the last message sent whole. 0, the default, sets no limit.
 - RoCEv2 reads `NicConfig.ackCoalescingFactor`: a data packet whose PSN is a
   multiple of it also asks for one cumulative ACK, sent once every packet up to
   it has arrived. The default, 2147483647, keeps ACKs on last packets only.

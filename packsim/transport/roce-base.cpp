@@ -108,12 +108,23 @@ uint64_t devicePairKey(
  *
  * @return           The factor, if set.
  *
- * @throw std::invalid_argument  Below 1, or with credit flow control or GBN.
+ * @throw std::invalid_argument  Below 1, or with credit flow control or GBN;
+ *                               or above maxUnackedPktsPerQp, which needs it.
  */
 std::optional<uint32_t> resolveAckCoalescingFactor(
     const packsim::thrift::NicConfig& nicConfig,
     const RoceTransportConfig& roceCfg) {
   const int32_t factor = *nicConfig.ackCoalescingFactor();
+  const uint32_t window = roceCfg.maxUnackedPktsPerQp;
+  if (window > 0 && (factor < 1 || static_cast<uint32_t>(factor) > window)) {
+    throw std::invalid_argument(
+        fmt::format(
+            "RoceV2TransportConfig.maxUnackedPktsPerQp {} needs "
+            "NicConfig.ackCoalescingFactor set and at most {}, got {}",
+            window,
+            window,
+            factor));
+  }
   if (factor == std::numeric_limits<int32_t>::max()) {
     return std::nullopt;
   }
@@ -173,6 +184,15 @@ RoceTransportConfig RoceTransportConfig::fromThrift(
           throw std::invalid_argument("unsupported RoCE loss recovery config");
       }
       config.creditFlowControl = *roceThriftConfig.creditFlowControl();
+      if (*roceThriftConfig.maxUnackedPktsPerQp() < 0) {
+        throw std::invalid_argument(
+            fmt::format(
+                "RoceV2TransportConfig.maxUnackedPktsPerQp must be at least 0, "
+                "got {}",
+                *roceThriftConfig.maxUnackedPktsPerQp()));
+      }
+      config.maxUnackedPktsPerQp =
+          static_cast<uint32_t>(*roceThriftConfig.maxUnackedPktsPerQp());
       return config;
     }
     // @oss-disable
@@ -205,7 +225,8 @@ RoceSocketBase::RoceSocketBase(
     const CongestionControlFactory& congestionControlFactory)
     : Socket(transport, src, dst, srcPort, localQPN, remoteQPN, workload),
       egressPortKey_{devicePairKey(src, dst)},
-      creditFlowControl_{transport->roceCfg_.creditFlowControl} {
+      creditFlowControl_{transport->roceCfg_.creditFlowControl},
+      maxUnackedPkts_{transport->roceCfg_.maxUnackedPktsPerQp} {
   dstPort_ = kRoceV2UdpPort;
   dataCos_ = transport->dataCos_;
   ackCos_ = transport->ackCos_;
@@ -272,7 +293,7 @@ void RoceSocketBase::recv(Message* msg) {
 }
 
 std::tuple<bool, uint32_t> RoceSocketBase::sendBytes(uint32_t quota) {
-  if (isQpFailed()) {
+  if (isQpFailed() || getWindowRoomPkts() == 0) {
     return std::make_tuple(false, uint32_t{0});
   }
 
@@ -299,9 +320,16 @@ std::tuple<bool, uint32_t> RoceSocketBase::sendBytes(uint32_t quota) {
     }
     const bool startOfMsg = msgBytesSent_ == 0;
     const auto msgBytesRemain = msg->sizeBytes - msgBytesSent_;
-    const uint32_t remainingQuota = gate == CreditGate::SEND_FIRST_PACKET
+    uint32_t remainingQuota = gate == CreditGate::SEND_FIRST_PACKET
         ? std::min(quota - sentBytes, uint32_t{kMaxRdmaPayload})
         : quota - sentBytes;
+    // With a window, a chunk of N bytes takes ceil(N / kMaxRdmaPayload) PSNs,
+    // at least one, of the room it has.
+    const std::optional<uint32_t> roomPkts = getWindowRoomPkts();
+    if (roomPkts) {
+      remainingQuota = static_cast<uint32_t>(std::min<uint64_t>(
+          remainingQuota, uint64_t{*roomPkts} * kMaxRdmaPayload));
+    }
     uint32_t sendSize;
     bool endOfMsg;
     if (msgBytesRemain <= remainingQuota) {
@@ -316,10 +344,13 @@ std::tuple<bool, uint32_t> RoceSocketBase::sendBytes(uint32_t quota) {
       msgBytesSent_ += sendSize;
     }
     sentBytes += sendSize;
+    const uint64_t chunkPkts = std::max<uint64_t>(
+        1, (sendSize + kMaxRdmaPayload - 1) / kMaxRdmaPayload);
 
     // A message that credit-based flow control holds must not follow in this
     // turn: the turn would then end with no packet that calls back once sent.
     moreToSend = sentBytes < quota && !queuedMsgs_.empty() &&
+        (!roomPkts || *roomPkts > chunkPkts) &&
         gate != CreditGate::SEND_FIRST_PACKET &&
         !isHeldForCredit(*queuedMsgs_.front());
     XLOGF(
@@ -392,6 +423,9 @@ void RoceSocketBase::fetchDataAndSend(
     throw std::runtime_error(
         fmt::format(
             "Bytes remaining after sending all packets: {}", bytesLeft));
+  }
+  if (endOfMsg) {
+    sentMsgsEndPsn_ = txPsn_;
   }
 }
 
@@ -552,6 +586,10 @@ void RoceSocketBase::onPacketRcvd(const PacketPtr& pktPtr) {
     // It completes no message (RoceSendInfo::isCoalescedAck).
     *stats_.recvdAckPkts() += 1;
     *transport()->cosStats_.at(ackCos_).recvdAckPkts() += 1;
+    if (maxUnackedPkts_ > 0) {
+      ackedPsn_ = std::max(ackedPsn_, pkt->psn);
+      transport()->socketReady(this);
+    }
     return;
   }
 
@@ -859,6 +897,14 @@ void RoceSocketBase::trackCoalescedAckRequest(
   }));
 }
 
+std::optional<uint32_t> RoceSocketBase::getWindowRoomPkts() const noexcept {
+  if (maxUnackedPkts_ == 0) {
+    return std::nullopt;
+  }
+  const uint32_t unackedPkts = txPsn_ - ackedPsn_;
+  return unackedPkts >= maxUnackedPkts_ ? 0 : maxUnackedPkts_ - unackedPkts;
+}
+
 uint16_t RoceSocketBase::getRecvCredit(
     const bool packetTakesRecv) const noexcept {
   const size_t posted = expectedMsgs_.size();
@@ -1028,6 +1074,11 @@ void RoceSocketBase::completeAckedMessages(
       }
     }
   }
+  // Before the completions: a subscriber that sends its next message at once
+  // must see the window this ACK opens.
+  if (maxUnackedPkts_ > 0 && sentMsgs_.empty()) {
+    ackedPsn_ = std::max(ackedPsn_, sentMsgsEndPsn_);
+  }
 
   while (!completedSendMsgs_.empty()) {
     const auto it = completedSendMsgs_.find(nextSendCqeSequenceNum_);
@@ -1063,7 +1114,6 @@ void RoceSocketBase::ackRcvd(
   if (!result.isStale && !completionAlreadyApplied && mayComplete) {
     completeAckedMessages(seqNum, result);
   }
-
   *stats_.recvdAckPkts() += 1;
   *transport()->cosStats_.at(ackCos_).recvdAckPkts() += 1;
 

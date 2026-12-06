@@ -56,6 +56,8 @@ struct RoceTransportConfig {
   bool selectiveGapRepair = false;
   // RoceV2TransportConfig.creditFlowControl.
   bool creditFlowControl = false;
+  // RoceV2TransportConfig.maxUnackedPktsPerQp; 0 for no limit.
+  uint32_t maxUnackedPktsPerQp = 0;
 
   /**
    * Build the config from the `roceV2` thrift transport variant. Single source
@@ -384,6 +386,9 @@ class RoceSocketBase : public Socket,
 
   // Execute a retransmit batch from error recovery.
   uint64_t executeRetransmit(uint64_t quota);
+  // The data packets maxUnackedPkts_ lets this queue pair send now;
+  // std::nullopt without a limit.
+  std::optional<uint32_t> getWindowRoomPkts() const noexcept;
 
  protected:
   friend class RoceTransportBase;
@@ -423,6 +428,13 @@ class RoceSocketBase : public Socket,
   folly::F14FastMap<size_t, uint32_t> bytesReceivedPerMsg_;
   // RoceTransportConfig::creditFlowControl of this socket's transport.
   const bool creditFlowControl_;
+  // RoceTransportConfig::maxUnackedPktsPerQp of this socket's transport. With
+  // a limit, every PSN below ackedPsn_ counts as acknowledged (see the thrift
+  // field on reordering), and sentMsgsEndPsn_ follows the last packet of the
+  // last message sent whole.
+  const uint32_t maxUnackedPkts_;
+  uint32_t ackedPsn_{1};
+  uint32_t sentMsgsEndPsn_{1};
   // From a sender that coalesces ACKs: every PSN below rxInOrderPsn_ has
   // arrived, rxEarlyPsns_ holds those above it that have, and
   // rxCoalescedAckReqPsns_ the coalesced ACK requests not answered yet.

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -56,11 +57,13 @@ class RoceAckCoalescingTest : public RoceTransportSimTest {
   Acks send(const std::vector<uint32_t>& sizesBytes, const int32_t factor) {
     const packsim::thrift::NicConfig dstNicCfg = nicCfg_;
     nicCfg_.ackCoalescingFactor() = factor;
-    RoceTransportBase src(&simCtx_, srcId_, &nicCfg_, RoceTransportConfig{});
+    RoceTransportBase src(&simCtx_, srcId_, &nicCfg_, roceCfg_);
     RoceTransportBase dst(&simCtx_, dstId_, &dstNicCfg, dstRoceCfg_);
     Acks acks;
     src.setSendPacketFn([this, &src, &dst](const PacketPtr& pkt) {
-      const auto it = extraDelayNs_.find(pkt.as<RocePacket>()->psn);
+      const uint32_t psn = pkt.as<RocePacket>()->psn;
+      dataSentNs_.try_emplace(psn, simCtx_.nowNs());
+      const auto it = extraDelayNs_.find(psn);
       const uint64_t extraNs = it == extraDelayNs_.end() ? 0 : it->second;
       src.onPacketSent(pkt, nullptr);
       simCtx_.schedule(
@@ -75,25 +78,39 @@ class RoceAckCoalescingTest : public RoceTransportSimTest {
       const RocePacket& roce = *pkt.as<RocePacket>();
       acks.emplace_back(roce.psn, roce.isCoalescedAck);
       lastAckArrivalNs_ = simCtx_.nowNs() + kWireDelayNs;
+      if (roce.isCoalescedAck && !firstCoalescedAckArrivalNs_.has_value()) {
+        firstCoalescedAckArrivalNs_ = lastAckArrivalNs_;
+      }
       return deliver(dst, src, pkt);
     });
     src.setOnPfcStateChangedCallback([](uint8_t, PfcState) {});
     dst.setOnPfcStateChangedCallback([](uint8_t, PfcState) {});
-    src.setOnMessageAckedCallback(
-        [this](Message*) { ackedNs_ = simCtx_.nowNs(); });
-    dst.setOnMessageReceivedCallback([](Message*) {});
-    Socket* const srcSocket = src.connect(dstId_, 1234, 0, 0);
-    Socket* const dstSocket = dst.connect(srcId_, 2345, 0, 0);
-    std::vector<Message> sends(sizesBytes.size());
+    std::vector<Message> sends(sizesBytes.size() + postOnFirstAckBytes_.size());
     for (size_t i = 0; i < sends.size(); ++i) {
-      sends[i].sizeBytes = sizesBytes[i];
+      sends[i].sizeBytes = i < sizesBytes.size()
+          ? sizesBytes[i]
+          : postOnFirstAckBytes_[i - sizesBytes.size()];
       sends[i].srcIdx = srcId_;
       sends[i].dstIdx = dstId_;
     }
+    Socket* srcSocket = nullptr;
+    src.setOnMessageAckedCallback([&, this](Message*) {
+      if (ackedNs_ == 0) {
+        for (size_t i = sizesBytes.size(); i < sends.size(); ++i) {
+          srcSocket->send(&sends[i]);
+        }
+      }
+      ackedNs_ = simCtx_.nowNs();
+    });
+    dst.setOnMessageReceivedCallback([](Message*) {});
+    srcSocket = src.connect(dstId_, 1234, 0, 0);
+    Socket* const dstSocket = dst.connect(srcId_, 2345, 0, 0);
     std::vector<Message> recvs = sends;
-    simCtx_.scheduleNow([srcSocket, dstSocket, &sends, &recvs] {
-      for (size_t i = 0; i < sends.size(); ++i) {
-        dstSocket->recv(&recvs[i]);
+    simCtx_.scheduleNow([&] {
+      for (Message& recv : recvs) {
+        dstSocket->recv(&recv);
+      }
+      for (size_t i = 0; i < sizesBytes.size(); ++i) {
         srcSocket->send(&sends[i]);
       }
     });
@@ -104,6 +121,8 @@ class RoceAckCoalescingTest : public RoceTransportSimTest {
 
   // The receiver's transport config.
   RoceTransportConfig dstRoceCfg_;
+  // SENDs the sender posts from its first completion, as a collective does.
+  std::vector<uint32_t> postOnFirstAckBytes_;
 
   // How much longer than kWireDelayNs the data packet with each PSN takes to
   // arrive, in ns; none for the rest.
@@ -114,6 +133,12 @@ class RoceAckCoalescingTest : public RoceTransportSimTest {
   uint64_t lastAckArrivalNs_{0};
   // The ACKs the sender received.
   int64_t srcRecvdAckPkts_{0};
+  // When the first coalesced ACK reached the sender, in ns.
+  std::optional<uint64_t> firstCoalescedAckArrivalNs_;
+  // When the sender sent each data packet, by PSN, in ns.
+  std::map<uint32_t, uint64_t> dataSentNs_;
+  // The sender's transport config.
+  RoceTransportConfig roceCfg_;
 };
 
 // PSNs 4 and 8 ask for coalesced ACKs, and PSN 10 for the message's own.
@@ -163,6 +188,113 @@ TEST_F(RoceAckCoalescingTest, AReceiverWithGoBackNAborts) {
   dstRoceCfg_.errorRecovery = RoceTransportConfig::ErrorRecovery::GO_BACK_N;
 
   EXPECT_DEATH(send({2 * kPacketBytes}, /*factor=*/2), "needs the receiver's");
+}
+
+// With a window of 2, PSN 3 waits for the ACK that PSN 2 asks for.
+TEST_F(RoceAckCoalescingTest, AFullWindowWaitsForACoalescedAck) {
+  roceCfg_.maxUnackedPktsPerQp = 2;
+
+  send({4 * kPacketBytes}, /*factor=*/2);
+
+  ASSERT_TRUE(firstCoalescedAckArrivalNs_.has_value());
+  EXPECT_GE(dataSentNs_.at(3), *firstCoalescedAckArrivalNs_);
+}
+
+// The control for the test above.
+TEST_F(RoceAckCoalescingTest, WithoutAWindowDataDoesNotWaitForAnAck) {
+  send({4 * kPacketBytes}, /*factor=*/2);
+
+  ASSERT_TRUE(firstCoalescedAckArrivalNs_.has_value());
+  EXPECT_LT(dataSentNs_.at(3), *firstCoalescedAckArrivalNs_);
+}
+
+// PSNs 1 to 4 fill the window, and PSN 4, which asks for the coalesced ACK, is
+// held back. The first SEND's ACK leaves no sent message unacknowledged, which
+// frees that SEND's two packets long before the coalesced ACK arrives.
+TEST_F(RoceAckCoalescingTest, TheAckOfTheLastSentMessageOpensTheWindow) {
+  nicCfg_.outofOrderPktSupport() = true;
+  extraDelayNs_[4] = 10'000;
+  roceCfg_.maxUnackedPktsPerQp = 4;
+
+  send({2 * kPacketBytes, 4 * kPacketBytes}, /*factor=*/4);
+
+  ASSERT_TRUE(firstCoalescedAckArrivalNs_.has_value());
+  EXPECT_LT(dataSentNs_.at(5), *firstCoalescedAckArrivalNs_);
+}
+
+// The coalesced ACK for PSN 2 covers every PSN up to it, so a window no larger
+// than the factor empties at each request.
+TEST_F(RoceAckCoalescingTest, AWindowAsSmallAsTheFactorDoesNotStall) {
+  roceCfg_.maxUnackedPktsPerQp = 2;
+
+  send({6 * kPacketBytes}, /*factor=*/2);
+
+  EXPECT_GT(ackedNs_, 0U) << "the SEND never completed";
+}
+
+// The first SEND's ACK frees only its own two packets: the second SEND, still
+// partly sent, stays unacknowledged, so PSN 7 waits for the coalesced ACK.
+TEST_F(RoceAckCoalescingTest, APartlySentMessageStaysUnacknowledged) {
+  nicCfg_.outofOrderPktSupport() = true;
+  extraDelayNs_[4] = 10'000;
+  roceCfg_.maxUnackedPktsPerQp = 4;
+
+  send({2 * kPacketBytes, 8 * kPacketBytes}, /*factor=*/4);
+
+  ASSERT_TRUE(firstCoalescedAckArrivalNs_.has_value());
+  EXPECT_GE(dataSentNs_.at(7), *firstCoalescedAckArrivalNs_);
+}
+
+// Six 1-byte SENDs take a packet each, so a window of 2 lets PSN 5 go only
+// after an ACK for PSN 3 or 4 has come back.
+TEST_F(RoceAckCoalescingTest, AWindowCountsPacketsNotBytes) {
+  roceCfg_.maxUnackedPktsPerQp = 2;
+
+  send(std::vector<uint32_t>(6, 1), /*factor=*/2);
+
+  EXPECT_GE(dataSentNs_.at(5), dataSentNs_.at(3) + 2 * kWireDelayNs);
+}
+
+// With out-of-order delivery the first SEND's ACK comes before its late PSN 1
+// and frees it too, so PSNs 3 and 4 leave while PSN 1 is still on the wire.
+TEST_F(RoceAckCoalescingTest, AnEarlyMessageAckAlsoFreesItsLatePackets) {
+  nicCfg_.outofOrderPktSupport() = true;
+  extraDelayNs_[1] = 10'000;
+  roceCfg_.maxUnackedPktsPerQp = 2;
+
+  send({2 * kPacketBytes, 2 * kPacketBytes}, /*factor=*/2);
+
+  EXPECT_LT(dataSentNs_.at(4), dataSentNs_.at(1) + kWireDelayNs + 10'000);
+}
+
+// SEND A's completion posts B and C at once. A's ACK opens the window before
+// the completion runs, so B and C leave together.
+TEST_F(RoceAckCoalescingTest, AnAckOpensTheWindowBeforeItsCompletions) {
+  roceCfg_.maxUnackedPktsPerQp = 2;
+  postOnFirstAckBytes_ = {1, 1};
+
+  send({1}, /*factor=*/2);
+
+  EXPECT_LT(dataSentNs_.at(3), dataSentNs_.at(2) + 2 * kWireDelayNs);
+}
+
+TEST_F(RoceAckCoalescingTest, AWindowWithoutAFactorIsRejected) {
+  roceCfg_.maxUnackedPktsPerQp = 4;
+
+  EXPECT_THAT(
+      [&] { RoceTransportBase(&simCtx_, srcId_, &nicCfg_, roceCfg_); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "RoceV2TransportConfig.maxUnackedPktsPerQp 4 needs "
+          "NicConfig.ackCoalescingFactor set and at most 4, got 2147483647")));
+}
+
+TEST_F(RoceAckCoalescingTest, AFactorAboveTheWindowIsRejected) {
+  nicCfg_.ackCoalescingFactor() = 8;
+  roceCfg_.maxUnackedPktsPerQp = 4;
+
+  EXPECT_THAT(
+      [&] { RoceTransportBase(&simCtx_, srcId_, &nicCfg_, roceCfg_); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr("at most 4, got 8")));
 }
 
 TEST_F(RoceAckCoalescingTest, AFactorBelowOneIsRejected) {

@@ -136,6 +136,28 @@ TEST(RoceTransportConfigFromThrift, CreditFlowControlIsMapped) {
   EXPECT_TRUE(cfg.creditFlowControl);
 }
 
+TEST(RoceTransportConfigFromThrift, MaxUnackedPktsPerQpIsMapped) {
+  auto transport =
+      makeRoce(makeDummyCongestionControl(), makeDummyLossRecovery());
+  transport.roceV2()->maxUnackedPktsPerQp() = 512;
+
+  const auto cfg = RoceTransportConfig::fromThrift(transport);
+
+  EXPECT_EQ(cfg.maxUnackedPktsPerQp, 512U);
+}
+
+TEST(RoceTransportConfigFromThrift, NegativeMaxUnackedPktsPerQpThrows) {
+  auto transport =
+      makeRoce(makeDummyCongestionControl(), makeDummyLossRecovery());
+  transport.roceV2()->maxUnackedPktsPerQp() = -1;
+
+  EXPECT_THAT(
+      [&] { RoceTransportConfig::fromThrift(transport); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "RoceV2TransportConfig.maxUnackedPktsPerQp must be at least 0, got "
+          "-1")));
+}
+
 TEST(RoceTransportConfigFromThrift, ComposableDcqcnPlusGoBackN) {
   const auto cfg = RoceTransportConfig::fromThrift(
       makeRoce(makeDcqcnCongestionControl(), makeGoBackNLossRecovery(3)));
