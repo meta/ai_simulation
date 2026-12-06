@@ -15,11 +15,13 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <set>
 #include <tuple>
 #include <utility>
 
 #include <folly/CppAttributes.h>
 #include <folly/container/F14Map.h>
+#include <folly/container/F14Set.h>
 #include <folly/logging/xlog.h>
 
 #include "packsim/if/gen-cpp2/config_types.h"
@@ -295,6 +297,14 @@ class RoceSocketBase : public Socket,
   virtual void createAndSendPkt(const SendInfo& info);
   virtual RoceTransportBase* transport() const;
   void emitAckPacket(uint32_t seqNum, uint32_t psn, uint16_t recvCredit);
+  /**
+   * Record a data packet from a sender that coalesces ACKs, and send the
+   * coalesced ACK its arrival makes due, if any.
+   *
+   * @param pkt           The packet, which isPsnOk accepted.
+   * @param ackRequested  In/out: CLEARED for a coalesced ACK request.
+   */
+  void trackCoalescedAckRequest(const RocePacket& pkt, bool& ackRequested);
 
   /**
    * The credit an ACK reports: the receives posted on this socket beyond any
@@ -413,6 +423,12 @@ class RoceSocketBase : public Socket,
   folly::F14FastMap<size_t, uint32_t> bytesReceivedPerMsg_;
   // RoceTransportConfig::creditFlowControl of this socket's transport.
   const bool creditFlowControl_;
+  // From a sender that coalesces ACKs: every PSN below rxInOrderPsn_ has
+  // arrived, rxEarlyPsns_ holds those above it that have, and
+  // rxCoalescedAckReqPsns_ the coalesced ACK requests not answered yet.
+  uint32_t rxInOrderPsn_{1};
+  folly::F14FastSet<uint32_t> rxEarlyPsns_;
+  std::set<uint32_t> rxCoalescedAckReqPsns_;
   // Credit-based flow control: the receives the peer last reported posted,
   // less the SENDs started against them since.
   uint16_t recvCredits_{0};
@@ -627,6 +643,8 @@ class RoceTransportBase : public Transport {
 
   // Configuration for socket creation.
   RoceTransportConfig roceCfg_;
+  // NicConfig.ackCoalescingFactor; std::nullopt for its default.
+  const std::optional<uint32_t> ackCoalescingFactor_;
 
   // Encapsulation overhead in bytes (computed in constructor).
   uint32_t encapBytes_{0};

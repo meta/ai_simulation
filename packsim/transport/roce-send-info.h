@@ -43,13 +43,17 @@ struct RoceSendInfo {
   // first packet of a send chunk, so the sender learns the receiver's credit
   // early.
   bool creditAckReq{false};
+  // Asks for an ACK: its PSN is a multiple of NicConfig.ackCoalescingFactor.
+  bool coalescedAckReq{false};
+  // A coalesced ACK: it acknowledges every PSN below `psn`, completing nothing.
+  bool isCoalescedAck{false};
   uint32_t writeImmData{0};
   uint32_t sendOrWriteData{0};
 
   // Whether this data packet asks the receiver for an ACK: the last packet of
-  // every message does, and creditAckReq adds the first packet of a send chunk.
+  // every message does, and creditAckReq and coalescedAckReq add their own.
   bool asksForAck() const noexcept {
-    return isLastPkt || creditAckReq;
+    return isLastPkt || creditAckReq || coalescedAckReq;
   }
 };
 

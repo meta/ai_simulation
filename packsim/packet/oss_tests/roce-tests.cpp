@@ -94,6 +94,8 @@ TEST(RocePacketReset, RestoresRoceFieldDefaults) {
   pkt.recvCredit = 17;
   pkt.egressNicPort = 3;
   pkt.dstNicPort = 5;
+  pkt.isCoalescedAck = true;
+  pkt.coalescesAcks = true;
 
   pkt.reset();
 
@@ -112,6 +114,8 @@ TEST(RocePacketReset, RestoresRoceFieldDefaults) {
   EXPECT_EQ(pkt.recvCredit, 0u);
   EXPECT_FALSE(pkt.egressNicPort.has_value());
   EXPECT_FALSE(pkt.dstNicPort.has_value());
+  EXPECT_FALSE(pkt.isCoalescedAck);
+  EXPECT_FALSE(pkt.coalescesAcks);
 }
 
 TEST(RoceWritePacketReset, RestoresTheDestinationAndTheRoceFields) {

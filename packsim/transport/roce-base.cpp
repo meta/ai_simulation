@@ -100,6 +100,40 @@ uint64_t devicePairKey(
   return flexDeviceIdSum(srcId) + flexDeviceIdSum(dstId);
 }
 
+/**
+ * Read NicConfig.ackCoalescingFactor; std::nullopt for its default.
+ *
+ * @param nicConfig  The NIC's config.
+ * @param roceCfg    The transport's config.
+ *
+ * @return           The factor, if set.
+ *
+ * @throw std::invalid_argument  Below 1, or with credit flow control or GBN.
+ */
+std::optional<uint32_t> resolveAckCoalescingFactor(
+    const packsim::thrift::NicConfig& nicConfig,
+    const RoceTransportConfig& roceCfg) {
+  const int32_t factor = *nicConfig.ackCoalescingFactor();
+  if (factor == std::numeric_limits<int32_t>::max()) {
+    return std::nullopt;
+  }
+  if (factor < 1) {
+    throw std::invalid_argument(
+        fmt::format(
+            "NicConfig.ackCoalescingFactor must be at least 1, got {}",
+            factor));
+  }
+  if (roceCfg.creditFlowControl ||
+      roceCfg.errorRecovery != RoceTransportConfig::ErrorRecovery::NONE) {
+    throw std::invalid_argument(
+        fmt::format(
+            "NicConfig.ackCoalescingFactor {} needs "
+            "RoceV2TransportConfig.creditFlowControl off and no loss recovery",
+            factor));
+  }
+  return static_cast<uint32_t>(factor);
+}
+
 } // namespace
 
 RoceTransportConfig RoceTransportConfig::fromThrift(
@@ -325,10 +359,12 @@ void RoceSocketBase::fetchDataAndSend(
       getDstId().toString());
   uint32_t bytesLeft = bytes;
   bool isFirstPkt = true;
+  const auto& factor = transport()->ackCoalescingFactor_;
 
   while (bytesLeft > 0 || isFirstPkt) {
     const uint32_t pktSize = std::min(bytesLeft, uint32_t{kMaxRdmaPayload});
     const bool isLastPkt = (bytesLeft == pktSize);
+    const bool coalescedAckReq = factor.has_value() && txPsn_ % *factor == 0;
     const Time readDelay = transport_->nicDatapath().reserveTx(
         {.payloadRead = INicDatapath::PayloadAccess{.bytes = pktSize}});
     const SendInfo info(
@@ -345,6 +381,7 @@ void RoceSocketBase::fetchDataAndSend(
          .carriesWriteDest = isFirstPkt && startOfMsg && msg.isWrite &&
              msg.writeAddr.has_value(),
          .creditAckReq = isFirstPkt && creditFlowControl_,
+         .coalescedAckReq = coalescedAckReq,
          .writeImmData = msg.writeImmData,
          .sendOrWriteData = msg.sendOrWriteData});
     scheduleSend(readDelay, info);
@@ -381,6 +418,8 @@ void RoceSocketBase::roceEncap(
     rocePkt->setOpcode(info.isFirstPkt, info.isLastPkt);
   }
   rocePkt->isAck = info.isAck;
+  rocePkt->isCoalescedAck = info.isCoalescedAck;
+  rocePkt->coalescesAcks = transport()->ackCoalescingFactor_.has_value();
   rocePkt->isNack = info.isNack;
   rocePkt->isCnp = info.isCnp;
   if ((info.nackTime != UINT8_MAX) && info.isNack) {
@@ -509,6 +548,13 @@ void RoceSocketBase::onPacketRcvd(const PacketPtr& pktPtr) {
   const auto sendSeqNum = pkt->sequenceNum;
   const bool isLastPkt = pkt->isLastPkt();
 
+  if (pkt->isCoalescedAck) {
+    // It completes no message (RoceSendInfo::isCoalescedAck).
+    *stats_.recvdAckPkts() += 1;
+    *transport()->cosStats_.at(ackCos_).recvdAckPkts() += 1;
+    return;
+  }
+
   if (pkt->isAck) {
     return ackRcvd(sendSeqNum, pkt->psn, pkt->recvCredit);
   }
@@ -583,6 +629,7 @@ void RoceSocketBase::onPacketRcvd(const PacketPtr& pktPtr) {
   *cosStat.recvdDataBytes() += encapPktSize;
   *cosStat.recvdDataPkts() += 1;
 
+  trackCoalescedAckRequest(*pkt, ackRequested);
   if (ackRequested) {
     emitAckPacket(
         sendSeqNum, pkt->psn, getRecvCredit(/*packetTakesRecv=*/!pkt->isWrite));
@@ -773,6 +820,43 @@ void RoceSocketBase::emitAckPacket(
       .sequenceNum = seqNum,
   });
   createAndSendPkt(info);
+}
+
+void RoceSocketBase::trackCoalescedAckRequest(
+    const RocePacket& pkt,
+    bool& ackRequested) {
+  if (!pkt.coalescesAcks) {
+    return;
+  }
+  XCHECK(!errorRecovery_ && !creditFlowControl_)
+      << "A sender's NicConfig.ackCoalescingFactor needs the receiver's "
+         "creditFlowControl off and no loss recovery";
+  if (pkt.psn == rxInOrderPsn_) {
+    ++rxInOrderPsn_;
+    while (rxEarlyPsns_.erase(rxInOrderPsn_) == 1) {
+      ++rxInOrderPsn_;
+    }
+  } else if (pkt.psn > rxInOrderPsn_) {
+    rxEarlyPsns_.insert(pkt.psn);
+  }
+  if (ackRequested && !pkt.isLastPkt()) {
+    rxCoalescedAckReqPsns_.insert(pkt.psn);
+    ackRequested = false;
+  }
+  const auto answered = rxCoalescedAckReqPsns_.lower_bound(rxInOrderPsn_);
+  if (answered == rxCoalescedAckReqPsns_.begin()) {
+    return;
+  }
+  rxCoalescedAckReqPsns_.erase(rxCoalescedAckReqPsns_.begin(), answered);
+  createAndSendPkt(SendInfo({
+      .packetSize = kControlPacketBytes,
+      .isFirstPkt = true,
+      .isLastPkt = true,
+      .isAck = true,
+      .psn = rxInOrderPsn_,
+      .sequenceNum = pkt.sequenceNum,
+      .isCoalescedAck = true,
+  }));
 }
 
 uint16_t RoceSocketBase::getRecvCredit(
@@ -1091,7 +1175,8 @@ RoceTransportBase::RoceTransportBase(
       dataCos_(*nicConfig->dataCos()),
       ackCos_(*nicConfig->ackCos()),
       cnpCos_(*nicConfig->dcqcnCfg()->npCnpPrio()),
-      roceCfg_(roceCfg) {
+      roceCfg_(roceCfg),
+      ackCoalescingFactor_(resolveAckCoalescingFactor(*nicConfig, roceCfg)) {
   validateRnrTimeIdx(roceCfg_);
   defaultQueueToMemory_.setOnPacketReleasedCallback(
       [this](const PacketPtr& pkt) { onPacketWrittenToMemory(pkt); });

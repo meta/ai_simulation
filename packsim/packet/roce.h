@@ -94,6 +94,8 @@ struct RocePacket : public UdpPacket {
     isNack = false;
     isCnp = false;
     ackReq = false;
+    isCoalescedAck = false;
+    coalescesAcks = false;
     isWrite = false;
     isWriteImm = false;
     sendOrWriteData = 0;
@@ -131,6 +133,10 @@ struct RocePacket : public UdpPacket {
   bool isNack{false};
   bool isCnp{false};
   bool ackReq{false};
+  // See RoceSendInfo::isCoalescedAck.
+  bool isCoalescedAck{false};
+  // Whether the sender coalesces ACKs (NicConfig.ackCoalescingFactor).
+  bool coalescesAcks{false};
   bool isWrite{false};
   bool isWriteImm{false};
   uint32_t sendOrWriteData{0};

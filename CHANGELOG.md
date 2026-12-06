@@ -10,6 +10,9 @@ on `main` has the detail.
 
 ### Added
 
+- RoCEv2 reads `NicConfig.ackCoalescingFactor`: a data packet whose PSN is a
+  multiple of it also asks for one cumulative ACK, sent once every packet up to
+  it has arrived. The default, 2147483647, keeps ACKs on last packets only.
 - The `--packsim_profile` flags of the `packsim` binary, which write into
   `Simulation.profiler`: with the profiler on, the run writes a Kineto-format
   Chrome JSON trace (gzip by default) next to the result file, also when the
