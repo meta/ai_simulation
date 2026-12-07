@@ -391,6 +391,15 @@ class Transport {
    */
   virtual void setPortTopology(const PortTopology& /*topology*/) {}
 
+  /**
+   * Called once on each endpoint's transport after the topology is built:
+   * every endpoint exists and has registered all of its ports, and no event
+   * has run. A transport whose setup needs all of its ports, or settings that
+   * every NIC of the run shares, does that setup here. The default does
+   * nothing.
+   */
+  virtual void onTopologyBuilt() {}
+
   using OnPfcStateChangedCallback = std::function<void(uint8_t, PfcState)>;
   // Set the subscriber to PFC changes of the receive buffer that holds packets
   // no port delivered. Only a transport driven without an endpoint stores

@@ -23,6 +23,7 @@
 #include <folly/memory/not_null.h>
 
 // @oss-disable
+#include "packsim/endpoint/endpoint.h"
 // @oss-disable
 #include "packsim/if/gen-cpp2/config_types.h"
 #include "packsim/if/gen-cpp2/nic_config_types.h"
@@ -41,6 +42,7 @@
 // @oss-disable
 #include "packsim/switch/fb-switch.h"
 // @oss-disable
+#include "packsim/transport/transport.h"
 
 namespace packsim {
 
@@ -398,6 +400,9 @@ FlexTopology::FlexTopology(
   const auto& nicCfg = *sim.nic();
   for (const auto& pair : *topo_->links()) {
     makeLink(pair.second, nicCfg);
+  }
+  for (Endpoint* endpoint : endpoints_) {
+    endpoint->getTransport()->onTopologyBuilt();
   }
 
   printDebugInfo();
