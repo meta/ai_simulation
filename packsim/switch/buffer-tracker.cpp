@@ -24,6 +24,37 @@
 
 namespace packsim {
 
+namespace {
+// `cells - offsetCells`, or 0 when `offsetCells` is larger.
+uint32_t subtractFloorZero(const uint32_t cells, const uint32_t offsetCells) {
+  return cells >= offsetCells ? cells - offsetCells : 0;
+}
+
+// Rejects a `resumeOffsetBase` the PG cannot apply.
+void checkResumeOffsetBase(
+    const packsim::thrift::PriorityGroupBufferConfig& pgCfg) {
+  const auto base = *pgCfg.resumeOffsetBase();
+  switch (base) {
+    case packsim::thrift::PfcResumeOffsetBase::SHARED_CELLS_AT_PAUSE:
+      return;
+    case packsim::thrift::PfcResumeOffsetBase::SHARED_LIMIT:
+      if (!pgCfg.resumeOffsetCells().has_value()) {
+        throw std::invalid_argument(
+            "PriorityGroupBufferConfig: resumeOffsetBase SHARED_LIMIT needs resumeOffsetCells");
+      }
+      if (!*pgCfg.dynamicSharing()) {
+        throw std::invalid_argument(
+            "PriorityGroupBufferConfig: resumeOffsetBase SHARED_LIMIT needs dynamicSharing");
+      }
+      return;
+  }
+  throw std::invalid_argument(
+      fmt::format(
+          "PriorityGroupBufferConfig: resumeOffsetBase {} is not a PfcResumeOffsetBase value",
+          static_cast<int>(base)));
+}
+} // namespace
+
 packsim::switches::thrift::BufferStats SwitchStats::serializeState(
     const Time now) const {
   packsim::switches::thrift::BufferStats serStats;
@@ -198,6 +229,8 @@ void QueueTracker::initialize(
     throw std::runtime_error(
         "xonHystCells and resumeOffsetCells cannot be set at the same time");
   }
+  checkResumeOffsetBase(pgCfg);
+  resumeOffsetBase = *pgCfg.resumeOffsetBase();
   canUsePortRsvd = *pgCfg.canUsePortRsvd();
   dynamicSharing = *pgCfg.dynamicSharing();
   pfc = *pgCfg.pfc();
@@ -321,19 +354,20 @@ void QueueTracker::updatePfc() {
   bool canTransitionToXon = false;
 
   if (resumeOffsetCells.has_value()) {
-    const uint32_t targetSharedUsage =
-        (stats.watermarkXoffSharedCells >= resumeOffsetCells.value())
-        ? stats.watermarkXoffSharedCells - resumeOffsetCells.value()
-        : 0;
-    const uint32_t currentSharedUsage = stats.usedSharedCells;
     // Limit is max # cells this queue can use right now, including already
     // buffered data
     const uint32_t limit = std::floor(alpha * bufferStats->availSharedCells);
-    const uint32_t availSharedCells =
-        (limit >= stats.usedSharedCells) ? limit - stats.usedSharedCells : 0;
-    canTransitionToXon =
-        (currentSharedUsage <= targetSharedUsage) && (availSharedCells > 0);
-
+    if (resumeOffsetBase ==
+        packsim::thrift::PfcResumeOffsetBase::SHARED_LIMIT) {
+      canTransitionToXon = stats.usedSharedCells <=
+          subtractFloorZero(limit, resumeOffsetCells.value());
+    } else {
+      canTransitionToXon =
+          (stats.usedSharedCells <=
+           subtractFloorZero(
+               stats.watermarkXoffSharedCells, resumeOffsetCells.value())) &&
+          (limit > stats.usedSharedCells);
+    }
   } else if (xonHystCells.has_value()) {
     uint32_t availSharedCells = bufferStats->availSharedCells;
     if (dynamicSharing) {

@@ -29,6 +29,25 @@ typedef i32 uint32
 @cpp.Type{name = "::std::uint64_t"}
 typedef i64 uint64
 
+// What a PG's resumeOffsetCells counts down from to give the shared cells in
+// use at which the paused PG resumes. F is the buffer's free shared cells.
+enum PfcResumeOffsetBase {
+  // The shared cells the PG held when it paused, W. It resumes once it holds
+  // at most W - resumeOffsetCells shared cells (0 if that is negative) and
+  // floor(alpha * F) exceeds what it holds.
+  SHARED_CELLS_AT_PAUSE = 0,
+  // The PG's shared limit when the check runs, floor(alpha * F). It resumes
+  // once it holds at most floor(alpha * F) - resumeOffsetCells shared cells (0
+  // if that is negative), so the resume point rises as the pool drains and
+  // falls as it fills, as on a switch whose resume limit is its dynamic shared
+  // limit minus a fixed offset. Only for a PG with dynamicSharing, since that
+  // is what makes floor(alpha * F) its shared limit. Two parts are this
+  // model's own: the PG also waits for its headroom to empty, and it checks
+  // only when it admits or releases a packet, so cells other PGs release do
+  // not resume it before then.
+  SHARED_LIMIT = 1,
+}
+
 // Per-priority-group (PG) ingress buffer configuration for a switch port,
 // read for ports with isIngrPort = true in SwitchConfig.bufs when
 // SwitchConfig.useIngress is true, which is also when the CBFC credit below
@@ -96,15 +115,18 @@ struct PriorityGroupBufferConfig {
   // std::runtime_error.
   23: optional uint32 xonHystCells;
 
-  // PFC resume threshold, offset form. Let W be the PG's shared cells in use
-  // at the moment it paused, and F the buffer's free shared cells. A paused PG
-  // resumes when its headroom is empty, its shared cells in use are at most
-  // W - resumeOffsetCells (0 if that is negative), and floor(alpha * F)
-  // exceeds its shared cells in use; alpha applies here even when
+  // PFC resume threshold, offset form. A paused PG resumes when its headroom
+  // is empty and its shared cells in use are at most resumeOffsetCells below
+  // the base resumeOffsetBase names; alpha applies here even when
   // dynamicSharing is false. Checked only when this PG admits or releases a
   // packet. Setting both this and xonHystCells makes building the switch
   // throw std::runtime_error.
   24: optional uint32 resumeOffsetCells;
+
+  // What resumeOffsetCells counts down from; see PfcResumeOffsetBase. Setting
+  // SHARED_LIMIT without resumeOffsetCells, or with dynamicSharing false,
+  // makes building the switch throw std::invalid_argument.
+  25: PfcResumeOffsetBase resumeOffsetBase = PfcResumeOffsetBase.SHARED_CELLS_AT_PAUSE;
 
   // Most headroom cells this PG can hold, drawn from the buffer's
   // headroomPoolCells. Only a lossless PG uses headroom. Headroom absorbs what

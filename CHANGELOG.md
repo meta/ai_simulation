@@ -47,6 +47,12 @@ on `main` has the detail.
   phase of a rank is a `gpu_user_annotation` span on the row the phase names,
   which the phases that name it share, or on the workload's `phases` row.
   Phases change no simulation output.
+- `PriorityGroupBufferConfig.resumeOffsetBase` (`PfcResumeOffsetBase`) in
+  `packsim/if/switch_config.thrift`: with `SHARED_LIMIT`, a paused PG resumes
+  once its shared cells fall to `resumeOffsetCells` below its shared limit at
+  the time, `floor(alpha * F)`, so the resume point moves as the pool fills
+  and drains. Unset, it is `SHARED_CELLS_AT_PAUSE`, which counts down from the
+  shared cells the PG held when it paused, as before.
 - The `--packsim_profile` flags of the `packsim` binary, which write into
   `Simulation.profiler`: with the profiler on, the run writes a Kineto-format
   Chrome JSON trace (gzip by default) next to the result file, also when the

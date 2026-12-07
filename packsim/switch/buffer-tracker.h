@@ -202,9 +202,13 @@ struct QueueTracker {
   // PFC resume threshold: when set, PFC resumes (XON) when available shared
   // cells reach this value
   std::optional<uint32_t> xonHystCells;
-  // Alternative PFC resume mechanism: when set, PFC resumes when buffer usage
-  // drops to (xoff_threshold - resumeOffsetCells) instead of using hysteresis
+  // Alternative PFC resume mechanism: when set, PFC resumes when the shared
+  // cells in use drop to resumeOffsetCells below `resumeOffsetBase`, instead of
+  // using hysteresis
   std::optional<uint32_t> resumeOffsetCells;
+  // What `resumeOffsetCells` counts down from.
+  packsim::thrift::PfcResumeOffsetBase resumeOffsetBase{
+      packsim::thrift::PfcResumeOffsetBase::SHARED_CELLS_AT_PAUSE};
   uint16_t portNum{0};
   bool canUsePortRsvd{true};
   bool dynamicSharing{true};
