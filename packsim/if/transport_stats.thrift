@@ -6,6 +6,7 @@
  */
 
 // @oss-disable
+// @oss-disable
 include "thrift/annotation/cpp.thrift"
 include "thrift/annotation/thrift.thrift"
 
@@ -39,14 +40,15 @@ struct RoceV2TransportStats {
   4: uint64 retxByNack = 0;
 }
 
-// Ids 1 and 2 held arms that were removed.
+// Ids 1 and 2 held fields that were removed.
 // Ids reserved below are never reused for a different type. // @oss-enable
 // @oss-disable
-@thrift.ReserveIds{ids = [1, 2, 3, 4]} // @oss-enable
+@thrift.ReserveIds{ids = [1, 2, 3, 4, 6]} // @oss-enable
 union TransportStats {
   // @oss-disable
   // @oss-disable
   5: RoceV2TransportStats roceV2;
+  // @oss-disable
 }
 
 @thrift.ReserveIds{ids = [14]}
