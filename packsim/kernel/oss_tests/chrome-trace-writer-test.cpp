@@ -288,6 +288,210 @@ TEST(ChromeTraceWriterTest, WritesEveryFlowStartBeforeAnyFlowEnd) {
   EXPECT_EQ(linesWith(writeText({&recorder}), "\"ts\": 0.010"), expected);
 }
 
+TEST(ChromeTraceWriterTest, BindsAFlowToItsMarkersAndWritesThemAfterTheSpans) {
+  ProfileRecorder recorder({});
+  const auto category = recorder.intern("msg");
+  const auto bytes = recorder.intern("bytes");
+  addSpan(recorder, "recv", 2, 9, kTid);
+  addSpan(recorder, "send", 4, 6, kTid + 1);
+  recorder.recordFlowStartMarker(
+      ProfileLevel::KINETO,
+      Time::fromNs(4),
+      5,
+      recorder.intern("leaves"),
+      category,
+      kPid,
+      kTid + 1,
+      {ProfileArg::ofUint(bytes, 64)});
+  // The end marker's row sorts before the start marker's row.
+  recorder.recordFlowEndMarker(
+      ProfileLevel::KINETO,
+      Time::fromNs(9),
+      5,
+      recorder.intern("arrives"),
+      category,
+      kPid,
+      kTid,
+      {ProfileArg::ofUint(bytes, 64)});
+
+  const std::vector<std::string> expected{
+      R"({"name": "recv", "cat": "cat", "ph": "X", "ts": 0.002, "dur": 0.007, "pid": 3, "tid": 7, "args": {}})",
+      R"({"name": "send", "cat": "cat", "ph": "X", "ts": 0.004, "dur": 0.002, "pid": 3, "tid": 8, "args": {}})",
+      R"({"name": "leaves", "cat": "msg", "ph": "X", "ts": 0.004, "dur": 0.000, "pid": 3, "tid": 8, "bind_id": 4294967296, "flow_out": true, "args": {"bytes": 64}})",
+      R"({"name": "arrives", "cat": "msg", "ph": "X", "ts": 0.009, "dur": 0.000, "pid": 3, "tid": 7, "bind_id": 4294967296, "flow_in": true, "args": {"bytes": 64}})"};
+  EXPECT_EQ(linesWith(writeText({&recorder}), "\"ph\": \"X\""), expected);
+}
+
+TEST(ChromeTraceWriterTest, KeepsOnlyMarkersWhoseFlowHasBothEnds) {
+  ProfileRecorder recorder({});
+  const auto name = recorder.intern("m");
+  const auto start = [&](const uint64_t ns, const uint64_t key) {
+    recorder.recordFlowStartMarker(
+        ProfileLevel::KINETO, Time::fromNs(ns), key, name, name, kPid, kTid);
+  };
+  const auto end = [&](const uint64_t ns, const uint64_t key) {
+    recorder.recordFlowEndMarker(
+        ProfileLevel::KINETO, Time::fromNs(ns), key, name, name, kPid, kTid);
+  };
+  start(1, 100);
+  end(2, 100);
+  // A start without an end, and an end without a start.
+  start(3, 200);
+  end(4, 300);
+
+  std::string text;
+  const auto stats =
+      ChromeTraceWriter({&recorder})
+          .write([&](const std::string_view piece) { text.append(piece); }, {});
+
+  EXPECT_THAT(
+      linesWith(text, "\"bind_id\""),
+      ::testing::ElementsAre(
+          HasSubstr(
+              "\"ts\": 0.001, \"dur\": 0.000, \"pid\": 3, \"tid\": 7, "
+              "\"bind_id\": 4294967296, \"flow_out\": true"),
+          HasSubstr(
+              "\"ts\": 0.002, \"dur\": 0.000, \"pid\": 3, \"tid\": 7, "
+              "\"bind_id\": 4294967296, \"flow_in\": true")));
+  EXPECT_EQ(stats.events, 2);
+  EXPECT_EQ(stats.unmatchedFlows, 2);
+}
+
+TEST(ChromeTraceWriterTest, ARepeatedStartMarkerOfAKeyJoinsNoFlow) {
+  ProfileRecorder recorder({});
+  const auto name = recorder.intern("m");
+  recorder.recordFlowStartMarker(
+      ProfileLevel::KINETO, Time::fromNs(1), 7, name, name, kPid, kTid);
+  recorder.recordFlowStartMarker(
+      ProfileLevel::KINETO, Time::fromNs(2), 7, name, name, kPid, kTid);
+  recorder.recordFlowEndMarker(
+      ProfileLevel::KINETO, Time::fromNs(3), 7, name, name, kPid, kTid);
+
+  std::string text;
+  const auto stats =
+      ChromeTraceWriter({&recorder})
+          .write([&](const std::string_view piece) { text.append(piece); }, {});
+
+  EXPECT_THAT(
+      linesWith(text, "\"bind_id\""),
+      ::testing::ElementsAre(
+          HasSubstr("\"ts\": 0.001, \"dur\": 0.000"),
+          HasSubstr("\"ts\": 0.003, \"dur\": 0.000")));
+  EXPECT_EQ(stats.unmatchedFlows, 1);
+}
+
+TEST(ChromeTraceWriterTest, NumbersTheFlowsOfMarkersAboveTheFlowsOfPoints) {
+  ProfileRecorder recorder({});
+  const auto name = recorder.intern("f");
+  recorder.recordFlowStart(
+      ProfileLevel::KINETO, Time::fromNs(1), 1, name, name, kPid, kTid);
+  recorder.recordFlowEnd(
+      ProfileLevel::KINETO, Time::fromNs(2), 1, name, name, kPid, kTid);
+  recorder.recordFlowStartMarker(
+      ProfileLevel::KINETO, Time::fromNs(1), 2, name, name, kPid, kTid);
+  recorder.recordFlowEndMarker(
+      ProfileLevel::KINETO, Time::fromNs(2), 2, name, name, kPid, kTid);
+  recorder.recordFlowStartMarker(
+      ProfileLevel::KINETO, Time::fromNs(3), 3, name, name, kPid, kTid);
+  recorder.recordFlowEndMarker(
+      ProfileLevel::KINETO, Time::fromNs(4), 3, name, name, kPid, kTid);
+
+  const auto text = writeText({&recorder});
+
+  // Perfetto numbers the flows of points from 0 with a 32-bit counter, in the
+  // same table as the bind_id of each marker's flow.
+  EXPECT_THAT(
+      linesWith(text, "\"id\": "),
+      ::testing::ElementsAre(HasSubstr("\"id\": 1,"), HasSubstr("\"id\": 1,")));
+  // The starts, then the ends.
+  EXPECT_THAT(
+      linesWith(text, "\"bind_id\""),
+      ::testing::ElementsAre(
+          HasSubstr("\"bind_id\": 4294967296,"),
+          HasSubstr("\"bind_id\": 4294967297,"),
+          HasSubstr("\"bind_id\": 4294967296,"),
+          HasSubstr("\"bind_id\": 4294967297,")));
+}
+
+TEST(ChromeTraceWriterTest, WritesFlowPointsBeforeMarkersOfTheSameTime) {
+  ProfileRecorder recorder({});
+  const auto name = recorder.intern("f");
+  addSpan(recorder, "span", 1, 9);
+  recorder.recordFlowStartMarker(
+      ProfileLevel::KINETO, Time::fromNs(5), 1, name, name, kPid, kTid);
+  recorder.recordFlowStart(
+      ProfileLevel::KINETO, Time::fromNs(5), 1, name, name, kPid, kTid);
+  recorder.recordFlowEndMarker(
+      ProfileLevel::KINETO, Time::fromNs(9), 1, name, name, kPid, kTid);
+  recorder.recordFlowEnd(
+      ProfileLevel::KINETO, Time::fromNs(9), 1, name, name, kPid, kTid);
+
+  const auto lines = linesWith(writeText({&recorder}), "\"pid\": 3");
+
+  // Perfetto would bind a point read after a marker of its time and row to
+  // that marker rather than to the span.
+  EXPECT_THAT(
+      lines,
+      ::testing::ElementsAre(
+          HasSubstr("\"name\": \"span\""),
+          HasSubstr("\"ph\": \"s\""),
+          HasSubstr("\"ph\": \"f\""),
+          HasSubstr("\"flow_out\": true"),
+          HasSubstr("\"flow_in\": true")));
+}
+
+TEST(ChromeTraceWriterTest, AMarkerTakesTheLaneOfTheInnermostSpanHoldingIt) {
+  ProfileRecorder recorder({});
+  recorder.addRow(
+      {.pid = kPid,
+       .tid = kTid,
+       .name = recorder.intern("W"),
+       .sortIndex = kTid,
+       .laneTidStride = 100,
+       .numberLanes = false});
+  addSpan(recorder, "a", 0, 20);
+  // Overlaps a without nesting: lane 1. Both spans hold 15 ns, and b, which
+  // begins later, is the inner one.
+  addSpan(recorder, "b", 5, 25);
+  const auto name = recorder.intern("m");
+  recorder.recordFlowStartMarker(
+      ProfileLevel::KINETO, Time::fromNs(15), 1, name, name, kPid, kTid);
+  // The flow's other end, without which the writer drops the marker.
+  recorder.recordFlowEndMarker(
+      ProfileLevel::KINETO, Time::fromNs(30), 1, name, name, kPid + 1, kTid);
+
+  EXPECT_THAT(
+      linesWith(writeText({&recorder}), "\"flow_out\""),
+      ::testing::ElementsAre(HasSubstr("\"pid\": 3, \"tid\": 107")));
+}
+
+TEST(ChromeTraceWriterTest, AMarkerAtAZeroLengthSpanTakesThatSpansLane) {
+  ProfileRecorder recorder({});
+  recorder.addRow(
+      {.pid = kPid,
+       .tid = kTid,
+       .name = recorder.intern("W"),
+       .sortIndex = kTid,
+       .laneTidStride = 100,
+       .numberLanes = false});
+  addSpan(recorder, "a", 0, 5);
+  // Overlaps a without nesting: lane 1.
+  addSpan(recorder, "c", 3, 10);
+  // After a and c end: lane 0. Both c and z hold 10 ns, and z, which begins
+  // later, is the inner one.
+  addSpan(recorder, "z", 10, 10);
+  const auto name = recorder.intern("m");
+  recorder.recordFlowStartMarker(
+      ProfileLevel::KINETO, Time::fromNs(10), 1, name, name, kPid, kTid);
+  // The flow's other end, without which the writer drops the marker.
+  recorder.recordFlowEndMarker(
+      ProfileLevel::KINETO, Time::fromNs(30), 1, name, name, kPid + 1, kTid);
+
+  EXPECT_THAT(
+      linesWith(writeText({&recorder}), "\"flow_out\""),
+      ::testing::ElementsAre(HasSubstr("\"pid\": 3, \"tid\": 7,")));
+}
+
 TEST(ChromeTraceWriterTest, PutsSpansOnLanesWhereTheyNestOrAreDisjoint) {
   ProfileRecorder recorder({});
   recorder.addRow(
@@ -581,6 +785,27 @@ TEST(ChromeTraceWriterTest, PointsOfOneKeyInTwoCategoriesAreTwoFlows) {
       ChromeTraceWriter({&recorder})
           .write([&](const std::string_view piece) { text.append(piece); }, {});
 
+  EXPECT_THAT(text, Not(HasSubstr("\"id\": ")));
+  EXPECT_EQ(stats.unmatchedFlows, 2);
+  EXPECT_EQ(stats.events, 0);
+}
+
+TEST(ChromeTraceWriterTest, AMarkerAndAPointOfOneKeyAreNotOneFlow) {
+  ProfileRecorder recorder({});
+  const auto name = recorder.intern("f");
+  recorder.recordFlowStartMarker(
+      ProfileLevel::KINETO, Time::fromNs(1), 7, name, name, kPid, kTid);
+  recorder.recordFlowEnd(
+      ProfileLevel::KINETO, Time::fromNs(2), 7, name, name, kPid, kTid);
+
+  std::string text;
+  const auto stats =
+      ChromeTraceWriter({&recorder})
+          .write([&](const std::string_view piece) { text.append(piece); }, {});
+
+  // A marker binds its flow with bind_id and a point names it with id, so
+  // they cannot join into one arrow.
+  EXPECT_THAT(text, Not(HasSubstr("\"bind_id\"")));
   EXPECT_THAT(text, Not(HasSubstr("\"id\": ")));
   EXPECT_EQ(stats.unmatchedFlows, 2);
   EXPECT_EQ(stats.events, 0);

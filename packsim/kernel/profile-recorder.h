@@ -60,9 +60,9 @@ struct ProfileArg {
 // One recorded Chrome trace event. Times are femtoseconds of simulated time.
 struct ProfileEvent {
   uint64_t beginFs;
-  // Equal to beginFs for an instant or a flow point.
+  // Equal to beginFs for an instant, a flow point or a flow marker.
   uint64_t endFs;
-  // The key both points of a flow share; 0 for a span or an instant.
+  // The key both ends of a flow share; 0 for a span ('X') or an instant ('i').
   uint64_t flowKey;
   ProfileStringId name;
   ProfileStringId category;
@@ -71,7 +71,10 @@ struct ProfileEvent {
   // The event's arguments are args()[firstArg, firstArg + numArgs).
   uint32_t firstArg;
   uint8_t numArgs;
-  // 'X' (span), 'i' (instant), 's' (flow start) or 'f' (flow end).
+  // 'X' (span), 'i' (instant), 's' (flow start point), 'f' (flow end point),
+  // 'S' (flow start marker) or 'F' (flow end marker). 'S' and 'F' are codes of
+  // this recorder only: the writer writes a marker as a zero-length 'X'
+  // record, and in the Chrome trace format 'S' and 'F' are async events.
   char phase;
 };
 
@@ -236,6 +239,46 @@ class ProfileRecorder {
       ProfileStringId category,
       uint32_t pid,
       uint32_t tid);
+
+  /**
+   * Record a zero-length span at `at` on row (pid, tid) that starts ('S') or
+   * ends ('F') the flow `flowKey`, on the same terms as recordSpan. Perfetto
+   * draws a flow's arrow at times it takes from the two slices the flow joins,
+   * not from the flow's own records, so an arrow between two markers runs
+   * from the time the flow left to the time it arrived. The writer pairs
+   * markers as it pairs points, by (category, flowKey), but never a marker
+   * with a point: it keeps the first start and the first end of a key in its
+   * sort order (pid, row, then time), and only when both were recorded. It
+   * binds the flow to the two markers themselves, and puts a marker on a row
+   * with lanes on the lane of the innermost span that holds `at`, end included.
+   *
+   * @param level     The level the marker is recorded at, e.g. ENGINE.
+   * @param at        When the flow leaves (start) or arrives (end).
+   * @param flowKey   The key both markers of the flow share.
+   * @param name      The marker's name, e.g. "send".
+   * @param category  The marker's category, which is part of the flow's key.
+   * @param pid       The marker's process.
+   * @param tid       The marker's row; on a row with lanes, its first lane.
+   * @param args      The marker's arguments.
+   */
+  void recordFlowStartMarker(
+      ProfileLevel level,
+      Time at,
+      uint64_t flowKey,
+      ProfileStringId name,
+      ProfileStringId category,
+      uint32_t pid,
+      uint32_t tid,
+      std::initializer_list<ProfileArg> args = {});
+  void recordFlowEndMarker(
+      ProfileLevel level,
+      Time at,
+      uint64_t flowKey,
+      ProfileStringId name,
+      ProfileStringId category,
+      uint32_t pid,
+      uint32_t tid,
+      std::initializer_list<ProfileArg> args = {});
 
   // Name a process or a row. The first registration of a pid or a (pid, tid)
   // in the trace wins.

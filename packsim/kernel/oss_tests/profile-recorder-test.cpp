@@ -108,6 +108,38 @@ TEST(ProfileRecorderTest, KeepsArgumentsBuiltAtRunTime) {
   EXPECT_EQ(recorder.args()[1].value, 2);
 }
 
+TEST(ProfileRecorderTest, RecordsAFlowMarkerAsAZeroLengthEndOfItsFlow) {
+  ProfileRecorder recorder({});
+  const auto name = recorder.intern("n");
+  const auto key = recorder.intern("k");
+
+  recorder.recordFlowStartMarker(
+      ProfileLevel::KINETO,
+      Time::fromNs(4),
+      9,
+      name,
+      name,
+      1,
+      2,
+      {ProfileArg::ofUint(key, 64)});
+  recorder.recordFlowEndMarker(
+      ProfileLevel::KINETO, Time::fromNs(7), 9, name, name, 1, 3);
+
+  ASSERT_EQ(recorder.events().size(), 2);
+  const auto& start = recorder.events()[0];
+  const auto& end = recorder.events()[1];
+  EXPECT_EQ(start.phase, 'S');
+  EXPECT_EQ(start.beginFs, Time::fromNs(4).getFs());
+  EXPECT_EQ(start.endFs, start.beginFs);
+  EXPECT_EQ(start.flowKey, 9);
+  EXPECT_EQ(start.numArgs, 1);
+  EXPECT_EQ(end.phase, 'F');
+  EXPECT_EQ(end.beginFs, Time::fromNs(7).getFs());
+  EXPECT_EQ(end.endFs, end.beginFs);
+  EXPECT_EQ(end.flowKey, 9);
+  EXPECT_EQ(end.numArgs, 0);
+}
+
 TEST(ProfileRecorderTest, RecordsEveryRankUnlessTheConfigNamesSome) {
   EXPECT_TRUE(ProfileRecorder({}).recordsRank(9));
   const ProfileRecorder some({.ranks = {8, 0, 3, 8}});

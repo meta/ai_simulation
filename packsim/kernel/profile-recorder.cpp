@@ -191,6 +191,36 @@ void ProfileRecorder::recordFlowEnd(
   record(level, makeEvent('f', at, at, flowKey, name, category, pid, tid));
 }
 
+void ProfileRecorder::recordFlowStartMarker(
+    const ProfileLevel level,
+    const Time at,
+    const uint64_t flowKey,
+    const ProfileStringId name,
+    const ProfileStringId category,
+    const uint32_t pid,
+    const uint32_t tid,
+    const std::initializer_list<ProfileArg> args) {
+  record(
+      level,
+      makeEvent('S', at, at, flowKey, name, category, pid, tid),
+      std::span<const ProfileArg>(args.begin(), args.size()));
+}
+
+void ProfileRecorder::recordFlowEndMarker(
+    const ProfileLevel level,
+    const Time at,
+    const uint64_t flowKey,
+    const ProfileStringId name,
+    const ProfileStringId category,
+    const uint32_t pid,
+    const uint32_t tid,
+    const std::initializer_list<ProfileArg> args) {
+  record(
+      level,
+      makeEvent('F', at, at, flowKey, name, category, pid, tid),
+      std::span<const ProfileArg>(args.begin(), args.size()));
+}
+
 void ProfileRecorder::addProcess(const ProfileProcess& process) {
   processes_.emplace_back(process);
 }

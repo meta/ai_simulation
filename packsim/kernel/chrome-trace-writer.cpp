@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -43,6 +44,33 @@ constexpr uint64_t kNsPerUs = 1'000;
 constexpr size_t kFlushBytes = size_t{1} << 20;
 // Above this much JSON, a browser tab struggles to open the trace.
 constexpr uint64_t kLargeTraceBytes = uint64_t{1} << 30;
+
+// Perfetto gives each flow of points the next value of a 32-bit counter that
+// starts at 0, whatever its "id", and keys each marker flow by its "bind_id"
+// value in the same map, so marker flows start above every value of that
+// counter.
+constexpr uint64_t kFirstMarkerFlowId = uint64_t{1} << 32;
+
+// Whether an event of `phase` starts a flow: a flow start point or marker.
+constexpr bool isFlowStart(const char phase) noexcept {
+  return phase == 's' || phase == 'S';
+}
+
+// Whether an event of `phase` ends a flow: a flow end point or marker.
+constexpr bool isFlowEnd(const char phase) noexcept {
+  return phase == 'f' || phase == 'F';
+}
+
+// Whether an event of `phase` is one end of a flow.
+constexpr bool isFlowEndpoint(const char phase) noexcept {
+  return isFlowStart(phase) || isFlowEnd(phase);
+}
+
+// Whether an event of `phase` is a flow marker, a zero-length slice that the
+// file binds its flow to, rather than a flow point.
+constexpr bool isFlowMarker(const char phase) noexcept {
+  return phase == 'S' || phase == 'F';
+}
 
 // Microseconds with three decimals, from whole nanoseconds: 1234567 ns is
 // "1234.567".
@@ -405,11 +433,16 @@ void ChromeTraceWriter::sortEvents() {
   std::ranges::sort(events_, [&](const Event& a, const Event& b) {
     const auto& x = a.event;
     const auto& y = b.event;
+    // A marker comes after the other events of its time, so that on a row with
+    // lanes it sees a zero-length span that begins then, as a flow point does.
+    const bool xIsMarker = isFlowMarker(x.phase);
+    const bool yIsMarker = isFlowMarker(y.phase);
     return std::tie(
                x.pid,
                x.tid,
                x.beginFs,
                y.endFs,
+               xIsMarker,
                x.phase,
                strings_[x.name],
                strings_[x.category],
@@ -420,6 +453,7 @@ void ChromeTraceWriter::sortEvents() {
                y.tid,
                y.beginFs,
                x.endFs,
+               yIsMarker,
                y.phase,
                strings_[y.name],
                strings_[y.category],
@@ -475,32 +509,37 @@ void ChromeTraceWriter::assignFlowIds() {
     Event* start = nullptr;
     Event* end = nullptr;
   };
-  // A flow's points share their category and key; the first start and the
-  // first end of a key in sort order are its points.
-  folly::F14FastMap<
-      std::pair<ProfileStringId, uint64_t>,
-      FlowPoints,
-      folly::hasher<std::pair<ProfileStringId, uint64_t>>>
-      flows;
+  // A flow's two ends share their category and key, and are both points or
+  // both markers, since the file writes the two kinds in different flow
+  // encodings. The first start and the first end of a key in sort order are
+  // its ends; any later start or end of the key joins no flow.
+  using FlowKey = std::tuple<ProfileStringId, uint64_t, bool>;
+  folly::F14FastMap<FlowKey, FlowPoints, folly::hasher<FlowKey>> flows;
+  const auto keyOf = [](const ProfileEvent& event) {
+    return FlowKey{event.category, event.flowKey, isFlowMarker(event.phase)};
+  };
   for (auto& item : events_) {
     const auto& event = item.event;
-    if (event.phase != 's' && event.phase != 'f') {
+    if (!isFlowEndpoint(event.phase)) {
       continue;
     }
-    auto& points = flows[{event.category, event.flowKey}];
-    auto& slot = event.phase == 's' ? points.start : points.end;
+    auto& points = flows[keyOf(event)];
+    auto& slot = isFlowStart(event.phase) ? points.start : points.end;
     if (slot == nullptr) {
       slot = &item;
     }
   }
-  uint64_t nextId = 1;
+  uint64_t nextPointFlowId = 1;
+  uint64_t nextMarkerFlowId = kFirstMarkerFlowId;
   for (auto& item : events_) {
     const auto& event = item.event;
-    if (event.phase != 's') {
+    if (!isFlowStart(event.phase)) {
       continue;
     }
-    const auto& points = flows.at({event.category, event.flowKey});
+    const auto& points = flows.at(keyOf(event));
     if (points.start == &item && points.end != nullptr) {
+      uint64_t& nextId =
+          isFlowMarker(event.phase) ? nextMarkerFlowId : nextPointFlowId;
       points.start->flowId = nextId;
       points.end->flowId = nextId;
       ++nextId;
@@ -542,15 +581,17 @@ ChromeTraceWriteStats ChromeTraceWriter::write(
   for (const auto& line : metadataRecords(selected)) {
     record(line);
   }
-  // Perfetto takes records with equal timestamps in file order and drops a
-  // flow whose end it reads before its start, and a flow point binds only to
-  // a slice it has already read. So every span and instant comes first, then
-  // every flow start, then every flow end.
-  for (const char phase : {'\0', 's', 'f'}) {
+  // Of the records at one timestamp, Perfetto reads the longer slices first,
+  // then zero-length slices, instants and flow events in file order. It drops
+  // a flow whose end it reads before its start. It binds a flow point to the
+  // slice on top of its row's stack, so a marker read just before a point at
+  // the same time would take the point's flow. So every span and instant comes
+  // first, then every flow start point, then every flow end point, then the
+  // markers that start flows, then the markers that end them.
+  for (const char phase : {'\0', 's', 'f', 'S', 'F'}) {
     for (const Event* item : selected) {
-      const bool isFlowPoint =
-          item->event.phase == 's' || item->event.phase == 'f';
-      if (phase == '\0' ? !isFlowPoint : item->event.phase == phase) {
+      const char eventPhase = item->event.phase;
+      if (phase == '\0' ? !isFlowEndpoint(eventPhase) : eventPhase == phase) {
         record(eventRecord(*item));
       }
     }
@@ -577,8 +618,7 @@ std::vector<const ChromeTraceWriter::Event*> ChromeTraceWriter::selectEvents(
         continue;
       }
     }
-    const bool isFlowPoint = item.event.phase == 's' || item.event.phase == 'f';
-    if (isFlowPoint && item.flowId == 0) {
+    if (isFlowEndpoint(item.event.phase) && item.flowId == 0) {
       ++stats.unmatchedFlows;
       continue;
     }
@@ -733,6 +773,21 @@ std::string ChromeTraceWriter::eventRecord(const Event& item) const {
           formatUs(beginNs),
           event.pid,
           item.tid,
+          item.argsText);
+    case 'S':
+    case 'F':
+      // bind_id with flow_out or flow_in binds the flow to this slice itself.
+      return fmt::format(
+          "{{\"name\": {}, \"cat\": {}, \"ph\": \"X\", \"ts\": {}, "
+          "\"dur\": 0.000, \"pid\": {}, \"tid\": {}, \"bind_id\": {}, "
+          "\"{}\": true, \"args\": {{{}}}}}",
+          quote(name),
+          quote(category),
+          formatUs(beginNs),
+          event.pid,
+          item.tid,
+          item.flowId,
+          event.phase == 'S' ? "flow_out" : "flow_in",
           item.argsText);
     default:
       return fmt::format(

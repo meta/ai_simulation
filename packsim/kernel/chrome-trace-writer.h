@@ -35,12 +35,16 @@ struct ChromeTraceWriteOptions {
 };
 
 struct ChromeTraceWriteStats {
-  // Span, instant and flow point records written; metadata records excluded.
+  // Span, instant, flow marker and flow point records written; metadata
+  // records excluded.
   uint64_t events{0};
   // Events the recorders did not keep because they were full.
   uint64_t droppedEvents{0};
-  // Flow points of this file that no recorder holds the other point of. They
-  // are not written.
+  // Flow points and markers of this file that join no flow, so are not
+  // written: no recorder holds their flow's other end (a marker for a marker,
+  // a point for a point), or they repeat a start or an end of a key whose
+  // first start and first end, in the writer's sort order (pid, row, then
+  // time), form its flow.
   uint64_t unmatchedFlows{0};
   // Events left out of a per-rank file because no recorder registered their
   // pid; always 0 when every rank is written.
@@ -55,12 +59,13 @@ struct ChromeTraceWriteStats {
  *
  * The constructor merges the recorders into one string table, sorts the
  * events by (pid, tid, begin, end descending, phase, name, category,
- * arguments), puts
- * the spans of rows with lanes on lanes (ProfileRow::laneTidStride) and
- * numbers the flows 1, 2, ... in the order of their start points, so the text
- * depends only on what was recorded, not on which recorder held an event.
- * The file holds the spans and instants in that order, then every flow start,
- * then every flow end.
+ * arguments), puts the spans of rows with lanes on lanes
+ * (ProfileRow::laneTidStride) and numbers the flows in the order of their
+ * starts: flows of points 1, 2, ..., and flows of markers 2^32, 2^32 + 1, ...
+ * So the text depends only on what was recorded, not on which recorder held
+ * an event. The file holds the spans and instants in that order, then every
+ * flow start point, then every flow end point, then the flow markers, starts
+ * before ends.
  * Timestamps are simulated time, written as microseconds with three decimals
  * from whole nanoseconds, floored; a span's duration is its floored end minus
  * its floored begin, so nested spans stay nested. Only processes and rows that
@@ -115,7 +120,8 @@ class ChromeTraceWriter {
     uint64_t tid;
     // The event's arguments written as JSON members, for sorting and output.
     std::string argsText;
-    // A flow point's id; 0 when no recorder holds the flow's other point.
+    // A flow point's or marker's flow id; 0 when it joins no flow
+    // (ChromeTraceWriteStats::unmatchedFlows).
     uint64_t flowId{0};
   };
   struct Row {
@@ -147,8 +153,8 @@ class ChromeTraceWriter {
   void assignFlowIds();
   // The registered process of `pid`, or null.
   const ProfileProcess* processOf(uint32_t pid) const;
-  // The events the file of `options` holds, in write order; fills every
-  // field of `stats` but `bytes`.
+  // The events the file of `options` holds, in sort order; fills every field
+  // of `stats` but `bytes`.
   std::vector<const Event*> selectEvents(
       const ChromeTraceWriteOptions& options,
       ChromeTraceWriteStats& stats) const;
@@ -159,7 +165,7 @@ class ChromeTraceWriter {
   // The metadata records of the processes and rows that hold a selected event.
   std::vector<std::string> metadataRecords(
       std::span<const Event* const> selected) const;
-  // The record of one span, instant or flow point.
+  // The record of one span, instant, flow marker or flow point.
   std::string eventRecord(const Event& item) const;
 
   std::vector<std::string> strings_;
