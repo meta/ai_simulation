@@ -12,10 +12,12 @@
 #include <initializer_list>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <fmt/core.h>
 #include <folly/logging/xlog.h>
 
 namespace packsim {
@@ -219,6 +221,69 @@ void ProfileRecorder::recordFlowEndMarker(
       level,
       makeEvent('F', at, at, flowKey, name, category, pid, tid),
       std::span<const ProfileArg>(args.begin(), args.size()));
+}
+
+ProfileLane ProfileRecorder::openLane(
+    const uint32_t pid,
+    const uint64_t group,
+    const Time begin) {
+  const uint64_t beginFs = begin.getFs();
+  auto& lanes = laneGroups_[{pid, group}];
+  const auto freeLane =
+      std::ranges::find_if(lanes, [beginFs](const Lane& lane) {
+        return lane.freeFromFs.has_value() && *lane.freeFromFs <= beginFs;
+      });
+  if (freeLane != lanes.end()) {
+    freeLane->freeFromFs.reset();
+    freeLane->openFs = beginFs;
+    return {
+        .index = static_cast<uint32_t>(freeLane - lanes.begin()),
+        .tid = freeLane->tid,
+        .isNew = false};
+  }
+  const uint32_t tid = ++laneTids_[pid];
+  lanes.emplace_back(tid, /*freeFromFs=*/std::nullopt, /*openFs=*/beginFs);
+  return {
+      .index = static_cast<uint32_t>(lanes.size() - 1),
+      .tid = tid,
+      .isNew = true};
+}
+
+void ProfileRecorder::closeLane(
+    const uint32_t pid,
+    const uint64_t group,
+    const uint32_t lane,
+    const Time end,
+    const ProfileLaneEnd laneEnd) {
+  const auto it = laneGroups_.find({pid, group});
+  if (it == laneGroups_.end() || lane >= it->second.size() ||
+      it->second[lane].freeFromFs.has_value()) {
+    throw std::invalid_argument(
+        fmt::format(
+            "ProfileRecorder::closeLane: lane {} of group {} of pid {} holds "
+            "no open span",
+            lane,
+            group,
+            pid));
+  }
+  auto& state = it->second[lane];
+  const uint64_t endFs = end.getFs();
+  if (endFs < state.openFs) {
+    throw std::invalid_argument(
+        fmt::format(
+            "ProfileRecorder::closeLane: lane {} of group {} of pid {} closes "
+            "at {} fs, before its span began at {} fs",
+            lane,
+            group,
+            pid,
+            endFs,
+            state.openFs));
+  }
+  // The trace writes times in whole nanoseconds, floored.
+  const uint64_t endNs = end.getNs();
+  const bool holdsEnd =
+      laneEnd == ProfileLaneEnd::HOLD || endNs == Time(state.openFs).getNs();
+  state.freeFromFs = holdsEnd ? nsToFsSaturated(endNs + 1) : endFs;
 }
 
 void ProfileRecorder::addProcess(const ProfileProcess& process) {

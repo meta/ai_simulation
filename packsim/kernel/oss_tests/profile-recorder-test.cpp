@@ -10,15 +10,20 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "packsim/kernel/time.h"
 
 namespace packsim {
 namespace {
+
+using ::testing::HasSubstr;
+using ::testing::ThrowsMessage;
 
 // The begin times, in nanoseconds, of the events `recorder` kept.
 std::vector<uint64_t> keptBeginNs(const ProfileRecorder& recorder) {
@@ -138,6 +143,179 @@ TEST(ProfileRecorderTest, RecordsAFlowMarkerAsAZeroLengthEndOfItsFlow) {
   EXPECT_EQ(end.endFs, end.beginFs);
   EXPECT_EQ(end.flowKey, 9);
   EXPECT_EQ(end.numArgs, 0);
+}
+
+// `ns` nanoseconds and `fs` femtoseconds.
+Time nsAndFs(const uint64_t ns, const uint64_t fs) {
+  return Time(Time::fromNs(ns).getFs() + fs);
+}
+
+TEST(ProfileRecorderTest, OpenLaneAddsALaneWhenEveryLaneHoldsASpan) {
+  ProfileRecorder recorder({});
+
+  const auto first = recorder.openLane(1, 0, Time::fromNs(0));
+  const auto second = recorder.openLane(1, 0, Time::fromNs(5));
+
+  EXPECT_EQ(first.index, 0);
+  EXPECT_EQ(first.tid, 1);
+  EXPECT_TRUE(first.isNew);
+  EXPECT_EQ(second.index, 1);
+  EXPECT_EQ(second.tid, 2);
+  EXPECT_TRUE(second.isNew);
+}
+
+TEST(ProfileRecorderTest, OpenLaneGivesASpanTheLowestLaneFreeAtItsBegin) {
+  ProfileRecorder recorder({});
+  const auto lane0 = recorder.openLane(1, 0, Time::fromNs(0));
+  const auto lane1 = recorder.openLane(1, 0, Time::fromNs(1));
+  const auto lane2 = recorder.openLane(1, 0, Time::fromNs(2));
+  // Freed in the order 2, 0, 1: the lowest free lane is neither the first nor
+  // the last one freed.
+  recorder.closeLane(
+      1, 0, lane2.index, Time::fromNs(5), ProfileLaneEnd::RELEASE);
+  recorder.closeLane(
+      1, 0, lane0.index, Time::fromNs(6), ProfileLaneEnd::RELEASE);
+  recorder.closeLane(
+      1, 0, lane1.index, Time::fromNs(7), ProfileLaneEnd::RELEASE);
+
+  const auto next = recorder.openLane(1, 0, Time::fromNs(10));
+
+  EXPECT_EQ(next.index, lane0.index);
+  EXPECT_EQ(next.tid, lane0.tid);
+  EXPECT_FALSE(next.isNew);
+}
+
+TEST(ProfileRecorderTest, ASpanThatReleasesItsEndFreesItsLaneAtThatTime) {
+  ProfileRecorder recorder({});
+  const auto released = recorder.openLane(1, 0, Time::fromNs(0));
+  recorder.closeLane(
+      1, 0, released.index, Time::fromNs(10), ProfileLaneEnd::RELEASE);
+
+  const auto atEnd = recorder.openLane(1, 0, Time::fromNs(10));
+
+  EXPECT_EQ(atEnd.index, released.index);
+  EXPECT_FALSE(atEnd.isNew);
+}
+
+TEST(ProfileRecorderTest, ASpanThatHoldsItsEndKeepsItsLaneUntilTheNextNs) {
+  ProfileRecorder recorder({});
+  const auto held = recorder.openLane(1, 0, Time::fromNs(0));
+  recorder.closeLane(
+      1, 0, held.index, nsAndFs(10, 300'000), ProfileLaneEnd::HOLD);
+
+  // Opens in the nanosecond the held span ends in, after its end.
+  const auto sameNs = recorder.openLane(1, 0, nsAndFs(10, 600'000));
+  const auto nextNs = recorder.openLane(1, 0, Time::fromNs(11));
+
+  EXPECT_EQ(sameNs.index, 1);
+  EXPECT_EQ(nextNs.index, held.index);
+}
+
+TEST(ProfileRecorderTest, ASpanWithinOneNsHoldsItsLaneUntilTheNextNs) {
+  ProfileRecorder recorder({});
+  // Written with zero length: it begins and ends in nanosecond 5.
+  const auto brief = recorder.openLane(1, 0, nsAndFs(5, 100'000));
+  recorder.closeLane(
+      1, 0, brief.index, nsAndFs(5, 200'000), ProfileLaneEnd::RELEASE);
+
+  const auto sameNs = recorder.openLane(1, 0, nsAndFs(5, 300'000));
+  const auto nextNs = recorder.openLane(1, 0, Time::fromNs(6));
+
+  EXPECT_EQ(sameNs.index, 1);
+  EXPECT_EQ(nextNs.index, brief.index);
+}
+
+TEST(
+    ProfileRecorderTest,
+    ASpanThatHoldsAnEndOnAWholeNsKeepsItsLaneUntilTheNextNs) {
+  ProfileRecorder recorder({});
+  const auto held = recorder.openLane(1, 0, Time::fromNs(0));
+  recorder.closeLane(1, 0, held.index, Time::fromNs(10), ProfileLaneEnd::HOLD);
+
+  const auto atEnd = recorder.openLane(1, 0, Time::fromNs(10));
+  const auto nextNs = recorder.openLane(1, 0, Time::fromNs(11));
+
+  EXPECT_EQ(atEnd.index, 1);
+  EXPECT_EQ(nextNs.index, held.index);
+}
+
+TEST(
+    ProfileRecorderTest,
+    ASpanUnderOneNsWrittenAcrossTwoNsFreesItsLaneAtItsEnd) {
+  ProfileRecorder recorder({});
+  // 0.2 ns long, but written from nanosecond 5 to nanosecond 6, so its
+  // written length is not zero.
+  const auto brief = recorder.openLane(1, 0, nsAndFs(5, 900'000));
+  recorder.closeLane(
+      1, 0, brief.index, nsAndFs(6, 100'000), ProfileLaneEnd::RELEASE);
+
+  const auto atEnd = recorder.openLane(1, 0, nsAndFs(6, 100'000));
+
+  EXPECT_EQ(atEnd.index, brief.index);
+  EXPECT_FALSE(atEnd.isNew);
+}
+
+TEST(ProfileRecorderTest, EachProcessNumbersTheLanesOfAllItsGroupsFromOne) {
+  ProfileRecorder recorder({});
+
+  const auto groupA = recorder.openLane(1, 7, Time::fromNs(0));
+  const auto groupB = recorder.openLane(1, 8, Time::fromNs(0));
+  const auto otherPid = recorder.openLane(2, 7, Time::fromNs(0));
+
+  EXPECT_EQ(groupA.index, 0);
+  EXPECT_EQ(groupA.tid, 1);
+  EXPECT_EQ(groupB.index, 0);
+  EXPECT_EQ(groupB.tid, 2);
+  EXPECT_EQ(otherPid.index, 0);
+  EXPECT_EQ(otherPid.tid, 1);
+}
+
+TEST(ProfileRecorderTest, ClosingALaneThatHoldsNoSpanThrows) {
+  ProfileRecorder recorder({});
+  const auto lane = recorder.openLane(1, 0, Time::fromNs(0));
+  recorder.closeLane(
+      1, 0, lane.index, Time::fromNs(1), ProfileLaneEnd::RELEASE);
+
+  EXPECT_THAT(
+      [&]() {
+        recorder.closeLane(
+            1, 0, lane.index, Time::fromNs(2), ProfileLaneEnd::RELEASE);
+      },
+      ThrowsMessage<std::invalid_argument>(HasSubstr("holds no open span")));
+}
+
+TEST(ProfileRecorderTest, ClosingALanePastTheLastLaneOfItsGroupThrows) {
+  ProfileRecorder recorder({});
+  const auto lane = recorder.openLane(1, 0, Time::fromNs(0));
+
+  EXPECT_THAT(
+      [&]() {
+        recorder.closeLane(
+            1, 0, lane.index + 1, Time::fromNs(2), ProfileLaneEnd::RELEASE);
+      },
+      ThrowsMessage<std::invalid_argument>(HasSubstr("holds no open span")));
+}
+
+TEST(ProfileRecorderTest, ClosingALaneOfAGroupWithNoLanesThrows) {
+  ProfileRecorder recorder({});
+
+  EXPECT_THAT(
+      [&]() {
+        recorder.closeLane(1, 9, 0, Time::fromNs(2), ProfileLaneEnd::RELEASE);
+      },
+      ThrowsMessage<std::invalid_argument>(HasSubstr("holds no open span")));
+}
+
+TEST(ProfileRecorderTest, ClosingALaneBeforeItsSpanBeganThrows) {
+  ProfileRecorder recorder({});
+  const auto lane = recorder.openLane(1, 0, Time::fromNs(100));
+
+  EXPECT_THAT(
+      [&]() {
+        recorder.closeLane(
+            1, 0, lane.index, Time::fromNs(50), ProfileLaneEnd::RELEASE);
+      },
+      ThrowsMessage<std::invalid_argument>(HasSubstr("before its span began")));
 }
 
 TEST(ProfileRecorderTest, RecordsEveryRankUnlessTheConfigNamesSome) {

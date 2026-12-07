@@ -12,9 +12,11 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <folly/container/F14Map.h>
+#include <folly/hash/Hash.h>
 #include <folly/json/dynamic.h>
 
 #include "packsim/kernel/time.h"
@@ -115,6 +117,33 @@ struct ProfileDevice {
   // The "world_size" of a per-rank file's distributedInfo: the ranks of the
   // workload, recorded or not.
   uint32_t worldSize{0};
+};
+
+// How a span that ProfileRecorder::closeLane closes holds its lane at its end.
+enum class ProfileLaneEnd : uint8_t {
+  // Nothing is recorded on the lane's row in the nanosecond the span ends in:
+  // a span that opens at this one's end may take the lane.
+  RELEASE,
+  // Something is recorded on the lane's row in the nanosecond the span ends
+  // in, e.g. a flow marker at its end: no span that opens before the next
+  // nanosecond takes the lane. The trace writes times in whole nanoseconds,
+  // and of the records at one time Perfetto reads the longer slices first, so
+  // anything written in that nanosecond would nest in a span of the lane that
+  // begins in it.
+  HOLD,
+};
+
+// The lane ProfileRecorder::openLane gave a span.
+struct ProfileLane {
+  // The lane's index in its group, from 0, in the order the lanes were first
+  // needed.
+  uint32_t index;
+  // The tid of the lane's row: the next tid of its process in this recorder,
+  // from 1, when the lane was first needed.
+  uint32_t tid;
+  // Whether this call needed the lane for the first time; the caller names
+  // its row (addRow) then.
+  bool isNew;
 };
 
 struct ProfileRecorderOptions {
@@ -280,6 +309,57 @@ class ProfileRecorder {
       uint32_t tid,
       std::initializer_list<ProfileArg> args = {});
 
+  /**
+   * Give a span that begins at `begin` a lane of group `group` of process
+   * `pid`: the lowest lane of the group that is free at `begin`, or a new
+   * lane. Each lane is a row of its own, so the spans of a group never
+   * overlap on a row, and the caller knows the row of each span while it
+   * runs, to record a marker on it. A new lane takes the next tid of its
+   * process in this recorder, from 1, so a process that takes all its rows
+   * here has them numbered in the order they were first needed. The lane is
+   * busy until closeLane frees it.
+   *
+   * The spans of a group open in time order, as the events of one context
+   * run, and all the lanes of a process open in one recorder. Lanes are kept
+   * whatever the verbosity, window or event cap, so a span's row does not
+   * depend on which events are recorded.
+   *
+   * @param pid    The process of the group's rows.
+   * @param group  The caller's key of the group, e.g. one per workload row.
+   * @param begin  When the span begins.
+   *
+   * @return       The lane, its row's tid, and whether the lane is new.
+   */
+  [[nodiscard]] ProfileLane openLane(uint32_t pid, uint64_t group, Time begin);
+
+  /**
+   * Close the span that lane `lane` of group `group` of process `pid` holds,
+   * which ends at `end`, and free the lane at `end`, or at the next
+   * nanosecond as `laneEnd` says. A span that the trace writes with zero
+   * length, as it begins and ends in one nanosecond, keeps its lane as HOLD
+   * does, whatever `laneEnd` says: Perfetto would nest it in a longer span of
+   * the lane that begins in the same nanosecond. That is judged from the
+   * `begin` given to openLane, so a caller that records the span from a later
+   * begin passes HOLD when that begin and `end` fall in one nanosecond.
+   *
+   * @param pid      The process of the group's rows.
+   * @param group    The caller's key of the group, as given to openLane.
+   * @param lane     The lane's index in its group (ProfileLane::index), not
+   *                 its tid.
+   * @param end      When the span ends; not before it began.
+   * @param laneEnd  HOLD when anything is recorded on the lane's row in the
+   *                 nanosecond `end` falls in; RELEASE otherwise.
+   *
+   * @throw std::invalid_argument if the lane does not exist, holds no span,
+   *        or `end` is before the span's begin.
+   */
+  void closeLane(
+      uint32_t pid,
+      uint64_t group,
+      uint32_t lane,
+      Time end,
+      ProfileLaneEnd laneEnd);
+
   // Name a process or a row. The first registration of a pid or a (pid, tid)
   // in the trace wins.
   void addProcess(const ProfileProcess& process);
@@ -330,6 +410,22 @@ class ProfileRecorder {
   std::vector<ProfileProcess> processes_;
   std::vector<ProfileRow> rows_;
   std::vector<ProfileDevice> devices_;
+  struct Lane {
+    uint32_t tid{0};
+    // When the lane is free again: a span opened at or after this time may
+    // take it. Unset while the lane holds an open span.
+    std::optional<uint64_t> freeFromFs;
+    // When the lane's open span began.
+    uint64_t openFs{0};
+  };
+  // The lanes of each (pid, group), in the order they were first needed.
+  folly::F14FastMap<
+      std::pair<uint32_t, uint64_t>,
+      std::vector<Lane>,
+      folly::hasher<std::pair<uint32_t, uint64_t>>>
+      laneGroups_;
+  // The last tid each process gave a lane; 0 before its first.
+  folly::F14FastMap<uint32_t, uint32_t> laneTids_;
 };
 
 } // namespace packsim
