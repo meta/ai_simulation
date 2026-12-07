@@ -32,10 +32,21 @@ on `main` has the detail.
   numbered in device id order, and one file of a per-rank trace, so Holistic
   Trace Analysis loads the trace as a distributed job.
 - `dataflow` ranks in the profiler trace show their operations instead of one
-  kernel: each RECV, SEND and COMPUTE is a kernel from its issue to its
-  completion (to the end of the run for one still running), on the workload's
-  row for its kind. At verbosity 1 and up, each JOIN is also an instant, and an
-  arrow joins each SEND to the RECV that receives its message.
+  kernel: each COMPUTE and SEND is a kernel, a COMPUTE on the workload's
+  COMPUTE row from its issue to its completion, and a SEND on the row of its
+  data queue pair, one row per queue pair named after the peer, from the time
+  the queue pair starts it to its completion (to the end of the run for one
+  still running). A RECV, a receive posted to the NIC, is no kernel. At
+  verbosity 1 and up, each JOIN is also an instant, and an arrow joins each
+  SEND to the `arrive` marker of its message on the receiver's row of the same
+  queue pair.
+- Phases of a `dataflow` program: `DataflowOp.phase` and `Dataflow.phases`
+  (`DataflowPhase`) in `packsim/if/workload.thrift` put operations in named
+  phases, such as the waves of an all-to-all. In the profiler trace, the
+  kernel of a COMPUTE or a SEND of a phase is named after the phase, and each
+  phase of a rank is a `gpu_user_annotation` span on the row the phase names,
+  which the phases that name it share, or on the workload's `phases` row.
+  Phases change no simulation output.
 - The `--packsim_profile` flags of the `packsim` binary, which write into
   `Simulation.profiler`: with the profiler on, the run writes a Kineto-format
   Chrome JSON trace (gzip by default) next to the result file, also when the

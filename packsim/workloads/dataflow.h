@@ -18,6 +18,7 @@
 #include <folly/container/F14Map.h>
 
 #include "packsim/if/gen-cpp2/workload_types.h"
+#include "packsim/kernel/time.h"
 #include "packsim/workloads/rank/workload-profiler.h"
 #include "packsim/workloads/rank/workload-rank.h"
 
@@ -46,8 +47,10 @@ class DataflowRank : public WorkloadRank {
    *                               or a later operation, names an invalid peer,
    *                               or a channel of 2047 or more or without a
    *                               queue pair that both ranks name, sends or
-   *                               receives 0 bytes, or shares a (peer,
-   *                               channel, direction) with another queue.
+   *                               receives 0 bytes, shares a (peer,
+   *                               channel, direction) with another queue, or
+   *                               names a phase that is not below the number
+   *                               of phases.
    */
   explicit DataflowRank(const WorkloadRankParams& params);
   ~DataflowRank() override;
@@ -60,16 +63,19 @@ class DataflowRank : public WorkloadRank {
   void run() override;
   uint64_t getExpectedBytes() override;
   bool complete() override;
-  // The rank records the operations of its program: a kernel for each COMPUTE,
-  // SEND and RECV, and at verbosity 1 and up an instant for each JOIN
-  // (WorkloadProfiler::beginOp).
+  // The rank records the operations of its program: a kernel for each COMPUTE
+  // and SEND, at verbosity 1 and up an instant for each JOIN and a marker for
+  // each message that it posts or that arrives (WorkloadProfiler::recordOpSend,
+  // WorkloadProfiler::recordOpArrival), and a span for each phase of its
+  // program (WorkloadProfiler::beginPhase).
   WorkloadProfileView profileView() const override {
     return WorkloadProfileView::OWN;
   }
   /**
-   * Record the kernel of each operation still in progress when the run
-   * stopped, such as a RECV whose message never arrived, ending at the time
-   * the rank's context reached.
+   * Record the kernel of each COMPUTE and SEND still in progress when the run
+   * stopped, and the span of each phase still in progress, ending at the time
+   * the rank's context reached. A SEND whose queue pair had not started it has
+   * no kernel.
    */
   void recordProfile() override;
 
@@ -119,6 +125,22 @@ class DataflowRank : public WorkloadRank {
     // Whether the queue waits in pendingQueues_ for tryIssue.
     bool isPending{false};
   };
+  // A SEND that has been posted and has not completed, as the profiler tracks
+  // it.
+  struct ProfiledSend {
+    // Its index in the program.
+    uint32_t op{0};
+    // When the rank posted it.
+    Time posted;
+  };
+  // The profiled SENDs of one queue pair.
+  struct ProfiledQueuePair {
+    // Its SENDs that have been posted and have not completed, in the order
+    // they were posted. The first one's kernel is in progress.
+    std::deque<ProfiledSend> sends;
+    // When a SEND of the queue pair last completed.
+    Time lastCompletion{};
+  };
 
   static const packsim::workload::thrift::DataflowProgram& getProgram(
       const packsim::workload::thrift::Workload& w,
@@ -161,18 +183,98 @@ class DataflowRank : public WorkloadRank {
   void markPending(uint32_t queue);
   void drainPendingQueues();
   /**
-   * Open the profiler's kernel of an operation as it is issued, or record it
-   * at once if it is a JOIN.
+   * Open the profiler's kernel of a COMPUTE as it is issued, or record a JOIN
+   * at once. A SEND's kernel begins when its queue pair starts it
+   * (queueProfiledSend), and a RECV has none.
    *
    * @param op  The operation's index in the program.
    */
   void beginProfiledOp(uint32_t op);
+  /**
+   * Queue a SEND that the rank posts now behind the SENDs of its queue pair
+   * that have not completed, begin its kernel if there are none, and record
+   * its "send" marker on the kernel in progress on the queue pair.
+   *
+   * @param op  The SEND's index in the program.
+   */
+  void queueProfiledSend(uint32_t op);
+  /**
+   * Begin the kernel of a SEND at `at` and open its phase.
+   *
+   * @param op  The SEND's index in the program.
+   * @param at  When its queue pair starts it: its post, or a completion of
+   *            another SEND of the queue pair.
+   */
+  void beginSendKernel(uint32_t op, Time at);
+  /**
+   * Take a SEND that completes now off its queue pair's queue. A queue pair
+   * normally completes its SENDs in the order they were posted, so the first
+   * SEND of the queue completes and its kernel is in progress. A SEND that
+   * completes before the SENDs posted ahead of it, as a transport that stripes
+   * a larger message over several planes can complete a smaller one, gets its
+   * kernel now, from the later of its post and the queue pair's last
+   * completion; that kernel overlaps theirs.
+   *
+   * @param op  The completed SEND's index in the program.
+   */
+  void takeProfiledSend(uint32_t op);
+  /**
+   * Begin the kernel of the first SEND of a queue pair's queue when it has
+   * none, after a SEND of the queue pair completed (takeProfiledSend).
+   *
+   * @param op  The completed SEND's index in the program.
+   */
+  void startNextProfiledSend(uint32_t op);
+  /**
+   * @param op  A SEND's index in the program.
+   *
+   * @return    The profiled SENDs of its queue pair.
+   */
+  ProfiledQueuePair& profiledQueuePairOf(uint32_t op);
+  /**
+   * @param op  The index of a SEND or a RECV in the program.
+   *
+   * @return    Its queue pair, as the profiler names it.
+   */
+  WorkloadProfiler::QueuePair queuePairOf(uint32_t op) const;
   /**
    * @param op  An operation's index in the program.
    *
    * @return    The operation as its kernel in the profiler trace shows it.
    */
   WorkloadProfiler::Op profiledOp(uint32_t op) const;
+  /**
+   * @param op  An operation's index in the program.
+   *
+   * @return    The index into the workload's phases of the phase the
+   *            operation belongs to, if any.
+   */
+  std::optional<uint32_t> phaseOf(uint32_t op) const;
+  // The workload's phases (Dataflow.phases).
+  const std::vector<packsim::workload::thrift::DataflowPhase>& phases() const;
+  /**
+   * Count the operations of each phase of the program, for the profiler's
+   * phase spans.
+   */
+  void countPhaseOps();
+  /**
+   * Open the profiler's span of a phase at `at` unless it is already open. A
+   * phase begins when the kernel of one of its operations begins, a COMPUTE's
+   * at its issue and a SEND's when its queue pair starts it, or when one of
+   * its operations completes, whichever comes first.
+   *
+   * @param phase  The phase's index into the workload's phases.
+   * @param at     The time.
+   */
+  void openPhase(uint32_t phase, Time at);
+  /**
+   * Count a completed operation of a phase, and record the phase's span when
+   * it was the phase's last.
+   *
+   * @param phase  The phase of the completed operation, as phaseOf gives it.
+   * @param at     When it completed.
+   */
+  void completePhaseOp(uint32_t phase, Time at);
   /**
    * Mark the rank complete and report it to its workload.
    *
@@ -209,10 +311,18 @@ class DataflowRank : public WorkloadRank {
   // Records the rank's operations in the profiler trace from run() on; null
   // when the profiler does not record the rank.
   std::unique_ptr<WorkloadProfiler> opProfiler_;
-  // By operation index, the kernel in progress of each COMPUTE, SEND and RECV
-  // that is issued and not yet complete; empty unless opProfiler_ records the
-  // rank.
+  // By operation index, the kernel in progress of each COMPUTE and SEND whose
+  // kernel has begun and that has not completed; empty unless opProfiler_
+  // records the rank.
   std::vector<std::optional<WorkloadProfiler::Span>> opSpans_;
+  // By (peer, channel), the profiled SENDs of each queue pair; empty unless
+  // opProfiler_ records the rank.
+  folly::F14FastMap<uint64_t, ProfiledQueuePair> profiledQueuePairs_;
+  // By phase index, the rank's operations of the phase that have not
+  // completed, and the phase's span while it is in progress; empty unless
+  // opProfiler_ records the rank.
+  std::vector<uint32_t> phaseOpsLeft_;
+  std::vector<std::optional<WorkloadProfiler::Span>> phaseSpans_;
 };
 
 } // namespace packsim

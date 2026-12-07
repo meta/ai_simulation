@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <folly/container/F14Map.h>
@@ -35,14 +36,18 @@ enum class WorkloadProfileView : uint8_t {
 };
 
 // A row of a workload on its accelerator's process: the row of its ranks, or,
-// for a rank that shows the operations of its program, the row of one kind of
-// operation.
+// for a rank that shows the operations of its program, the row of its
+// COMPUTEs, of its JOINs, of the spans of its phases, or of one of its data
+// queue pairs.
 enum class WorkloadProfileRow : uint8_t {
   RANK,
   COMPUTE,
-  SEND,
-  RECV,
+  // The SENDs on one data queue pair of the rank, and the messages that arrive
+  // on it (beginSend, recordOpArrival).
+  QUEUE_PAIR,
   JOIN,
+  // The spans of the phases of the rank's program (beginPhase).
+  PHASES,
 };
 
 /**
@@ -63,16 +68,36 @@ enum class WorkloadProfileRow : uint8_t {
  * the two markers of each message.
  *
  * A rank that shows the operations of its program, such as a Dataflow rank,
- * records each COMPUTE, SEND and RECV as a kernel instead, from its issue to
- * its completion, on the workload's row for that kind, e.g.
- * "stream 3 moe_layer SEND". At verbosity 1 and up, each JOIN is also an
- * instant, and an arrow joins each SEND's "send" marker, at its issue, to its
- * RECV's "arrive" marker, at the RECV's completion.
+ * records each COMPUTE and SEND as a kernel instead, and each JOIN as an
+ * instant. A RECV is a receive posted to the NIC, on which the accelerator
+ * runs nothing, so it is no kernel. A COMPUTE's kernel runs from its issue to
+ * its completion on the workload's COMPUTE row, e.g.
+ * "stream 3 moe_layer COMPUTE". Each data queue pair of the rank, a (peer,
+ * channel), has a row of its own named after the peer, e.g.
+ * "stream 5 moe_layer peer GPU 1", as each pair of ranks has a stream of its
+ * own for unbatched NCCL sends and receives. A SEND's kernel runs on its
+ * queue pair's row from the time the queue pair starts it, which the caller
+ * gives, to its completion. At verbosity 1 and up, each JOIN is also an
+ * instant, and an arrow joins the "send" marker of each SEND, on its queue
+ * pair's row at the time the SEND is posted, to the "arrive" marker that its
+ * message's arrival records on the receiver's row of the same queue pair.
  *
  * A row holds one kernel at a time: a kernel that begins while another of its
  * row is open on the accelerator takes another lane of the row, a row of its
- * own named "stream <tid> <workload>[ <kind>] lane <n>", e.g.
- * "stream 5 moe_layer SEND lane 2".
+ * own named with its own tid and the row's name followed by " lane <n>", e.g.
+ * "stream 9 moe_layer COMPUTE lane 2" beside "stream 3 moe_layer COMPUTE".
+ *
+ * An operation can belong to a phase of its program (DataflowOp.phase, an
+ * index into the workload's Dataflow.phases), e.g. one wave of an MoE kernel.
+ * The kernel of a COMPUTE or a SEND of a phase is named after the phase, e.g.
+ * "packsim_compute wave 2 experts" or "ncclSend wave 2 dispatch". Each phase
+ * is also one span on a phases row (beginPhase): the row the phase names
+ * (DataflowPhase.row), e.g. "stream 7 moe_layer phases wave 2", which the
+ * other phases that name it share, or else the workload's phases row, e.g.
+ * "stream 2 moe_layer phases". The rows of a workload sort by kind (RANK;
+ * PHASES, the workload's phases row first, then the named rows in the order
+ * the workload first names them; COMPUTE; JOIN; then the rows of its queue
+ * pairs, by the peer's trace rank and then the channel), then by lane.
  *
  * Example usage:
  *
@@ -84,9 +109,10 @@ enum class WorkloadProfileRow : uint8_t {
  *        profiler->endRank(startTimeNs, endTimeNs, simCtx.now());
  *      }
  *
- *      // A rank that shows its operations, for each SEND:
- *      const auto span = profiler->beginOp(WorkloadProfileRow::SEND, issue);
- *      profiler->recordOpSend(span, msg, issue);
+ *      // A rank that shows its operations, for a SEND that its queue pair
+ *      // starts when it is posted:
+ *      const auto span = profiler->beginSend(queuePair, posted);
+ *      profiler->recordOpSend(span, msg, posted);
  *      profiler->endOp(span, op, completion);
  *
  * NOTE: Not thread-safe. Only the rank's own context calls it.
@@ -97,15 +123,28 @@ class WorkloadProfiler {
   // models that record into the same trace keep their pids below this.
   static constexpr uint32_t kFirstPid = 4'000'000;
 
-  // A kernel in progress on a row of the rank's workload: the lane it holds
-  // until it ends, and when it began.
+  // A data queue pair of the rank, as DataflowOp names it.
+  struct QueuePair {
+    // The peer's rank in its workload, e.g. 1.
+    uint32_t peer{0};
+    // The channel, e.g. 0 for the first queue pair of the rank pair.
+    uint32_t channel{0};
+  };
+
+  // A kernel, or the span of a phase, in progress on a row of the rank's
+  // workload: the lane it holds until it ends, and when it began.
   struct Span {
     WorkloadProfileRow row{WorkloadProfileRow::RANK};
+    // On the row of a queue pair, the queue pair's slot, from 1, in the order
+    // the rank first needed the queue pairs' rows. On a phases row, 0 for the
+    // workload's phases row, and from 1 for a row that phases name, in the
+    // order the workload first names the rows. 0 on any other row.
+    uint32_t slot{0};
     ProfileLane lane{};
     Time begin{};
   };
 
-  // The message of a SEND or a RECV, as its kernel shows it.
+  // The message of a SEND, as its kernel shows it.
   struct OpMessage {
     // The peer's rank in its workload, e.g. 1; endOp names the kernel by the
     // peer's trace rank.
@@ -120,8 +159,11 @@ class WorkloadProfiler {
     uint32_t index{0};
     // The queue that issues it.
     uint32_t queue{0};
-    // Set for a SEND or a RECV.
+    // Set for a SEND.
     std::optional<OpMessage> message;
+    // For an operation of a phase, the phase's index into the workload's
+    // Dataflow.phases, e.g. 2.
+    std::optional<uint32_t> phase;
   };
 
   struct Params {
@@ -227,27 +269,44 @@ class WorkloadProfiler {
   void recordArrival(const Message& msg, Time at);
 
   /**
-   * Give an operation issued at `at` a lane of its kind's row, naming the
-   * process and the rows as beginRank does.
+   * Give a COMPUTE issued at `at` a lane of the workload's COMPUTE row, naming
+   * the process and the row as beginRank does.
    *
-   * @param row  COMPUTE, SEND or RECV.
-   * @param at   When the operation is issued.
+   * @param at  When the COMPUTE is issued.
    *
-   * @return     The operation's kernel in progress, for endOp.
+   * @return    Its kernel in progress, for endOp.
    */
-  [[nodiscard]] Span beginOp(WorkloadProfileRow row, Time at);
+  [[nodiscard]] Span beginCompute(Time at);
 
   /**
-   * Record the kernel of an operation, from its issue to `end`, its
-   * completion, and free its lane at `end`. A SEND to the accelerator with
-   * trace rank r is named "ncclSend to GPU r", a RECV from it "ncclRecv from
-   * GPU r", and a COMPUTE "packsim_compute"; a SEND or a RECV whose peer runs
-   * on no numbered accelerator names the peer's rank p instead, e.g.
-   * "ncclSend to rank p". The kernel carries the rank's args and the
-   * operation's. A RECV keeps its lane busy at its end, where its message's
-   * "arrive" marker is.
+   * Give a SEND that its queue pair starts at `at` a lane of the queue pair's
+   * row, naming the process and the row as beginRank does. The row is named
+   * after the peer, "stream <tid> <workload> peer GPU <r>" for a peer whose
+   * accelerator has trace rank r, or "... peer rank <p>" for peer rank p on no
+   * numbered accelerator, followed by " channel <c>" for a channel other than
+   * 0.
    *
-   * @param span  The operation's kernel in progress, from beginOp.
+   * @param queuePair  The SEND's queue pair.
+   * @param at         When the queue pair starts the SEND: its issue, or the
+   *                   completion of the SEND before it on the queue pair if
+   *                   that is later.
+   *
+   * @return           Its kernel in progress, for recordOpSend and endOp.
+   */
+  [[nodiscard]] Span beginSend(const QueuePair& queuePair, Time at);
+
+  /**
+   * Record the kernel of a COMPUTE or a SEND, from its begin to `end`, its
+   * completion, and free its lane at `end`. A COMPUTE is named
+   * "packsim_compute", and a SEND to the accelerator with trace rank r
+   * "ncclSend to GPU r", or "ncclSend to rank p" for peer rank p on no
+   * numbered accelerator. The kernel of an operation of a phase is named after
+   * the phase instead, e.g. "packsim_compute wave 2 experts" or
+   * "ncclSend wave 2 dispatch". The kernel carries the rank's args and the
+   * operation's, its phase as "PackSim phase".
+   *
+   * @param span  The operation's kernel in progress, from beginCompute or
+   *              beginSend.
    * @param op    The operation.
    * @param end   When the operation completes.
    */
@@ -264,29 +323,77 @@ class WorkloadProfiler {
   void recordJoin(const Op& op, Time at);
 
   /**
-   * Record that the SEND whose kernel is `span` posted `msg` at `at`, as
-   * recordSend does for a rank.
+   * Record that a SEND posted `msg` at `at`: a "send" marker in `span`, the
+   * kernel in progress on the SEND's queue pair, under the conditions on
+   * which recordSend records one for a rank. That kernel is the SEND's own
+   * when its queue pair starts it as it is posted, and otherwise the kernel of
+   * an earlier SEND of the queue pair that has not completed.
    *
-   * @param span  The SEND's kernel in progress.
-   * @param msg   The message it posted.
-   * @param at    When it posted it.
+   * @param span  The kernel in progress on the SEND's queue pair.
+   * @param msg   The message the SEND posted.
+   * @param at    When it posted the message.
    */
   void recordOpSend(const Span& span, const Message& msg, Time at);
 
   /**
-   * Record that `msg`, the message of the RECV whose kernel is `span`, arrived
-   * at `at`, as recordArrival does for a rank, which records nothing for a
-   * receive that the transport completed in error.
+   * Record that `msg`, the message of a RECV on `queuePair`, arrived at `at`:
+   * an "arrive" marker on the queue pair's row, under the conditions on which
+   * recordArrival records one for a rank. The row is named, at every
+   * verbosity, by the first SEND or arrival that needs it; an arrival that
+   * names it holds the row's first lane for the rest of the nanosecond.
    *
-   * @param span  The RECV's kernel in progress.
-   * @param msg   Its receive, which the transport completed.
-   * @param at    When it completed.
+   * @param queuePair  The RECV's queue pair.
+   * @param msg        Its receive, which the transport completed.
+   * @param at         When it completed.
    */
-  void recordOpArrival(const Span& span, const Message& msg, Time at);
+  void recordOpArrival(const QueuePair& queuePair, const Message& msg, Time at);
+
+  /**
+   * Give a phase of the rank's program that begins at `at` a lane of its
+   * phases row: the row it names (DataflowPhase.row), or else the workload's
+   * phases row. Names the process and the row as beginRank does.
+   *
+   * @param phase  The phase's index into the workload's Dataflow.phases.
+   * @param at     When the phase begins.
+   *
+   * @return       The phase's span in progress, for endPhase.
+   */
+  [[nodiscard]] Span beginPhase(uint32_t phase, Time at);
+
+  /**
+   * Record the span of a phase from its begin to `end`, named after the phase,
+   * in the gpu_user_annotation category of a PyTorch profiler trace, and free
+   * its lane at `end`. The span carries the rank's args but "stream" and
+   * "correlation": HTA counts every event with a "stream" arg as a GPU
+   * kernel.
+   *
+   * @param span   The phase's span in progress, from beginPhase.
+   * @param phase  The phase's index into the workload's Dataflow.phases.
+   * @param end    When the phase ends.
+   */
+  void endPhase(const Span& span, uint32_t phase, Time end);
 
  private:
   // Which end of a message a marker stands for.
   enum class MessageEnd : uint8_t { SEND, ARRIVAL };
+
+  // The interned names of a phase.
+  struct PhaseNames {
+    // The phase's own name, e.g. "wave 2 experts".
+    ProfileStringId phase{};
+    // The kernel name of a COMPUTE of the phase, e.g.
+    // "packsim_compute wave 2 experts".
+    ProfileStringId compute{};
+    // The kernel name of a SEND of the phase, e.g. "ncclSend wave 2 experts".
+    ProfileStringId send{};
+  };
+
+  // The row of a queue pair of the rank.
+  struct QueuePairRow {
+    QueuePair queuePair;
+    // The tid of the row's first lane, once the row has one.
+    std::optional<uint32_t> firstLaneTid;
+  };
 
   // What a marker needs from its message besides the message's own fields.
   struct Flow {
@@ -344,15 +451,48 @@ class WorkloadProfiler {
    */
   std::optional<uint32_t> recordedTraceRankOf(uint32_t rank) const;
   /**
-   * Open a lane of `row` for a kernel that begins at `at`, naming the process
-   * and the row if the lane is their first.
+   * @param rank  A rank of the workload, e.g. 3.
    *
-   * @param row  The kernel's row.
-   * @param at   When the kernel begins.
-   *
-   * @return     The kernel in progress.
+   * @return      "GPU <r>" for a rank whose accelerator has trace rank r, or
+   *              "rank <p>" for rank p on no numbered accelerator.
    */
-  Span openSpan(WorkloadProfileRow row, Time at);
+  std::string peerLabelOf(uint32_t rank) const;
+  /**
+   * Open a lane of a row for a kernel or a span that begins at `at`, naming
+   * the process and the row if the lane is their first.
+   *
+   * @param row   The row's kind.
+   * @param slot  For the row of a queue pair, its slot (queuePairSlotOf); for
+   *              a phases row, its slot (phaseRowSlotOf); 0 otherwise.
+   * @param at    When the kernel or span begins.
+   *
+   * @return      The kernel or span in progress.
+   */
+  Span openSpan(WorkloadProfileRow row, uint32_t slot, Time at);
+  /**
+   * @param queuePair  A queue pair of the rank.
+   *
+   * @return           The queue pair's slot, given the first time the rank
+   *                   needs its row.
+   */
+  uint32_t queuePairSlotOf(const QueuePair& queuePair);
+  /**
+   * @param queuePair  A queue pair of the rank.
+   * @param at         The time of an event to record on its row.
+   *
+   * @return           The tid of the row's first lane, which this call gives
+   *                   the row, from `at`, if it has none yet.
+   */
+  uint32_t queuePairRowTidOf(const QueuePair& queuePair, Time at);
+  /**
+   * @param queuePair  A queue pair of the rank.
+   *
+   * @return           Where the queue pair's row sorts among the rank's queue
+   *                   pairs: by the trace rank of the peer's accelerator, a
+   *                   peer on no numbered accelerator after all others, then
+   *                   by channel.
+   */
+  uint64_t queuePairOrderOf(const QueuePair& queuePair) const;
   /**
    * Free the lane of the kernel `span`, which ends at `end`.
    *
@@ -371,33 +511,64 @@ class WorkloadProfiler {
   std::vector<ProfileArg> rankArgs(
       const Span& span,
       std::optional<uint64_t> correlation) const;
+  // The args of the span of a phase: the rank's args but "stream" and
+  // "correlation" (endPhase).
+  std::vector<ProfileArg> phaseArgs() const;
   /**
    * Append the args of an operation's kernel or instant to `args`.
    *
    * @param op    The operation.
    * @param args  The rank's args, from rankArgs.
    */
-  void appendOpArgs(const Op& op, std::vector<ProfileArg>& args) const;
+  void appendOpArgs(const Op& op, std::vector<ProfileArg>& args);
   /**
-   * Record the marker of one end of `msg` at `at` on the lane of `span`.
+   * @param span  The operation's kernel in progress.
+   * @param op    The operation.
    *
-   * @param span  The kernel the marker is on.
+   * @return      The name of the operation's kernel, as endOp gives it.
+   */
+  ProfileStringId opKernelNameOf(const Span& span, const Op& op);
+  /**
+   * @param phase  A phase's index into the workload's Dataflow.phases.
+   *
+   * @return       The phase's names, interned the first time the rank needs
+   *               them.
+   */
+  const PhaseNames& phaseNamesOf(uint32_t phase);
+  // The name of a phase, from the workload's Dataflow.phases.
+  const std::string& phaseNameOf(uint32_t phase) const;
+  /**
+   * @param phase  A phase's index into the workload's Dataflow.phases.
+   *
+   * @return       The slot of the phase's row: 0 for the workload's phases
+   *               row, or from 1 for a row that phases name, numbered the
+   *               first time the rank needs a phase's row.
+   */
+  uint32_t phaseRowSlotOf(uint32_t phase);
+  // Number the rows that the workload's phases name, in the order the
+  // workload first names them (phaseRowSlotOf).
+  void numberPhaseRows();
+  /**
+   * Record the marker of one end of `msg` at `at` on row `tid`.
+   *
+   * @param tid   The row of the marker: the lane of the kernel it is on, or
+   *              the first lane of a queue pair's row.
    * @param msg   The send, or the receive the send completed.
    * @param flow  What takeFlow gave for this end of `msg`.
    * @param at    When the message left or arrived.
    */
   void
-  recordMarker(const Span& span, const Message& msg, const Flow& flow, Time at);
+  recordMarker(uint32_t tid, const Message& msg, const Flow& flow, Time at);
   // Name the rank's process and its accelerator, and add the accelerator's
   // deviceProperties entry.
   void addProcess();
   /**
-   * Name the row of a lane that `row` took for the first time.
+   * Name the row of a lane that a row of the workload took for the first time.
    *
-   * @param row   Which of the workload's rows the lane belongs to.
-   * @param lane  The new lane.
+   * @param span  The kernel or span that took the lane: the row's kind, its
+   *              slot and the lane.
    */
-  void addRow(WorkloadProfileRow row, const ProfileLane& lane);
+  void addRow(const Span& span);
 
   ProfileRecorder& recorder_;
   const ProfileDeviceRanks& deviceRanks_;
@@ -424,6 +595,8 @@ class WorkloadProfiler {
   const ProfileStringId channelKey_;
   const ProfileStringId joinName_;
   const ProfileStringId joinCategory_;
+  const ProfileStringId phaseKey_;
+  const ProfileStringId annotationCategory_;
   // The args of every kernel and instant of the rank after "device", "stream"
   // and "correlation", which do not change while the rank runs.
   const std::vector<ProfileArg> fixedRankArgs_;
@@ -436,6 +609,18 @@ class WorkloadProfiler {
   // flow key holds besides the count (nextFlowKey).
   folly::F14FastMap<uint64_t, uint32_t> sendsByKey_;
   folly::F14FastMap<uint64_t, uint32_t> arrivalsByKey_;
+  // By phase index, the names of each phase the rank has recorded
+  // (phaseNamesOf).
+  std::vector<std::optional<PhaseNames>> phaseNames_;
+  // Empty until the rank needs a phase's row (numberPhaseRows): by phase
+  // index, the slot of each phase's row, and by slot - 1, the first phase
+  // that names each named row.
+  std::vector<uint32_t> phaseRowSlots_;
+  std::vector<uint32_t> phaseRowFirstPhases_;
+  // The rows of the rank's queue pairs, by slot - 1, and the slot of each
+  // queue pair, by (peer, channel).
+  std::vector<QueuePairRow> queuePairRows_;
+  folly::F14FastMap<uint64_t, uint32_t> queuePairSlots_;
 };
 
 } // namespace packsim

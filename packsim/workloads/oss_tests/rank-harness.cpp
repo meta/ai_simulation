@@ -143,15 +143,19 @@ void WorkloadRankTestHarness::deliverMessage(Message* msg) {
   rankStats_.at(msg->dstRank).rcvdBytes += msg->sizeBytes;
   rankStats_.at(msg->dstRank).rcvdMsgs++;
   rankStats_.at(msg->dstRank).rcvdMsgsByEndpoint[q.front()->dstEndpointId]++;
-  const Time ackDelay =
-      notifyAckDelay_.has_value() && ranks_.at(msg->srcRank)->isNotifyMsg(msg)
-      ? *notifyAckDelay_
-      : Time::fromNs(kAckDelayNs);
+  const Time ackDelay = ackDelayOf(msg);
   ranks_.at(msg->dstRank)->recordArrival(*q.front());
   ranks_.at(msg->dstRank)->requestReceived(q.front());
   q.pop_front();
   scheduler_.scheduleAfter(
       &simCtx_, ackDelay, &WorkloadRankTestHarness::ackMessage, this, *msg);
+}
+
+Time WorkloadRankTestHarness::ackDelayOf(Message* msg) {
+  return notifyAckDelay_.has_value() &&
+          ranks_.at(msg->srcRank)->isNotifyMsg(msg)
+      ? *notifyAckDelay_
+      : Time::fromNs(kAckDelayNs);
 }
 
 void WorkloadRankTestHarness::ackMessage(Message msg) {

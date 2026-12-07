@@ -394,6 +394,11 @@ struct DataflowOp {
   // When true, the later operations of the queue are issued only after this
   // one completes.
   10: bool fence = false;
+  // Index into Dataflow.phases of the phase of the program that the operation
+  // belongs to, e.g. 1 for "moe wave 1 dispatch"; unset for none. Only the
+  // profiler trace reads it: it names the kernel of each COMPUTE and SEND of a
+  // phase after the phase and shows each phase as a span.
+  11: optional uint32 phase;
 }
 
 // The operations one rank runs. A staggered start
@@ -406,6 +411,17 @@ struct DataflowProgram {
   // It must divide Workload.numEndpoints. 0 when no operation uses
   // GROUP_RELATIVE.
   2: uint32 groupSize = 0;
+}
+
+// A phase of the programs of a Dataflow workload, e.g. one wave of an MoE
+// kernel. Only the profiler trace reads it.
+struct DataflowPhase {
+  // The phase's name, e.g. "moe wave 1 dispatch".
+  1: string name;
+  // The row of the trace that shows the phase's span on each rank, e.g.
+  // "moe wave 1"; the phases that name the same row share it. Empty for the
+  // workload's phases row.
+  2: string row = "";
 }
 
 // Ranks that each run a program of operations with explicit dependencies, e.g.
@@ -424,6 +440,10 @@ struct Dataflow {
   1: list<DataflowProgram> programs;
   // Index into programs of each rank's program, one entry per rank.
   2: list<uint32> rankPrograms;
+  // The phases that DataflowOp.phase indexes, e.g. "attention" on the
+  // workload's phases row, then "moe wave 1 dispatch" and "moe wave 1 experts"
+  // on the row "moe wave 1".
+  3: list<DataflowPhase> phases;
 }
 
 // Ids reserved below are never reused for a different type. // @oss-enable

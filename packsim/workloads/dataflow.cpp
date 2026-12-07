@@ -27,6 +27,7 @@
 using packsim::workload::thrift::DataflowOp;
 using packsim::workload::thrift::DataflowOpKind;
 using packsim::workload::thrift::DataflowPeerMode;
+using packsim::workload::thrift::DataflowPhase;
 using packsim::workload::thrift::DataflowProgram;
 using packsim::workload::thrift::DataflowQueueWait;
 using packsim::workload::thrift::QPNPair;
@@ -437,6 +438,17 @@ void DataflowRank::checkOp(const uint32_t op) const {
               dep));
     }
   }
+  if (auto phase = cfg.phase();
+      phase.has_value() && *phase >= phases().size()) {
+    throw makeInvalidOpError(
+        *workCfg_,
+        rank_,
+        op,
+        fmt::format(
+            "phase {} is not below the workload's {} phases",
+            *phase,
+            phases().size()));
+  }
 }
 
 void DataflowRank::addMessageOp(
@@ -540,6 +552,7 @@ void DataflowRank::run() {
       *simCtx_, *workCfg_, workloadId_, rank_, iteration_);
   if (opProfiler_ != nullptr) {
     opSpans_.resize(program_.ops()->size());
+    countPhaseOps();
   }
   // Receives are posted at once; every other kind waits for the start delay.
   for (uint32_t queue = 0; queue < queues_.size(); ++queue) {
@@ -662,7 +675,7 @@ void DataflowRank::post(const uint32_t op) {
       ? sendWithQPIndex(peer, *cfg.sizeBytes(), id, *cfg.channel())
       : recvWithQPIndex(peer, *cfg.sizeBytes(), id, *cfg.channel());
   if (opProfiler_ != nullptr && *cfg.kind() == DataflowOpKind::SEND) {
-    opProfiler_->recordOpSend(*opSpans_[op], *messages_[op], simCtx_->now());
+    queueProfiledSend(op);
   }
 }
 
@@ -697,7 +710,7 @@ void DataflowRank::onMessageDone(const uint32_t peer, const Message& msg) {
   // `msg` can be the message that the reset below destroys.
   if (opProfiler_ != nullptr &&
       *program_.ops()->at(op).kind() == DataflowOpKind::RECV) {
-    opProfiler_->recordOpArrival(*opSpans_[op], msg, simCtx_->now());
+    opProfiler_->recordOpArrival(queuePairOf(op), msg, simCtx_->now());
   }
   messages_[op].reset();
   completeOp(op);
@@ -715,14 +728,34 @@ void DataflowRank::recordProfile() {
       opSpans_[op].reset();
     }
   }
+  for (uint32_t phase = 0; phase < phaseSpans_.size(); ++phase) {
+    if (phaseSpans_[phase].has_value()) {
+      opProfiler_->endPhase(*phaseSpans_[phase], phase, simCtx_->now());
+      phaseSpans_[phase].reset();
+    }
+  }
 }
 
 void DataflowRank::completeOp(const uint32_t op) {
-  if (opProfiler_ != nullptr && opSpans_[op].has_value()) {
-    opProfiler_->endOp(*opSpans_[op], profiledOp(op), simCtx_->now());
-    opSpans_[op].reset();
-  }
   const auto& cfg = program_.ops()->at(op);
+  if (opProfiler_ != nullptr) {
+    const bool isSend = *cfg.kind() == DataflowOpKind::SEND;
+    if (isSend) {
+      takeProfiledSend(op);
+    }
+    if (opSpans_[op].has_value()) {
+      opProfiler_->endOp(*opSpans_[op], profiledOp(op), simCtx_->now());
+      opSpans_[op].reset();
+    }
+    // A phase that ends here frees its lane of its phases row before the next
+    // SEND of the queue pair begins, which can open the next phase.
+    if (const auto phase = phaseOf(op)) {
+      completePhaseOp(*phase, simCtx_->now());
+    }
+    if (isSend) {
+      startNextProfiledSend(op);
+    }
+  }
   auto& queue = queues_[*cfg.queue()];
   isDone_[op] = true;
   ++numDone_;
@@ -749,16 +782,16 @@ void DataflowRank::beginProfiledOp(const uint32_t op) {
   const Time now = simCtx_->now();
   switch (*program_.ops()->at(op).kind()) {
     case DataflowOpKind::COMPUTE:
-      opSpans_[op] = opProfiler_->beginOp(WorkloadProfileRow::COMPUTE, now);
-      return;
-    case DataflowOpKind::SEND:
-      opSpans_[op] = opProfiler_->beginOp(WorkloadProfileRow::SEND, now);
-      return;
-    case DataflowOpKind::RECV:
-      opSpans_[op] = opProfiler_->beginOp(WorkloadProfileRow::RECV, now);
+      if (const auto phase = phaseOf(op)) {
+        openPhase(*phase, now);
+      }
+      opSpans_[op] = opProfiler_->beginCompute(now);
       return;
     case DataflowOpKind::JOIN:
       opProfiler_->recordJoin(profiledOp(op), now);
+      return;
+    case DataflowOpKind::SEND:
+    case DataflowOpKind::RECV:
       return;
     case DataflowOpKind::UNKNOWN:
       // checkOp rejects it when the rank is built.
@@ -766,17 +799,95 @@ void DataflowRank::beginProfiledOp(const uint32_t op) {
   }
 }
 
+void DataflowRank::queueProfiledSend(const uint32_t op) {
+  const Time now = simCtx_->now();
+  auto& sends = profiledQueuePairOf(op).sends;
+  sends.emplace_back(op, now);
+  if (sends.size() == 1) {
+    beginSendKernel(op, now);
+  }
+  opProfiler_->recordOpSend(*opSpans_[sends.front().op], *messages_[op], now);
+}
+
+void DataflowRank::beginSendKernel(const uint32_t op, const Time at) {
+  if (const auto phase = phaseOf(op)) {
+    openPhase(*phase, at);
+  }
+  opSpans_[op] = opProfiler_->beginSend(queuePairOf(op), at);
+}
+
+void DataflowRank::takeProfiledSend(const uint32_t op) {
+  auto& queuePair = profiledQueuePairOf(op);
+  const auto send = std::ranges::find(queuePair.sends, op, &ProfiledSend::op);
+  XCHECK(send != queuePair.sends.end())
+      << "SEND " << op << " completed without being posted";
+  if (send != queuePair.sends.begin()) {
+    beginSendKernel(op, std::max(send->posted, queuePair.lastCompletion));
+  }
+  queuePair.sends.erase(send);
+  queuePair.lastCompletion = simCtx_->now();
+}
+
+void DataflowRank::startNextProfiledSend(const uint32_t op) {
+  const auto& sends = profiledQueuePairOf(op).sends;
+  if (!sends.empty() && !opSpans_[sends.front().op].has_value()) {
+    beginSendKernel(sends.front().op, simCtx_->now());
+  }
+}
+
+DataflowRank::ProfiledQueuePair& DataflowRank::profiledQueuePairOf(
+    const uint32_t op) {
+  return profiledQueuePairs_[makeChannelKey(
+      peers_[op], *program_.ops()->at(op).channel(), DataflowOpKind::SEND)];
+}
+
+WorkloadProfiler::QueuePair DataflowRank::queuePairOf(const uint32_t op) const {
+  return {.peer = peers_[op], .channel = *program_.ops()->at(op).channel()};
+}
+
 WorkloadProfiler::Op DataflowRank::profiledOp(const uint32_t op) const {
   const auto& cfg = program_.ops()->at(op);
-  WorkloadProfiler::Op profiled{.index = op, .queue = *cfg.queue()};
-  if (*cfg.kind() == DataflowOpKind::SEND ||
-      *cfg.kind() == DataflowOpKind::RECV) {
+  WorkloadProfiler::Op profiled{
+      .index = op, .queue = *cfg.queue(), .phase = phaseOf(op)};
+  if (*cfg.kind() == DataflowOpKind::SEND) {
     profiled.message = WorkloadProfiler::OpMessage{
         .peer = peers_[op],
         .channel = *cfg.channel(),
         .sizeBytes = *cfg.sizeBytes()};
   }
   return profiled;
+}
+
+std::optional<uint32_t> DataflowRank::phaseOf(const uint32_t op) const {
+  return program_.ops()->at(op).phase().to_optional();
+}
+
+const std::vector<DataflowPhase>& DataflowRank::phases() const {
+  return *workCfg_->config()->dataflow()->phases();
+}
+
+void DataflowRank::countPhaseOps() {
+  phaseOpsLeft_.assign(phases().size(), 0);
+  phaseSpans_.assign(phases().size(), std::nullopt);
+  for (const auto& op : *program_.ops()) {
+    if (auto phase = op.phase(); phase.has_value()) {
+      ++phaseOpsLeft_[*phase];
+    }
+  }
+}
+
+void DataflowRank::openPhase(const uint32_t phase, const Time at) {
+  if (!phaseSpans_[phase].has_value()) {
+    phaseSpans_[phase] = opProfiler_->beginPhase(phase, at);
+  }
+}
+
+void DataflowRank::completePhaseOp(const uint32_t phase, const Time at) {
+  openPhase(phase, at);
+  if (--phaseOpsLeft_[phase] == 0) {
+    opProfiler_->endPhase(*phaseSpans_[phase], phase, at);
+    phaseSpans_[phase].reset();
+  }
 }
 
 void DataflowRank::finish() {

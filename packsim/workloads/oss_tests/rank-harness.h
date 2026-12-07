@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include "packsim/if/gen-cpp2/workload_types.h"
+#include "packsim/kernel/time.h"
 #include "packsim/transport/transport.h"
 #include "packsim/workloads/rank/workload-rank.h"
 
@@ -35,6 +36,9 @@ class WorkloadRankTestHarness {
   // Callbacks for WorkloadRank; a test overrides them to inspect each message.
   virtual void sendMessage(Message* msg);
   virtual void recvMessage(Message* msg);
+  // The delay from the delivery of `msg` to its ACK at the sender. A test
+  // overrides it to acknowledge messages out of order.
+  virtual Time ackDelayOf(Message* msg);
   void rankComplete(uint32_t workloadId, uint32_t rank);
 
   // Utility Functions

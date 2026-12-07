@@ -5,8 +5,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -26,6 +28,7 @@
 #include "packsim/transport/transport.h"
 #include "packsim/workloads/dataflow.h"
 #include "packsim/workloads/oss_tests/rank-harness.h"
+#include "packsim/workloads/rank/workload-profiler.h"
 
 namespace wt = packsim::workload::thrift;
 
@@ -43,6 +46,9 @@ namespace {
 constexpr uint32_t kMessageBytes = 1000;
 constexpr uint64_t kComputeNs = 5000;
 constexpr uint64_t kStartDelayNs = 3000;
+// Longer than the harness takes to deliver and acknowledge several messages of
+// kMessageBytes on one queue pair.
+constexpr uint64_t kLateAckNs = 10000;
 
 wt::DataflowOp makeOp(
     const wt::DataflowOpKind kind,
@@ -89,6 +95,22 @@ wt::DataflowOp computeOp(
 wt::DataflowOp withChannel(wt::DataflowOp op, const uint32_t channel) {
   op.channel() = channel;
   return op;
+}
+
+wt::DataflowOp withPhase(wt::DataflowOp op, const uint32_t phase) {
+  op.phase() = phase;
+  return op;
+}
+
+// Phases named `names`, in order, on the workload's phases row.
+std::vector<wt::DataflowPhase> phasesNamed(
+    const std::vector<std::string>& names) {
+  std::vector<wt::DataflowPhase> phases;
+  phases.reserve(names.size());
+  for (const auto& name : names) {
+    phases.emplace_back().name() = name;
+  }
+  return phases;
 }
 
 wt::DataflowOp withPeerMode(
@@ -143,6 +165,7 @@ wt::QPNPair makeQpnPair(const uint32_t local, const uint32_t remote) {
 struct TraceEvent {
   std::string name;
   std::string row;
+  std::string category;
   ProfileEvent event;
 };
 
@@ -161,10 +184,49 @@ std::vector<TraceEvent> traceEventsOf(
           TraceEvent{
               .name = recorder.strings()[event.name],
               .row = rowNames[{event.pid, event.tid}],
+              .category = recorder.strings()[event.category],
               .event = event});
     }
   }
   return events;
+}
+
+// `row` without its leading "stream <tid> ", e.g. "Dataflow COMPUTE".
+std::string withoutTid(const std::string& row) {
+  return row.substr(row.find(' ', row.find(' ') + 1) + 1);
+}
+
+// Whether `event` is the span of a phase, on a lane of a phases row.
+bool isPhaseSpan(const TraceEvent& event) {
+  return event.category == "gpu_user_annotation";
+}
+
+// By trace rank and name, the begin and end in femtoseconds of each complete
+// event of one kind, e.g. {1, "dispatch"} for rank 1's span of phase
+// "dispatch".
+using SpanTimes =
+    std::map<std::pair<uint32_t, std::string>, std::pair<uint64_t, uint64_t>>;
+
+// The times of the phase spans and of the kernels of a profiler trace, and the
+// time of each message's arrival, by the receiver's trace rank.
+struct TraceTimes {
+  SpanTimes phases;
+  SpanTimes kernels;
+  std::multimap<uint32_t, uint64_t> arrivals;
+};
+
+TraceTimes traceTimesOf(const ProfileRecorder& recorder) {
+  TraceTimes times;
+  for (const auto& event : traceEventsOf(recorder, 'X')) {
+    auto& spans = isPhaseSpan(event) ? times.phases : times.kernels;
+    spans[{event.event.pid - WorkloadProfiler::kFirstPid, event.name}] = {
+        event.event.beginFs, event.event.endFs};
+  }
+  for (const auto& arrival : traceEventsOf(recorder, 'F')) {
+    times.arrivals.emplace(
+        arrival.event.pid - WorkloadProfiler::kFirstPid, arrival.event.beginFs);
+  }
+  return times;
 }
 
 // The arguments of `event`, each key with its value written as text.
@@ -253,6 +315,33 @@ class DataflowTest : public WorkloadRankTestHarness, public ::testing::Test {
              {recvOp(0, 0),
               makeOp(wt::DataflowOpKind::JOIN, 1, {0}),
               computeOp(kComputeNs, 0, {1})})}));
+  }
+
+  // In phase "dispatch" rank 0 sends to rank 1; in "experts" rank 1 computes
+  // on what arrived; in "combine" rank 1 sends the result back to rank 0.
+  void setPhasedExchange() {
+    auto w = makeWorkload(
+        {makeProgram({withPhase(sendOp(1, 0), 0), withPhase(recvOp(1, 1), 2)}),
+         makeProgram(
+             {withPhase(recvOp(0, 0), 0),
+              withPhase(computeOp(kComputeNs, 1, {0}), 1),
+              withPhase(sendOp(0, 2, {1}), 2)})});
+    w.config()->dataflow()->phases() =
+        phasesNamed({"dispatch", "experts", "combine"});
+    setWorkload(std::move(w));
+  }
+
+  // Rank 1's phase "experts" holds its RECV and a COMPUTE that runs after a
+  // COMPUTE of phase "router", which runs after the RECV.
+  void setPhaseOfAReceiveAndALaterCompute() {
+    auto w = makeWorkload(
+        {makeProgram({sendOp(1, 0)}),
+         makeProgram(
+             {withPhase(recvOp(0, 0), 0),
+              withPhase(computeOp(kComputeNs, 1, {0}), 1),
+              withPhase(computeOp(kComputeNs, 1, {1}), 0)})});
+    w.config()->dataflow()->phases() = phasesNamed({"experts", "router"});
+    setWorkload(std::move(w));
   }
 
   // The ranks that rank sent messages to, in the order it sent them.
@@ -611,6 +700,14 @@ TEST_F(DataflowTest, RejectsDependencyOnItself) {
   expectRunRejects("depends on operation 0, which does not come before it");
 }
 
+TEST_F(DataflowTest, RejectsAPhaseBeyondThePhases) {
+  setPair();
+  opOf(0, 0).phase() = 1;
+  workCfg_.config()->dataflow()->phases() = phasesNamed({"only"});
+
+  expectRunRejects("phase 1 is not below the workload's 1 phases");
+}
+
 TEST_F(DataflowTest, RejectsZeroByteMessage) {
   setPair();
   opOf(0, 0).sizeBytes() = 0;
@@ -743,13 +840,14 @@ TEST_F(DataflowTest, RejectsQueuePairsListedInDifferentOrders) {
   expectRunRejects("the two ranks name different queue pairs");
 }
 
-TEST_F(DataflowTest, ProfilerShowsEachOperationAsAKernelOnTheRowOfItsKind) {
+TEST_F(DataflowTest, ProfilerShowsAComputeAndASendOnTheirRowsAndNoRecv) {
   setComputeSendRecvJoin();
   addProfiler();
 
   run();
 
-  // In the order the operations complete.
+  // In the order the operations complete. Rank 1's first row is the one its
+  // RECV's message arrives on.
   std::vector<std::pair<std::string, std::string>> kernels;
   for (const auto& kernel : traceEventsOf(*simCtx_.profiler, 'X')) {
     kernels.emplace_back(kernel.name, kernel.row);
@@ -758,8 +856,7 @@ TEST_F(DataflowTest, ProfilerShowsEachOperationAsAKernelOnTheRowOfItsKind) {
       kernels,
       ElementsAre(
           Pair("packsim_compute", "stream 1 Dataflow COMPUTE"),
-          Pair("ncclRecv from GPU 0", "stream 1 Dataflow RECV"),
-          Pair("ncclSend to GPU 1", "stream 2 Dataflow SEND"),
+          Pair("ncclSend to GPU 1", "stream 2 Dataflow peer GPU 1"),
           Pair("packsim_compute", "stream 3 Dataflow COMPUTE")));
 }
 
@@ -783,30 +880,81 @@ TEST_F(DataflowTest, ProfilerShowsAComputeOfNoDurationAsAZeroLengthKernel) {
   EXPECT_TRUE(completedRanks_.contains(0));
 }
 
-TEST_F(DataflowTest, ProfilerKernelsLastFromIssueToCompletion) {
+TEST_F(DataflowTest, ProfilerKernelsLastFromTheirBeginToTheirCompletion) {
   setComputeSendRecvJoin();
   addProfiler();
 
   run();
 
-  const auto kernels = traceEventsOf(*simCtx_.profiler, 'X');
-  ASSERT_EQ(kernels.size(), 4U);
-  const ProfileEvent& compute0 = kernels[0].event;
-  const ProfileEvent& recv = kernels[1].event;
-  const ProfileEvent& send = kernels[2].event;
-  const ProfileEvent& compute1 = kernels[3].event;
-  EXPECT_EQ(
-      compute0.endFs - compute0.beginFs, Time::fromNs(kComputeNs).getFs());
-  // A RECV is posted, and its kernel begins, when the rank starts.
-  EXPECT_EQ(recv.beginFs, 0);
-  // The SEND depends on the COMPUTE, and the second COMPUTE on the RECV,
-  // through the JOIN.
-  EXPECT_EQ(send.beginFs, compute0.endFs);
-  EXPECT_EQ(compute1.beginFs, recv.endFs);
-  EXPECT_EQ(
-      compute1.endFs - compute1.beginFs, Time::fromNs(kComputeNs).getFs());
+  const auto times = traceTimesOf(*simCtx_.profiler);
+  const auto compute0 = times.kernels.at({0, "packsim_compute"});
+  const auto send = times.kernels.at({0, "ncclSend to GPU 1"});
+  const auto compute1 = times.kernels.at({1, "packsim_compute"});
+  ASSERT_EQ(times.arrivals.size(), 1U);
+  const uint64_t arrivalFs = times.arrivals.find(1)->second;
+  const uint64_t computeFs = Time::fromNs(kComputeNs).getFs();
+  EXPECT_EQ(compute0.second - compute0.first, computeFs);
+  // The SEND depends on the COMPUTE, and its queue pair holds no earlier SEND.
+  EXPECT_EQ(send.first, compute0.second);
+  // The second COMPUTE depends on the RECV, through the JOIN.
+  EXPECT_EQ(compute1.first, arrivalFs);
+  EXPECT_EQ(compute1.second - compute1.first, computeFs);
   // A SEND completes when its message is acknowledged, after it arrives.
-  EXPECT_GT(send.endFs, recv.endFs);
+  EXPECT_GT(send.second, arrivalFs);
+}
+
+TEST_F(DataflowTest, ProfilerBeginsASendWhenTheSendBeforeItOnItsQueuePairEnds) {
+  // Rank 0 posts two SENDs to rank 1 on one queue pair at once.
+  setWorkload(makeWorkload(
+      {makeProgram({sendOp(1, 0), sendOp(1, 0)}),
+       makeProgram({recvOp(0, 0), recvOp(0, 0)})}));
+  addProfiler();
+
+  run();
+
+  const auto kernels = traceEventsOf(*simCtx_.profiler, 'X');
+  ASSERT_EQ(kernels.size(), 2U);
+  EXPECT_EQ(kernels[0].row, "stream 1 Dataflow peer GPU 1");
+  EXPECT_EQ(kernels[1].row, "stream 1 Dataflow peer GPU 1");
+  EXPECT_EQ(kernels[1].event.beginFs, kernels[0].event.endFs);
+}
+
+TEST_F(DataflowTest, ProfilerMarksAQueuedSendWhenItIsPosted) {
+  // Rank 0 posts two SENDs to rank 1 on one queue pair at once.
+  setWorkload(makeWorkload(
+      {makeProgram({sendOp(1, 0), sendOp(1, 0)}),
+       makeProgram({recvOp(0, 0), recvOp(0, 0)})}));
+  addProfiler();
+
+  run();
+
+  const auto kernels = traceEventsOf(*simCtx_.profiler, 'X');
+  const auto sends = traceEventsOf(*simCtx_.profiler, 'S');
+  ASSERT_EQ(kernels.size(), 2U);
+  ASSERT_EQ(sends.size(), 2U);
+  // The second SEND's arrow starts at its post, in the first SEND's kernel.
+  EXPECT_EQ(sends[1].row, "stream 1 Dataflow peer GPU 1");
+  EXPECT_EQ(sends[1].event.beginFs, 0U);
+  EXPECT_LT(sends[1].event.beginFs, kernels[1].event.beginFs);
+}
+
+TEST_F(DataflowTest, ProfilerGivesEachQueuePairOfARankARowOfItsOwn) {
+  // Rank 0 posts a SEND to each of ranks 1 and 2 at once.
+  setWorkload(makeWorkload(
+      {makeProgram({sendOp(1, 0), sendOp(2, 1)}),
+       makeProgram({recvOp(0, 0)}),
+       makeProgram({recvOp(0, 0)})}));
+  addProfiler();
+
+  run();
+
+  std::map<std::string, uint64_t> beginByRow;
+  for (const auto& kernel : traceEventsOf(*simCtx_.profiler, 'X')) {
+    beginByRow[kernel.row] = kernel.event.beginFs;
+  }
+  const std::map<std::string, uint64_t> expected{
+      {"stream 1 Dataflow peer GPU 1", 0}, {"stream 2 Dataflow peer GPU 2", 0}};
+  EXPECT_EQ(beginByRow, expected);
 }
 
 TEST_F(DataflowTest, ProfilerShowsAJoinAsAnInstantWhenItIsIssued) {
@@ -819,13 +967,13 @@ TEST_F(DataflowTest, ProfilerShowsAJoinAsAnInstantWhenItIsIssued) {
   ASSERT_EQ(joins.size(), 1U);
   EXPECT_EQ(joins.front().name, "join");
   EXPECT_EQ(joins.front().row, "stream 2 Dataflow JOIN");
-  const auto kernels = traceEventsOf(*simCtx_.profiler, 'X');
-  ASSERT_EQ(kernels.size(), 4U);
+  const auto arrivals = traceEventsOf(*simCtx_.profiler, 'F');
+  ASSERT_EQ(arrivals.size(), 1U);
   // The JOIN waits for the RECV.
-  EXPECT_EQ(joins.front().event.beginFs, kernels[1].event.endFs);
+  EXPECT_EQ(joins.front().event.beginFs, arrivals.front().event.beginFs);
 }
 
-TEST_F(DataflowTest, ProfilerJoinsEachSendToItsRecvWithAnArrow) {
+TEST_F(DataflowTest, ProfilerJoinsEachSendToItsArrivalWithAnArrow) {
   setComputeSendRecvJoin();
   addProfiler();
 
@@ -836,13 +984,14 @@ TEST_F(DataflowTest, ProfilerJoinsEachSendToItsRecvWithAnArrow) {
   ASSERT_EQ(sends.size(), 1U);
   ASSERT_EQ(arrivals.size(), 1U);
   EXPECT_EQ(sends.front().event.flowKey, arrivals.front().event.flowKey);
-  EXPECT_EQ(sends.front().row, "stream 2 Dataflow SEND");
-  EXPECT_EQ(arrivals.front().row, "stream 1 Dataflow RECV");
+  EXPECT_EQ(sends.front().row, "stream 2 Dataflow peer GPU 1");
+  EXPECT_EQ(arrivals.front().row, "stream 1 Dataflow peer GPU 0");
   const auto kernels = traceEventsOf(*simCtx_.profiler, 'X');
-  ASSERT_EQ(kernels.size(), 4U);
-  // The SEND's marker is at its issue, the RECV's at its completion.
-  EXPECT_EQ(sends.front().event.beginFs, kernels[2].event.beginFs);
-  EXPECT_EQ(arrivals.front().event.beginFs, kernels[1].event.endFs);
+  ASSERT_EQ(kernels.size(), 3U);
+  // The queue pair starts the SEND as it is posted, so its marker is at its
+  // kernel's begin; the second COMPUTE waits for the arrival.
+  EXPECT_EQ(sends.front().event.beginFs, kernels[1].event.beginFs);
+  EXPECT_EQ(arrivals.front().event.beginFs, kernels[2].event.beginFs);
 }
 
 TEST_F(DataflowTest, ProfilerGivesAKernelTheRanksAndTheOperationsArgs) {
@@ -852,8 +1001,8 @@ TEST_F(DataflowTest, ProfilerGivesAKernelTheRanksAndTheOperationsArgs) {
   run();
 
   const auto kernels = traceEventsOf(*simCtx_.profiler, 'X');
-  ASSERT_EQ(kernels.size(), 4U);
-  auto args = argsOf(*simCtx_.profiler, kernels[2].event);
+  ASSERT_EQ(kernels.size(), 3U);
+  auto args = argsOf(*simCtx_.profiler, kernels[1].event);
   EXPECT_EQ(args.erase("correlation"), 1U);
   const std::map<std::string, std::string> expected{
       {"device", "0"},
@@ -869,6 +1018,189 @@ TEST_F(DataflowTest, ProfilerGivesAKernelTheRanksAndTheOperationsArgs) {
       {"channel", "0"},
       {"bytes", std::to_string(kMessageBytes)}};
   EXPECT_EQ(args, expected);
+}
+
+TEST_F(DataflowTest, ProfilerNamesTheKernelOfAnOperationOfAPhaseAfterIt) {
+  setPhasedExchange();
+  addProfiler();
+
+  run();
+
+  // By kernel name, each kernel's row and its phase; no two kernels share a
+  // name here.
+  std::map<std::string, std::string> rows;
+  std::map<std::string, std::string> phaseArgs;
+  for (const auto& kernel : traceEventsOf(*simCtx_.profiler, 'X')) {
+    if (!isPhaseSpan(kernel)) {
+      rows[kernel.name] = withoutTid(kernel.row);
+      phaseArgs[kernel.name] =
+          argsOf(*simCtx_.profiler, kernel.event).at("PackSim phase");
+    }
+  }
+  const std::map<std::string, std::string> expectedRows{
+      {"ncclSend dispatch", "Dataflow peer GPU 1"},
+      {"packsim_compute experts", "Dataflow COMPUTE"},
+      {"ncclSend combine", "Dataflow peer GPU 0"}};
+  EXPECT_EQ(rows, expectedRows);
+  const std::map<std::string, std::string> expectedPhaseArgs{
+      {"ncclSend dispatch", "dispatch"},
+      {"packsim_compute experts", "experts"},
+      {"ncclSend combine", "combine"}};
+  EXPECT_EQ(phaseArgs, expectedPhaseArgs);
+}
+
+TEST_F(DataflowTest, ProfilerShowsAPhaseOfKernelsFromItsFirstKernelToItsEnd) {
+  setPhasedExchange();
+  addProfiler();
+
+  run();
+
+  // Each of these phases holds one kernel and no RECV.
+  const auto times = traceTimesOf(*simCtx_.profiler);
+  EXPECT_EQ(
+      times.phases.at({0, "dispatch"}),
+      times.kernels.at({0, "ncclSend dispatch"}));
+  EXPECT_EQ(
+      times.phases.at({1, "experts"}),
+      times.kernels.at({1, "packsim_compute experts"}));
+  EXPECT_EQ(
+      times.phases.at({1, "combine"}),
+      times.kernels.at({1, "ncclSend combine"}));
+}
+
+TEST_F(DataflowTest, ProfilerShowsAPhaseOfRecvsOnlyAtItsArrival) {
+  setPhasedExchange();
+  addProfiler();
+
+  run();
+
+  // Rank 0's "combine" and rank 1's "dispatch" each hold one RECV and no other
+  // operation.
+  const auto times = traceTimesOf(*simCtx_.profiler);
+  ASSERT_EQ(times.arrivals.size(), 2U);
+  const uint64_t arrival0 = times.arrivals.find(0)->second;
+  const uint64_t arrival1 = times.arrivals.find(1)->second;
+  EXPECT_EQ(times.phases.at({0, "combine"}), std::pair(arrival0, arrival0));
+  EXPECT_EQ(times.phases.at({1, "dispatch"}), std::pair(arrival1, arrival1));
+}
+
+TEST_F(DataflowTest, ProfilerKeepsAPhaseThatFollowsAnotherOnTheSameRow) {
+  // Rank 0 posts two SENDs to rank 1 on one queue pair at once, each in a
+  // phase of its own.
+  auto w = makeWorkload(
+      {makeProgram({withPhase(sendOp(1, 0), 0), withPhase(sendOp(1, 0), 1)}),
+       makeProgram({recvOp(0, 0), recvOp(0, 0)})});
+  w.config()->dataflow()->phases() = phasesNamed({"first", "second"});
+  setWorkload(std::move(w));
+  addProfiler();
+
+  run();
+
+  std::vector<TraceEvent> phases;
+  std::ranges::copy_if(
+      traceEventsOf(*simCtx_.profiler, 'X'),
+      std::back_inserter(phases),
+      isPhaseSpan);
+  ASSERT_EQ(phases.size(), 2U);
+  ASSERT_EQ(phases[0].name, "first");
+  ASSERT_EQ(phases[1].name, "second");
+  // The completion of the first SEND ends "first" and begins the second SEND,
+  // which opens "second".
+  EXPECT_EQ(phases[1].event.beginFs, phases[0].event.endFs);
+  EXPECT_EQ(phases[1].row, phases[0].row);
+}
+
+TEST_F(DataflowTest, ProfilerShowsEachPhaseOnTheRowItNames) {
+  setPhasedExchange();
+  // "experts" and "combine" name the row "wave 1"; "dispatch" names none.
+  auto& phases = *workCfg_.config()->dataflow()->phases();
+  phases[1].row() = "wave 1";
+  phases[2].row() = "wave 1";
+  addProfiler();
+
+  run();
+
+  // By trace rank and phase, the row of each phase span.
+  std::map<std::pair<uint32_t, std::string>, std::string> rows;
+  for (const auto& event : traceEventsOf(*simCtx_.profiler, 'X')) {
+    if (isPhaseSpan(event)) {
+      rows[{event.event.pid - WorkloadProfiler::kFirstPid, event.name}] =
+          withoutTid(event.row);
+    }
+  }
+  const std::map<std::pair<uint32_t, std::string>, std::string> expected{
+      {{0, "dispatch"}, "Dataflow phases"},
+      {{0, "combine"}, "Dataflow phases wave 1"},
+      {{1, "dispatch"}, "Dataflow phases"},
+      {{1, "experts"}, "Dataflow phases wave 1"},
+      {{1, "combine"}, "Dataflow phases wave 1"}};
+  EXPECT_EQ(rows, expected);
+}
+
+TEST_F(DataflowTest, ProfilerBeginsAPhaseAtAnEarlierArrivalAndEndsItAtItsLast) {
+  setPhaseOfAReceiveAndALaterCompute();
+  addProfiler();
+
+  run();
+
+  const auto [phases, kernels, arrivals] = traceTimesOf(*simCtx_.profiler);
+  ASSERT_EQ(arrivals.size(), 1U);
+  const uint64_t arrival = arrivals.find(1)->second;
+  const auto router = kernels.at({1, "packsim_compute router"});
+  const auto experts = kernels.at({1, "packsim_compute experts"});
+  ASSERT_LT(arrival, experts.first);
+  // "experts" begins when its RECV's message arrives, before its COMPUTE is
+  // issued. Rank 0's SEND is in no phase.
+  const SpanTimes expected{
+      {{1, "experts"}, {arrival, experts.second}}, {{1, "router"}, router}};
+  EXPECT_EQ(phases, expected);
+}
+
+// A DataflowTest in which the first message that rank 0 sends is acknowledged
+// after the messages it sends after it, as a transport that stripes a larger
+// message over several planes can acknowledge a smaller one first.
+class DataflowReorderedAckTest : public DataflowTest {
+ protected:
+  Time ackDelayOf(Message* msg) override {
+    if (msg->srcRank == 0 && !hasDelayedAnAck_) {
+      hasDelayedAnAck_ = true;
+      return Time::fromNs(kLateAckNs);
+    }
+    return DataflowTest::ackDelayOf(msg);
+  }
+
+ private:
+  bool hasDelayedAnAck_{false};
+};
+
+TEST_F(
+    DataflowReorderedAckTest,
+    ProfilerShowsASendThatCompletesBeforeAnEarlierOneBesideIt) {
+  // Rank 0 posts three SENDs to rank 1 on one queue pair at once. The second
+  // and the third complete before the first.
+  setWorkload(makeWorkload(
+      {makeProgram({sendOp(1, 0), sendOp(1, 0), sendOp(1, 0)}),
+       makeProgram({recvOp(0, 0), recvOp(0, 0), recvOp(0, 0)})}));
+  addProfiler();
+
+  run();
+
+  // In the order the SENDs complete: the second, the third, then the first.
+  const auto kernels = traceEventsOf(*simCtx_.profiler, 'X');
+  ASSERT_EQ(kernels.size(), 3U);
+  std::vector<std::pair<std::string, uint64_t>> rowsAndBegins;
+  std::ranges::transform(
+      kernels, std::back_inserter(rowsAndBegins), [](const TraceEvent& kernel) {
+        return std::pair(kernel.row, kernel.event.beginFs);
+      });
+  // The second SEND's kernel begins at its post, since no SEND of the queue
+  // pair had completed, and the third's at the second's completion. Both
+  // overlap the first SEND's kernel.
+  const std::vector<std::pair<std::string, uint64_t>> expected{
+      {"stream 2 Dataflow peer GPU 1 lane 2", 0},
+      {"stream 2 Dataflow peer GPU 1 lane 2", kernels[0].event.endFs},
+      {"stream 1 Dataflow peer GPU 1", 0}};
+  EXPECT_EQ(rowsAndBegins, expected);
 }
 
 // A DataflowTest in which the transport completes every receive in error.
@@ -888,10 +1220,8 @@ TEST_F(DataflowErrorTest, ProfilerRecordsNoArrivalOfAReceiveCompletedInError) {
 
   EXPECT_EQ(traceEventsOf(*simCtx_.profiler, 'S').size(), 1U);
   EXPECT_TRUE(traceEventsOf(*simCtx_.profiler, 'F').empty());
-  // The RECV still completes, and its kernel ends then.
-  const auto kernels = traceEventsOf(*simCtx_.profiler, 'X');
-  ASSERT_EQ(kernels.size(), 4U);
-  EXPECT_EQ(kernels[1].name, "ncclRecv from GPU 0");
+  // The RECV still completes, so the second COMPUTE runs.
+  EXPECT_EQ(traceEventsOf(*simCtx_.profiler, 'X').size(), 3U);
 }
 
 // A DataflowTest in which rank 0's messages never reach their receiver.
@@ -904,8 +1234,8 @@ class DataflowStoppedTest : public DataflowTest {
   }
 };
 
-TEST_F(DataflowStoppedTest, ProfilerEndsAWaitingRecvWhereTheRunStopped) {
-  // Rank 1's RECV still waits when the run stops.
+TEST_F(DataflowStoppedTest, ProfilerEndsASendInProgressWhereTheRunStopped) {
+  // Rank 0's SEND is still in progress when the run stops.
   setComputeSendRecvJoin();
   addProfiler();
   run();
@@ -925,9 +1255,58 @@ TEST_F(DataflowStoppedTest, ProfilerEndsAWaitingRecvWhereTheRunStopped) {
   const uint64_t stopFs = Time::fromNs(kComputeNs).getFs();
   const std::map<std::string, std::pair<uint64_t, uint64_t>> expected{
       {"packsim_compute on stream 1 Dataflow COMPUTE", {0, stopFs}},
-      {"ncclRecv from GPU 0 on stream 1 Dataflow RECV", {0, stopFs}},
-      {"ncclSend to GPU 1 on stream 2 Dataflow SEND", {stopFs, stopFs}}};
+      {"ncclSend to GPU 1 on stream 2 Dataflow peer GPU 1", {stopFs, stopFs}}};
   EXPECT_EQ(kernels, expected);
+}
+
+TEST_F(
+    DataflowStoppedTest,
+    ProfilerRecordsNoKernelForASendQueuedWhenTheRunStopped) {
+  // Rank 0 posts two SENDs to rank 1 on one queue pair at once, and neither
+  // completes.
+  setWorkload(makeWorkload(
+      {makeProgram({sendOp(1, 0), sendOp(1, 0)}),
+       makeProgram({recvOp(0, 0), recvOp(0, 0)})}));
+  addProfiler();
+  run();
+
+  for (const auto& rank : ranks_) {
+    rank->recordProfile();
+  }
+
+  // The second SEND waited behind the first, so its kernel never began.
+  std::vector<std::string> kernels;
+  std::ranges::transform(
+      traceEventsOf(*simCtx_.profiler, 'X'),
+      std::back_inserter(kernels),
+      [](const TraceEvent& kernel) {
+        return kernel.name + " on " + kernel.row;
+      });
+  const std::vector<std::string> expected{
+      "ncclSend to GPU 1 on stream 1 Dataflow peer GPU 1"};
+  EXPECT_EQ(kernels, expected);
+}
+
+TEST_F(DataflowStoppedTest, ProfilerEndsAPhaseInProgressWhereTheRunStopped) {
+  setComputeSendRecvJoin();
+  // Rank 0's COMPUTE and SEND are phase "work", rank 1's RECV phase "wait".
+  opOf(0, 0).phase() = 0;
+  opOf(0, 1).phase() = 0;
+  opOf(1, 0).phase() = 1;
+  workCfg_.config()->dataflow()->phases() = phasesNamed({"work", "wait"});
+  addProfiler();
+  run();
+  ASSERT_EQ(simCtx_.now(), Time::fromNs(kComputeNs));
+
+  for (const auto& rank : ranks_) {
+    rank->recordProfile();
+  }
+
+  // Rank 0's SEND never completes, so "work" ends where the run stopped. Rank
+  // 1's RECV never completes either, so "wait" never began.
+  const SpanTimes expected{
+      {{0, "work"}, {0, Time::fromNs(kComputeNs).getFs()}}};
+  EXPECT_EQ(traceTimesOf(*simCtx_.profiler).phases, expected);
 }
 
 } // namespace packsim
