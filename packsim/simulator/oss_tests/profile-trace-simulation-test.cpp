@@ -5,15 +5,18 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <fmt/core.h>
 #include <folly/compression/Compression.h>
@@ -24,7 +27,9 @@
 #include <thrift/lib/cpp2/FieldRef.h>
 
 #include "packsim/if/gen-cpp2/config_types.h"
+#include "packsim/kernel/profile-device-ranks.h"
 #include "packsim/kernel/profile-recorder.h"
+#include "packsim/kernel/random.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
 #include "packsim/simulator/packsim-simulation.h"
@@ -118,6 +123,53 @@ TEST(ProfileTraceSimulationTest, EveryRecorderRecordsOnlyTheConfiguredRanks) {
     EXPECT_TRUE(ctx->profiler->recordsRank(3));
     EXPECT_FALSE(ctx->profiler->recordsRank(0));
     EXPECT_FALSE(ctx->profiler->recordsRank(2));
+  }
+}
+
+TEST(
+    ProfileTraceSimulationTest,
+    EveryRecorderNumbersOnlyTheAcceleratorsThatRunWorkloadRanks) {
+  Random random;
+  auto simCfg = buildFourZoneClosWorkloadSim(
+      random,
+      {.workloadType = packsim::thrift::WorkloadType::INCAST,
+       .numAccel = 64,
+       .sizeBytes = 4096,
+       .numCopies = 4,
+       .numChunks = 1});
+  // Two of the four 16-rank incasts are kept, so 32 of the 64 accelerators
+  // run no workload rank.
+  auto& workloads = *simCfg.newWorkloadSchedule()->workloads();
+  const std::vector<uint32_t> idleId =
+      workloads.back().rankToId()->begin()->second;
+  workloads.resize(2);
+  simCfg.profiler().emplace().upload() = false;
+  // The device ids of both workloads' ranks, each once, in device id order.
+  std::vector<std::vector<uint32_t>> deviceIds;
+  for (const auto& workload : *simCfg.newWorkloadSchedule()->workloads()) {
+    for (const auto& [_, deviceId] : *workload.rankToId()) {
+      deviceIds.emplace_back(deviceId);
+    }
+  }
+  std::ranges::sort(deviceIds);
+  const auto [end, _] = std::ranges::unique(deviceIds);
+  deviceIds.erase(end, deviceIds.end());
+  ASSERT_EQ(deviceIds.size(), 32);
+  ASSERT_FALSE(std::ranges::binary_search(deviceIds, idleId));
+
+  PackSimSimulation sim(&simCfg);
+
+  const auto& simCtxs = sim.getFlexTopology()->simCtxs_;
+  ASSERT_FALSE(simCtxs.empty());
+  for (const auto& ctx : simCtxs) {
+    ASSERT_NE(ctx->profiler, nullptr);
+    const ProfileDeviceRanks* ranks = ctx->profiler->deviceRanks();
+    ASSERT_NE(ranks, nullptr);
+    EXPECT_EQ(ranks->size(), deviceIds.size());
+    for (uint32_t rank = 0; rank < deviceIds.size(); ++rank) {
+      EXPECT_EQ(ranks->rankOf(deviceIds[rank]), rank);
+    }
+    EXPECT_EQ(ranks->rankOf(idleId), std::nullopt);
   }
 }
 

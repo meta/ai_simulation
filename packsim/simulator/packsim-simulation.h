@@ -119,7 +119,8 @@ class PackSimSimulation {
    */
   void logProgress(const std::stop_token& stopToken);
   // Give every simulation context a ProfileRecorder when the config sets
-  // Simulation.profiler.
+  // Simulation.profiler, with the trace ranks of the accelerators that the
+  // scheduled workloads' ranks run on, numbered in device id order.
   void installProfileRecorders();
   // Have every workload rank record its end-of-run profiler events
   // (WorkloadRank::recordProfile).

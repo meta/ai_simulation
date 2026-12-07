@@ -51,6 +51,7 @@
 // @oss-disable
 #include "packsim/kernel/chrome-trace-writer.h"
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/profile-device-ranks.h"
 #include "packsim/kernel/profile-recorder.h"
 #include "packsim/kernel/random.h"
 // @oss-disable
@@ -193,6 +194,19 @@ folly::dynamic makeProfileRunMetadata(
   return folly::dynamic::object("runId", runId)("buildRevision", buildRevision)(
       "workload", workload)("verbosity", *profiler.verbosity())(
       "ranks", std::move(ranks))("windowNs", std::move(window));
+}
+
+// The device id of each rank of each scheduled workload, with repeats, e.g.
+// [1, 0, 2] once for every rank that runs on that accelerator.
+std::vector<std::vector<uint32_t>> scheduledDeviceIds(
+    const packsim::thrift::WorkloadNewSchedule& schedule) {
+  std::vector<std::vector<uint32_t>> deviceIds;
+  for (const auto& workload : *schedule.workloads()) {
+    for (const auto& [_, deviceId] : *workload.rankToId()) {
+      deviceIds.emplace_back(deviceId);
+    }
+  }
+  return deviceIds;
 }
 
 // Whether the DAG coordinator can restart a DAG. It restarts one that completes
@@ -714,7 +728,9 @@ void PackSimSimulation::installProfileRecorders() {
       .windowStartNs = profiler->windowStartNs().to_optional(),
       .windowEndNs = profiler->windowEndNs().to_optional(),
       .maxEvents = *profiler->maxEventsPerContext(),
-      .ranks = *profiler->ranks()};
+      .ranks = *profiler->ranks(),
+      .deviceRanks = std::make_shared<const ProfileDeviceRanks>(
+          scheduledDeviceIds(*simCfg_->newWorkloadSchedule()))};
   for (const auto& ctx : flexTopo_.simCtxs_) {
     ctx->profiler = std::make_unique<ProfileRecorder>(options);
   }

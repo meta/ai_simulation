@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -17,6 +18,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "packsim/kernel/profile-device-ranks.h"
 #include "packsim/kernel/time.h"
 
 namespace packsim {
@@ -316,6 +318,21 @@ TEST(ProfileRecorderTest, ClosingALaneBeforeItsSpanBeganThrows) {
             1, 0, lane.index, Time::fromNs(50), ProfileLaneEnd::RELEASE);
       },
       ThrowsMessage<std::invalid_argument>(HasSubstr("before its span began")));
+}
+
+TEST(ProfileRecorderTest, DeviceRanksIsNullWithoutATable) {
+  const ProfileRecorder recorder({});
+
+  EXPECT_EQ(recorder.deviceRanks(), nullptr);
+}
+
+TEST(ProfileRecorderTest, DeviceRanksIsTheTableTheOptionsGive) {
+  const auto table = std::make_shared<const ProfileDeviceRanks>(
+      std::vector<std::vector<uint32_t>>{{1, 2}, {0, 5}});
+
+  const ProfileRecorder recorder({.deviceRanks = table});
+
+  EXPECT_EQ(recorder.deviceRanks(), table.get());
 }
 
 TEST(ProfileRecorderTest, RecordsEveryRankUnlessTheConfigNamesSome) {

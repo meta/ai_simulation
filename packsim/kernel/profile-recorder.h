@@ -9,16 +9,19 @@
 
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <folly/CppAttributes.h>
 #include <folly/container/F14Map.h>
 #include <folly/hash/Hash.h>
 #include <folly/json/dynamic.h>
 
+#include "packsim/kernel/profile-device-ranks.h"
 #include "packsim/kernel/time.h"
 
 namespace packsim {
@@ -160,6 +163,11 @@ struct ProfileRecorderOptions {
   // per-rank handle reads it (recordsRank); the recorder itself keeps every
   // event it is given.
   std::vector<uint32_t> ranks;
+  // The trace rank of each accelerator that runs a workload rank: one table,
+  // which every context's recorder shares. A profiled simulation always sets
+  // it, empty when it schedules no workload; it is null in a recorder built
+  // without it, as unit tests build one.
+  std::shared_ptr<const ProfileDeviceRanks> deviceRanks;
 };
 
 /**
@@ -189,6 +197,12 @@ class ProfileRecorder {
 
   // Whether the profiler records rank `rank` (ProfilerConfig.ranks).
   bool recordsRank(uint32_t rank) const;
+
+  // The trace rank of each accelerator (ProfileRecorderOptions::deviceRanks);
+  // null when the recorder was built without the table.
+  const ProfileDeviceRanks* FOLLY_NULLABLE deviceRanks() const noexcept {
+    return deviceRanks_.get();
+  }
 
   // Whether an event of `level` is recorded at this recorder's verbosity.
   bool isOn(const ProfileLevel level) const noexcept {
@@ -401,6 +415,7 @@ class ProfileRecorder {
   const uint64_t maxEvents_;
   // ProfileRecorderOptions::ranks, sorted and without duplicates.
   const std::vector<uint32_t> ranks_;
+  const std::shared_ptr<const ProfileDeviceRanks> deviceRanks_;
   uint64_t droppedEvents_{0};
   std::vector<ProfileEvent> events_;
   std::vector<ProfileArg> args_;

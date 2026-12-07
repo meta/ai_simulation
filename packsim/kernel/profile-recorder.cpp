@@ -72,6 +72,7 @@ ProfileRecorder::ProfileRecorder(const ProfileRecorderOptions& options)
               : kMaxTimeFs},
       maxEvents_{options.maxEvents},
       ranks_{sortedUnique(options.ranks)},
+      deviceRanks_{options.deviceRanks},
       strings_{std::string()},
       stringIds_{{std::string(), ProfileStringId{0}}} {}
 
