@@ -244,7 +244,7 @@ void WorkloadNode::runWorkload(
   }
   for (const auto& [_, workloadRank] : it->second) {
     simCtx_->schedule(
-        Time::fromNs(delayNs), &WorkloadRank::run, workloadRank.get());
+        Time::fromNs(delayNs), &WorkloadRank::start, workloadRank.get());
   }
 }
 
@@ -321,6 +321,9 @@ void WorkloadNode::makeSendRequest(packsim::Message* FOLLY_NONNULL msg) {
   if (enablePerMessageTracking_) {
     messageTracker_->recordSend(msg, simCtx_->now().getNs());
   }
+  if (simCtx_->profiler != nullptr) {
+    recordSend(*msg);
+  }
 
   submitSend(msg);
 }
@@ -358,6 +361,7 @@ void WorkloadNode::onMessageReceived(packsim::Message* msg) {
   if (auto* const workloadRank =
           findRankForMessage(msg->workloadId, msg->dstRank)) {
     workloadRank->recordCompletionStatus(*msg);
+    workloadRank->recordArrival(*msg);
     workloadRank->requestReceived(msg);
   } else if (onMessageReceived_) {
     // Optional because nothing subscribes at all: no caller outside tests
@@ -400,6 +404,12 @@ void WorkloadNode::onMessageAcked(packsim::Message* msg) {
         WARN,
         "Workload ID {} not found and no callback registered; dropping ACK on the floor",
         msg->workloadId);
+  }
+}
+
+void WorkloadNode::recordSend(const Message& msg) const {
+  if (auto* const rank = findRankForMessage(msg.workloadId, msg.srcRank)) {
+    rank->recordSend(msg);
   }
 }
 

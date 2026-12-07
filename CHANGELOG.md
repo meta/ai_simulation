@@ -22,6 +22,15 @@ on `main` has the detail.
   packet besides the packet itself, such as a per-packet descriptor. A packet
   of B bytes then takes `ceil((B + perPacketOverheadBytes) / cellSizeBytes)`
   cells. Unset, it is 0 and packets take the cells they did before.
+- Workload ranks in the profiler trace: with `Simulation.profiler` set, each
+  workload rank records one kernel on its accelerator, from the start to the
+  end its result reports (to the end of the run for a rank still running),
+  named in the style of NCCL's kernels, for example `ncclDevKernel_AllToAll`;
+  at verbosity 1 and up, it also records a `send` and an `arrive` marker for
+  each data message, joined by an arrow.
+  Each accelerator is one process, labeled `GPU <n>` with the accelerators
+  numbered in device id order, and one file of a per-rank trace, so Holistic
+  Trace Analysis loads the trace as a distributed job.
 - The `--packsim_profile` flags of the `packsim` binary, which write into
   `Simulation.profiler`: with the profiler on, the run writes a Kineto-format
   Chrome JSON trace (gzip by default) next to the result file, also when the

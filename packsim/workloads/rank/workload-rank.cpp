@@ -8,6 +8,7 @@
 #include "packsim/workloads/rank/workload-rank.h"
 
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -1028,10 +1029,47 @@ void WorkloadRank::notifyAcked(const uint32_t toRank) {
   progress();
 }
 
+void WorkloadRank::start() {
+  if (parent_ == nullptr && profileView() == WorkloadProfileView::RANK) {
+    profiler_ = WorkloadProfiler::make(
+        *simCtx_, *workCfg_, workloadId_, rank_, iteration_);
+    if (profiler_ != nullptr) {
+      profiler_->beginRank(simCtx_->now());
+    }
+  }
+  run();
+}
+
+void WorkloadRank::recordSend(const Message& msg) {
+  if (profiler_ != nullptr &&
+      msg.connectionMessageId != kNotifyConnectionMessageId &&
+      (!msg.isWrite || msg.isWriteImm)) {
+    profiler_->recordSend(msg, simCtx_->now());
+  }
+}
+
+void WorkloadRank::recordArrival(const Message& msg) {
+  if (profiler_ != nullptr &&
+      msg.connectionMessageId != kNotifyConnectionMessageId &&
+      !msg.writeAddr.has_value()) {
+    profiler_->recordArrival(msg, simCtx_->now());
+  }
+}
+
+void WorkloadRank::recordProfile() {
+  if (profiler_ != nullptr) {
+    profiler_->endRank(
+        startTimeNs_, /*endTimeNs=*/std::nullopt, simCtx_->now());
+  }
+}
+
 void WorkloadRank::onRankComplete(uint32_t workloadId, uint32_t rank) {
   XCHECK(onRankComplete_) << "no rank-complete subscriber registered on rank "
                           << rank;
   completed_ = true;
+  if (profiler_ != nullptr) {
+    profiler_->endRank(startTimeNs_, endTimeNs_, simCtx_->now());
+  }
   onRankComplete_(workloadId, rank);
 }
 

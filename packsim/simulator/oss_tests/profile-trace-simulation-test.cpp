@@ -13,6 +13,7 @@
 #include <functional>
 #include <iterator>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -171,6 +172,50 @@ TEST(
     }
     EXPECT_EQ(ranks->rankOf(idleId), std::nullopt);
   }
+}
+
+TEST(
+    ProfileTraceSimulationTest,
+    EveryIncastRankIsAKernelAndEveryDataMessageAnArrow) {
+  constexpr uint32_t kNumAccel = 32;
+  constexpr uint32_t kNumChunks = 2;
+  Random random;
+  auto simCfg = buildFourZoneClosWorkloadSim(
+      random,
+      {.workloadType = packsim::thrift::WorkloadType::INCAST,
+       .numAccel = kNumAccel,
+       .sizeBytes = 4096,
+       .numCopies = 1,
+       .numChunks = kNumChunks});
+  auto& profiler = simCfg.profiler().emplace();
+  profiler.upload() = false;
+  profiler.verbosity() = 1;
+  PackSimSimulation sim(&simCfg);
+
+  sim.run();
+
+  uint32_t kernels = 0;
+  std::multiset<uint64_t> sends;
+  std::multiset<uint64_t> arrivals;
+  for (const auto& ctx : sim.getFlexTopology()->simCtxs_) {
+    const ProfileRecorder& recorder = *ctx->profiler;
+    for (const auto& event : recorder.events()) {
+      if (event.phase == 'X' &&
+          recorder.strings()[event.name] == "ncclDevKernel_Incast") {
+        ++kernels;
+      } else if (event.phase == 'S') {
+        sends.insert(event.flowKey);
+      } else if (event.phase == 'F') {
+        arrivals.insert(event.flowKey);
+      }
+    }
+  }
+  EXPECT_EQ(kernels, kNumAccel);
+  // Each source sends its chunks to rank 0; the notifies get no arrows.
+  EXPECT_EQ(sends.size(), (kNumAccel - 1) * kNumChunks);
+  EXPECT_EQ(sends, arrivals);
+  EXPECT_EQ(
+      std::set<uint64_t>(sends.begin(), sends.end()).size(), sends.size());
 }
 
 TEST(ProfileTraceSimulationTest, WithoutAProfilerNothingIsRecordedOrWritten) {

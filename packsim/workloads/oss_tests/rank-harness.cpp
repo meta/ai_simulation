@@ -51,6 +51,11 @@ void WorkloadRankTestHarness::sendMessage(Message* msg) {
   rankStats_.at(msg->srcRank).sentBytes += msg->sizeBytes;
   rankStats_.at(msg->srcRank).sentMsgs++;
   rankStats_.at(msg->srcRank).sentMsgsByEndpoint[msg->endpointId]++;
+  // The node records each send it posts in the profiler trace
+  // (WorkloadNode::makeSendRequest).
+  if (simCtx_.profiler != nullptr) {
+    ranks_.at(msg->srcRank)->recordSend(*msg);
+  }
   scheduler_.scheduleAfter(
       &simCtx_,
       nextMsgTime - now,
@@ -94,7 +99,7 @@ void WorkloadRankTestHarness::buildRanks() {
     }
     w->setEveryRankPairListedIdentically(isEveryRankPairListedIdentically);
     scheduler_.scheduleAfter(
-        &simCtx_, Time::fromNs(startTimeNs), &WorkloadRank::run, w.get());
+        &simCtx_, Time::fromNs(startTimeNs), &WorkloadRank::start, w.get());
     ranks_.emplace_back(std::move(w));
   }
 }
@@ -142,6 +147,7 @@ void WorkloadRankTestHarness::deliverMessage(Message* msg) {
       notifyAckDelay_.has_value() && ranks_.at(msg->srcRank)->isNotifyMsg(msg)
       ? *notifyAckDelay_
       : Time::fromNs(kAckDelayNs);
+  ranks_.at(msg->dstRank)->recordArrival(*q.front());
   ranks_.at(msg->dstRank)->requestReceived(q.front());
   q.pop_front();
   scheduler_.scheduleAfter(

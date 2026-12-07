@@ -26,6 +26,7 @@
 #include "packsim/kernel/time.h"
 #include "packsim/transport/transport.h"
 #include "packsim/workloads/parallel_qp/channel_manager.h"
+#include "packsim/workloads/rank/workload-profiler.h"
 
 namespace packsim {
 
@@ -81,6 +82,44 @@ class WorkloadRank {
   explicit WorkloadRank(const WorkloadRankParams& params);
   virtual ~WorkloadRank() = default;
   virtual void run() = 0;
+  /**
+   * Give the rank its row in the profiler trace when the profiler records it
+   * and its view is RANK (see profileView), then run(). The workload node
+   * starts each rank it runs with this; a composite rank runs its children
+   * directly, since its own row shows them.
+   */
+  void start();
+  /**
+   * Which events the rank shows in the profiler trace: by default, RANK, one
+   * kernel for the rank and a marker for each data message it sends or
+   * receives (WorkloadProfiler).
+   *
+   * @return  OWN for a rank that records its own events.
+   */
+  virtual WorkloadProfileView profileView() const {
+    return WorkloadProfileView::RANK;
+  }
+  /**
+   * Record the send `msg` in the profiler trace, as a marker on the rank's
+   * row, when the profiler records the rank. A notify message, which carries
+   * no data, gets no marker, and neither does a WRITE without immediate data,
+   * which completes no receive whose marker could end its arrow. The workload
+   * node calls it for each send a rank of the node posts.
+   *
+   * @param msg  A send this rank posts.
+   */
+  void recordSend(const Message& msg);
+  /**
+   * Record the arrival of `msg` in the profiler trace, as recordSend records a
+   * send. A WRITE handed to the rank (Message::writeAddr), which names no
+   * sender, gets no marker, nor does a receive the transport completed in
+   * error, whose data did not arrive. The workload node calls it for each
+   * receive it delivers to the rank, before the rank handles it, since
+   * handling it can complete the rank.
+   *
+   * @param msg  A receive of this rank that the transport completed.
+   */
+  void recordArrival(const Message& msg);
   void requestReceived(Message* msg);
   void requestAcked(Message* msg);
   /**
@@ -110,12 +149,15 @@ class WorkloadRank {
   /**
    * Record the rank's end-of-run profiler events, built from its stats, into
    * its context's recorder (SimContext::profiler). Called once, after the
-   * run, on one thread. The default records nothing.
+   * run, on one thread. The default records the kernel of a rank that was
+   * still running when the run stopped (WorkloadProfiler::endRank), ending at
+   * the time its context reached; an override in a rank whose profileView()
+   * is RANK calls it.
    *
    * @throw std::exception if the rank's stats are incomplete, as after a run
    *        stopped part way.
    */
-  virtual void recordProfile() {}
+  virtual void recordProfile();
   void notify(uint32_t toRank);
   void postRecvNotify(uint32_t fromRank);
   bool isNotifyMsg(Message* msg) const;
@@ -586,6 +628,10 @@ class WorkloadRank {
   bool completed_{false};
   // See isEveryRankPairListedIdentically.
   bool isEveryRankPairListedIdentically_{false};
+  // Records the rank in the profiler trace from start() on. Null before
+  // start(), for a child of a composite rank, when the profiler does not
+  // record the rank, and when the rank records its own events.
+  std::unique_ptr<WorkloadProfiler> profiler_;
 };
 
 } // namespace packsim

@@ -279,8 +279,8 @@ class WorkloadNode : public FlexNode {
   void startWorkloads();
 
   /**
-   * Schedule every rank of a workload on this node to start at a certain delay
-   * relative to now.
+   * Schedule every rank of a workload on this node to start
+   * (WorkloadRank::start) at a certain delay relative to now.
    *
    * @param workloadId ID of the workload to run
    * @param delayNs    Delay in nanoseconds (default 0)
@@ -395,6 +395,17 @@ class WorkloadNode : public FlexNode {
    */
   WorkloadRank* FOLLY_NULLABLE
   findRankForMessage(uint32_t workloadId, uint32_t rank) const;
+
+  /**
+   * Hand the send @p msg to the rank of this node that posted it, to record
+   * in the profiler trace (WorkloadRank::recordSend). Does nothing when this
+   * node runs no rank of the message's workload.
+   *
+   * @param msg A send that a rank of this node posted
+   * @throw std::runtime_error if the workload has ranks here but none of them
+   * is the message's srcRank
+   */
+  void recordSend(const Message& msg) const;
 
   // Test fixture that verifies routing messages to ranks.
   friend class WorkloadNodeRankRoutingTest;
