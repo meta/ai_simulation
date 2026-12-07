@@ -199,6 +199,7 @@ RoceTransportConfig RoceTransportConfig::fromThrift(
     // @oss-disable
     // @oss-disable
     // @oss-disable
+    // @oss-disable
       // @oss-disable
     case TransportType::__EMPTY__:
       throw std::invalid_argument("transport config is unset");
