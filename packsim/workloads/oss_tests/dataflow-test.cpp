@@ -7,6 +7,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -17,6 +19,11 @@
 #include <gtest/gtest.h>
 
 #include "packsim/if/gen-cpp2/workload_types.h"
+#include "packsim/kernel/profile-device-ranks.h"
+#include "packsim/kernel/profile-recorder.h"
+#include "packsim/kernel/sim-context.h"
+#include "packsim/kernel/time.h"
+#include "packsim/transport/transport.h"
 #include "packsim/workloads/dataflow.h"
 #include "packsim/workloads/oss_tests/rank-harness.h"
 
@@ -132,6 +139,51 @@ wt::QPNPair makeQpnPair(const uint32_t local, const uint32_t remote) {
   return pair;
 }
 
+// A recorded event, with its name and the name of its row.
+struct TraceEvent {
+  std::string name;
+  std::string row;
+  ProfileEvent event;
+};
+
+// The events of `recorder` whose phase is `phase`, in the order recorded.
+std::vector<TraceEvent> traceEventsOf(
+    const ProfileRecorder& recorder,
+    const char phase) {
+  std::map<std::pair<uint32_t, uint32_t>, std::string> rowNames;
+  for (const auto& row : recorder.rows()) {
+    rowNames[{row.pid, row.tid}] = recorder.strings()[row.name];
+  }
+  std::vector<TraceEvent> events;
+  for (const auto& event : recorder.events()) {
+    if (event.phase == phase) {
+      events.emplace_back(
+          TraceEvent{
+              .name = recorder.strings()[event.name],
+              .row = rowNames[{event.pid, event.tid}],
+              .event = event});
+    }
+  }
+  return events;
+}
+
+// The arguments of `event`, each key with its value written as text.
+std::map<std::string, std::string> argsOf(
+    const ProfileRecorder& recorder,
+    const ProfileEvent& event) {
+  std::map<std::string, std::string> args;
+  for (const auto& arg :
+       recorder.args().subspan(event.firstArg, event.numArgs)) {
+    auto& value = args[recorder.strings()[arg.key]];
+    if (arg.kind == ProfileArgKind::STRING) {
+      value = recorder.strings()[arg.value];
+    } else {
+      value = std::to_string(arg.value);
+    }
+  }
+  return args;
+}
+
 } // namespace
 
 class DataflowTest : public WorkloadRankTestHarness, public ::testing::Test {
@@ -176,6 +228,31 @@ class DataflowTest : public WorkloadRankTestHarness, public ::testing::Test {
     EXPECT_THAT(
         [&]() { DataflowRank::checkWorkload(workCfg_); },
         ThrowsMessage<std::invalid_argument>(HasSubstr(message)));
+  }
+
+  // Give the harness's context a profiler at verbosity 1 that numbers the
+  // accelerators of the ranks as the simulation does: the harness runs rank r
+  // on the accelerator [r] (populateRankToId), whose trace rank is then r.
+  void addProfiler() {
+    std::vector<std::vector<uint32_t>> deviceIds;
+    for (uint32_t rank = 0; rank < *workCfg_.numEndpoints(); ++rank) {
+      deviceIds.emplace_back(/*count=*/1, rank);
+    }
+    simCtx_.profiler = std::make_unique<ProfileRecorder>(ProfileRecorderOptions{
+        .verbosity = 1,
+        .deviceRanks =
+            std::make_shared<const ProfileDeviceRanks>(std::move(deviceIds))});
+  }
+
+  // Rank 0 computes, then sends to rank 1; rank 1 receives, joins and
+  // computes.
+  void setComputeSendRecvJoin() {
+    setWorkload(makeWorkload(
+        {makeProgram({computeOp(kComputeNs, 0), sendOp(1, 0, {0})}),
+         makeProgram(
+             {recvOp(0, 0),
+              makeOp(wt::DataflowOpKind::JOIN, 1, {0}),
+              computeOp(kComputeNs, 0, {1})})}));
   }
 
   // The ranks that rank sent messages to, in the order it sent them.
@@ -664,6 +741,193 @@ TEST_F(DataflowTest, RejectsQueuePairsListedInDifferentOrders) {
       {0, {{1, {makeQpnPair(1, 11), makeQpnPair(2, 12), makeQpnPair(3, 13)}}}},
       {1, {{0, {makeQpnPair(12, 2), makeQpnPair(11, 1), makeQpnPair(13, 3)}}}}};
   expectRunRejects("the two ranks name different queue pairs");
+}
+
+TEST_F(DataflowTest, ProfilerShowsEachOperationAsAKernelOnTheRowOfItsKind) {
+  setComputeSendRecvJoin();
+  addProfiler();
+
+  run();
+
+  // In the order the operations complete.
+  std::vector<std::pair<std::string, std::string>> kernels;
+  for (const auto& kernel : traceEventsOf(*simCtx_.profiler, 'X')) {
+    kernels.emplace_back(kernel.name, kernel.row);
+  }
+  EXPECT_THAT(
+      kernels,
+      ElementsAre(
+          Pair("packsim_compute", "stream 1 Dataflow COMPUTE"),
+          Pair("ncclRecv from GPU 0", "stream 1 Dataflow RECV"),
+          Pair("ncclSend to GPU 1", "stream 2 Dataflow SEND"),
+          Pair("packsim_compute", "stream 3 Dataflow COMPUTE")));
+}
+
+TEST_F(DataflowTest, ProfilerShowsAComputeOfNoDurationAsAZeroLengthKernel) {
+  setWorkload(makeWorkload(
+      {makeProgram({computeOp(0, 0), computeOp(0, 0)}), makeProgram({})}));
+  addProfiler();
+
+  run();
+
+  const auto kernels = traceEventsOf(*simCtx_.profiler, 'X');
+  ASSERT_EQ(kernels.size(), 2U);
+  for (const auto& kernel : kernels) {
+    EXPECT_EQ(kernel.name, "packsim_compute");
+    EXPECT_EQ(kernel.event.endFs, kernel.event.beginFs);
+  }
+  // A zero-length kernel keeps its lane until the next nanosecond, so the
+  // second COMPUTE, issued at the same time, takes another.
+  EXPECT_EQ(kernels[0].row, "stream 1 Dataflow COMPUTE");
+  EXPECT_EQ(kernels[1].row, "stream 2 Dataflow COMPUTE lane 2");
+  EXPECT_TRUE(completedRanks_.contains(0));
+}
+
+TEST_F(DataflowTest, ProfilerKernelsLastFromIssueToCompletion) {
+  setComputeSendRecvJoin();
+  addProfiler();
+
+  run();
+
+  const auto kernels = traceEventsOf(*simCtx_.profiler, 'X');
+  ASSERT_EQ(kernels.size(), 4U);
+  const ProfileEvent& compute0 = kernels[0].event;
+  const ProfileEvent& recv = kernels[1].event;
+  const ProfileEvent& send = kernels[2].event;
+  const ProfileEvent& compute1 = kernels[3].event;
+  EXPECT_EQ(
+      compute0.endFs - compute0.beginFs, Time::fromNs(kComputeNs).getFs());
+  // A RECV is posted, and its kernel begins, when the rank starts.
+  EXPECT_EQ(recv.beginFs, 0);
+  // The SEND depends on the COMPUTE, and the second COMPUTE on the RECV,
+  // through the JOIN.
+  EXPECT_EQ(send.beginFs, compute0.endFs);
+  EXPECT_EQ(compute1.beginFs, recv.endFs);
+  EXPECT_EQ(
+      compute1.endFs - compute1.beginFs, Time::fromNs(kComputeNs).getFs());
+  // A SEND completes when its message is acknowledged, after it arrives.
+  EXPECT_GT(send.endFs, recv.endFs);
+}
+
+TEST_F(DataflowTest, ProfilerShowsAJoinAsAnInstantWhenItIsIssued) {
+  setComputeSendRecvJoin();
+  addProfiler();
+
+  run();
+
+  const auto joins = traceEventsOf(*simCtx_.profiler, 'i');
+  ASSERT_EQ(joins.size(), 1U);
+  EXPECT_EQ(joins.front().name, "join");
+  EXPECT_EQ(joins.front().row, "stream 2 Dataflow JOIN");
+  const auto kernels = traceEventsOf(*simCtx_.profiler, 'X');
+  ASSERT_EQ(kernels.size(), 4U);
+  // The JOIN waits for the RECV.
+  EXPECT_EQ(joins.front().event.beginFs, kernels[1].event.endFs);
+}
+
+TEST_F(DataflowTest, ProfilerJoinsEachSendToItsRecvWithAnArrow) {
+  setComputeSendRecvJoin();
+  addProfiler();
+
+  run();
+
+  const auto sends = traceEventsOf(*simCtx_.profiler, 'S');
+  const auto arrivals = traceEventsOf(*simCtx_.profiler, 'F');
+  ASSERT_EQ(sends.size(), 1U);
+  ASSERT_EQ(arrivals.size(), 1U);
+  EXPECT_EQ(sends.front().event.flowKey, arrivals.front().event.flowKey);
+  EXPECT_EQ(sends.front().row, "stream 2 Dataflow SEND");
+  EXPECT_EQ(arrivals.front().row, "stream 1 Dataflow RECV");
+  const auto kernels = traceEventsOf(*simCtx_.profiler, 'X');
+  ASSERT_EQ(kernels.size(), 4U);
+  // The SEND's marker is at its issue, the RECV's at its completion.
+  EXPECT_EQ(sends.front().event.beginFs, kernels[2].event.beginFs);
+  EXPECT_EQ(arrivals.front().event.beginFs, kernels[1].event.endFs);
+}
+
+TEST_F(DataflowTest, ProfilerGivesAKernelTheRanksAndTheOperationsArgs) {
+  setComputeSendRecvJoin();
+  addProfiler();
+
+  run();
+
+  const auto kernels = traceEventsOf(*simCtx_.profiler, 'X');
+  ASSERT_EQ(kernels.size(), 4U);
+  auto args = argsOf(*simCtx_.profiler, kernels[2].event);
+  EXPECT_EQ(args.erase("correlation"), 1U);
+  const std::map<std::string, std::string> expected{
+      {"device", "0"},
+      {"stream", "2"},
+      {"Collective name", "dataflow"},
+      {"Group size", "2"},
+      {"Process Group Name", "Dataflow"},
+      {"PackSim workload rank index", "0"},
+      {"PackSim iteration", "1"},
+      {"PackSim operation index", "1"},
+      {"PackSim queue", "0"},
+      {"PackSim peer workload rank index", "1"},
+      {"channel", "0"},
+      {"bytes", std::to_string(kMessageBytes)}};
+  EXPECT_EQ(args, expected);
+}
+
+// A DataflowTest in which the transport completes every receive in error.
+class DataflowErrorTest : public DataflowTest {
+ protected:
+  void recvMessage(Message* msg) override {
+    msg->completionStatus = Message::CompletionStatus::FLUSHED_IN_ERROR;
+    DataflowTest::recvMessage(msg);
+  }
+};
+
+TEST_F(DataflowErrorTest, ProfilerRecordsNoArrivalOfAReceiveCompletedInError) {
+  setComputeSendRecvJoin();
+  addProfiler();
+
+  run();
+
+  EXPECT_EQ(traceEventsOf(*simCtx_.profiler, 'S').size(), 1U);
+  EXPECT_TRUE(traceEventsOf(*simCtx_.profiler, 'F').empty());
+  // The RECV still completes, and its kernel ends then.
+  const auto kernels = traceEventsOf(*simCtx_.profiler, 'X');
+  ASSERT_EQ(kernels.size(), 4U);
+  EXPECT_EQ(kernels[1].name, "ncclRecv from GPU 0");
+}
+
+// A DataflowTest in which rank 0's messages never reach their receiver.
+class DataflowStoppedTest : public DataflowTest {
+ protected:
+  void sendMessage(Message* msg) override {
+    if (msg->srcRank != 0) {
+      DataflowTest::sendMessage(msg);
+    }
+  }
+};
+
+TEST_F(DataflowStoppedTest, ProfilerEndsAWaitingRecvWhereTheRunStopped) {
+  // Rank 1's RECV still waits when the run stops.
+  setComputeSendRecvJoin();
+  addProfiler();
+  run();
+  // The last event is rank 0's COMPUTE completing, which issues its SEND.
+  ASSERT_EQ(simCtx_.now(), Time::fromNs(kComputeNs));
+
+  // As the simulation does after the run.
+  for (const auto& rank : ranks_) {
+    rank->recordProfile();
+  }
+
+  std::map<std::string, std::pair<uint64_t, uint64_t>> kernels;
+  for (const auto& kernel : traceEventsOf(*simCtx_.profiler, 'X')) {
+    kernels[kernel.name + " on " + kernel.row] = {
+        kernel.event.beginFs, kernel.event.endFs};
+  }
+  const uint64_t stopFs = Time::fromNs(kComputeNs).getFs();
+  const std::map<std::string, std::pair<uint64_t, uint64_t>> expected{
+      {"packsim_compute on stream 1 Dataflow COMPUTE", {0, stopFs}},
+      {"ncclRecv from GPU 0 on stream 1 Dataflow RECV", {0, stopFs}},
+      {"ncclSend to GPU 1 on stream 2 Dataflow SEND", {stopFs, stopFs}}};
+  EXPECT_EQ(kernels, expected);
 }
 
 } // namespace packsim

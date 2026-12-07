@@ -18,6 +18,7 @@
 #include <folly/container/F14Map.h>
 
 #include "packsim/if/gen-cpp2/workload_types.h"
+#include "packsim/workloads/rank/workload-profiler.h"
 #include "packsim/workloads/rank/workload-rank.h"
 
 namespace packsim {
@@ -59,6 +60,18 @@ class DataflowRank : public WorkloadRank {
   void run() override;
   uint64_t getExpectedBytes() override;
   bool complete() override;
+  // The rank records the operations of its program: a kernel for each COMPUTE,
+  // SEND and RECV, and at verbosity 1 and up an instant for each JOIN
+  // (WorkloadProfiler::beginOp).
+  WorkloadProfileView profileView() const override {
+    return WorkloadProfileView::OWN;
+  }
+  /**
+   * Record the kernel of each operation still in progress when the run
+   * stopped, such as a RECV whose message never arrived, ending at the time
+   * the rank's context reached.
+   */
+  void recordProfile() override;
 
   /**
    * Count the channels between every pair of ranks of a Dataflow workload.
@@ -148,6 +161,19 @@ class DataflowRank : public WorkloadRank {
   void markPending(uint32_t queue);
   void drainPendingQueues();
   /**
+   * Open the profiler's kernel of an operation as it is issued, or record it
+   * at once if it is a JOIN.
+   *
+   * @param op  The operation's index in the program.
+   */
+  void beginProfiledOp(uint32_t op);
+  /**
+   * @param op  An operation's index in the program.
+   *
+   * @return    The operation as its kernel in the profiler trace shows it.
+   */
+  WorkloadProfiler::Op profiledOp(uint32_t op) const;
+  /**
    * Mark the rank complete and report it to its workload.
    *
    * @throw std::runtime_error  If the rank is already complete.
@@ -180,6 +206,13 @@ class DataflowRank : public WorkloadRank {
   size_t numDone_{0};
   bool startDelayElapsed_{false};
   bool complete_{false};
+  // Records the rank's operations in the profiler trace from run() on; null
+  // when the profiler does not record the rank.
+  std::unique_ptr<WorkloadProfiler> opProfiler_;
+  // By operation index, the kernel in progress of each COMPUTE, SEND and RECV
+  // that is issued and not yet complete; empty unless opProfiler_ records the
+  // rank.
+  std::vector<std::optional<WorkloadProfiler::Span>> opSpans_;
 };
 
 } // namespace packsim

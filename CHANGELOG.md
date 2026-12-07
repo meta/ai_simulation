@@ -31,6 +31,11 @@ on `main` has the detail.
   Each accelerator is one process, labeled `GPU <n>` with the accelerators
   numbered in device id order, and one file of a per-rank trace, so Holistic
   Trace Analysis loads the trace as a distributed job.
+- `dataflow` ranks in the profiler trace show their operations instead of one
+  kernel: each RECV, SEND and COMPUTE is a kernel from its issue to its
+  completion (to the end of the run for one still running), on the workload's
+  row for its kind. At verbosity 1 and up, each JOIN is also an instant, and an
+  arrow joins each SEND to the RECV that receives its message.
 - The `--packsim_profile` flags of the `packsim` binary, which write into
   `Simulation.profiler`: with the profiler on, the run writes a Kineto-format
   Chrome JSON trace (gzip by default) next to the result file, also when the

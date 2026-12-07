@@ -536,6 +536,11 @@ void DataflowRank::buildDependents(const std::vector<uint32_t>& numDependents) {
 void DataflowRank::run() {
   traceEvent_ = simCtx_->tracer.startEvent(
       "DataflowRank", "Workloads", workloadId_, rank_);
+  opProfiler_ = WorkloadProfiler::make(
+      *simCtx_, *workCfg_, workloadId_, rank_, iteration_);
+  if (opProfiler_ != nullptr) {
+    opSpans_.resize(program_.ops()->size());
+  }
   // Receives are posted at once; every other kind waits for the start delay.
   for (uint32_t queue = 0; queue < queues_.size(); ++queue) {
     markPending(queue);
@@ -596,6 +601,9 @@ void DataflowRank::issue(const uint32_t op) {
   const auto& cfg = program_.ops()->at(op);
   auto& queue = queues_[*cfg.queue()];
   ++queue.numInFlight;
+  if (opProfiler_ != nullptr) {
+    beginProfiledOp(op);
+  }
   switch (*cfg.kind()) {
     case DataflowOpKind::RECV:
       ++queue.numRecvsInFlight;
@@ -653,6 +661,9 @@ void DataflowRank::post(const uint32_t op) {
   messages_[op] = *cfg.kind() == DataflowOpKind::SEND
       ? sendWithQPIndex(peer, *cfg.sizeBytes(), id, *cfg.channel())
       : recvWithQPIndex(peer, *cfg.sizeBytes(), id, *cfg.channel());
+  if (opProfiler_ != nullptr && *cfg.kind() == DataflowOpKind::SEND) {
+    opProfiler_->recordOpSend(*opSpans_[op], *messages_[op], simCtx_->now());
+  }
 }
 
 uint32_t DataflowRank::takeNextConnectionMessageId(
@@ -683,12 +694,34 @@ void DataflowRank::onMessageDone(const uint32_t peer, const Message& msg) {
   }
   const uint32_t op = it->second;
   opByMessage_.erase(it);
+  // `msg` can be the message that the reset below destroys.
+  if (opProfiler_ != nullptr &&
+      *program_.ops()->at(op).kind() == DataflowOpKind::RECV) {
+    opProfiler_->recordOpArrival(*opSpans_[op], msg, simCtx_->now());
+  }
   messages_[op].reset();
   completeOp(op);
   drainPendingQueues();
 }
 
+void DataflowRank::recordProfile() {
+  WorkloadRank::recordProfile();
+  if (opProfiler_ == nullptr) {
+    return;
+  }
+  for (uint32_t op = 0; op < opSpans_.size(); ++op) {
+    if (opSpans_[op].has_value()) {
+      opProfiler_->endOp(*opSpans_[op], profiledOp(op), simCtx_->now());
+      opSpans_[op].reset();
+    }
+  }
+}
+
 void DataflowRank::completeOp(const uint32_t op) {
+  if (opProfiler_ != nullptr && opSpans_[op].has_value()) {
+    opProfiler_->endOp(*opSpans_[op], profiledOp(op), simCtx_->now());
+    opSpans_[op].reset();
+  }
   const auto& cfg = program_.ops()->at(op);
   auto& queue = queues_[*cfg.queue()];
   isDone_[op] = true;
@@ -710,6 +743,40 @@ void DataflowRank::completeOp(const uint32_t op) {
   if (startDelayElapsed_ && numDone_ == isDone_.size()) {
     finish();
   }
+}
+
+void DataflowRank::beginProfiledOp(const uint32_t op) {
+  const Time now = simCtx_->now();
+  switch (*program_.ops()->at(op).kind()) {
+    case DataflowOpKind::COMPUTE:
+      opSpans_[op] = opProfiler_->beginOp(WorkloadProfileRow::COMPUTE, now);
+      return;
+    case DataflowOpKind::SEND:
+      opSpans_[op] = opProfiler_->beginOp(WorkloadProfileRow::SEND, now);
+      return;
+    case DataflowOpKind::RECV:
+      opSpans_[op] = opProfiler_->beginOp(WorkloadProfileRow::RECV, now);
+      return;
+    case DataflowOpKind::JOIN:
+      opProfiler_->recordJoin(profiledOp(op), now);
+      return;
+    case DataflowOpKind::UNKNOWN:
+      // checkOp rejects it when the rank is built.
+      return;
+  }
+}
+
+WorkloadProfiler::Op DataflowRank::profiledOp(const uint32_t op) const {
+  const auto& cfg = program_.ops()->at(op);
+  WorkloadProfiler::Op profiled{.index = op, .queue = *cfg.queue()};
+  if (*cfg.kind() == DataflowOpKind::SEND ||
+      *cfg.kind() == DataflowOpKind::RECV) {
+    profiled.message = WorkloadProfiler::OpMessage{
+        .peer = peers_[op],
+        .channel = *cfg.channel(),
+        .sizeBytes = *cfg.sizeBytes()};
+  }
+  return profiled;
 }
 
 void DataflowRank::finish() {

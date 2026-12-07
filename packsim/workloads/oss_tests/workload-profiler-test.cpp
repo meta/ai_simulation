@@ -201,7 +201,6 @@ TEST_F(WorkloadProfilerTest, BeginRankNamesTheAcceleratorAndTheWorkloadRow) {
   EXPECT_EQ(row.pid, kPid);
   EXPECT_EQ(row.tid, 1);
   EXPECT_EQ(recorder.strings()[row.name], "stream 1 a2a");
-  EXPECT_EQ(row.sortIndex, int64_t{kWorkloadId} << 20);
   EXPECT_EQ(row.laneTidStride, 0);
 }
 
@@ -450,7 +449,8 @@ TEST_F(
   ASSERT_EQ(recorder.rows().size(), 2);
   EXPECT_EQ(
       recorder.strings()[recorder.rows().back().name], "stream 2 a2a lane 2");
-  EXPECT_EQ(recorder.rows().back().sortIndex, (int64_t{kWorkloadId} << 20) + 1);
+  EXPECT_EQ(
+      recorder.rows().back().sortIndex, recorder.rows().front().sortIndex + 1);
 }
 
 TEST_F(
@@ -531,6 +531,139 @@ TEST_F(
   const auto kernels = eventsOf(recorder, 'X');
   ASSERT_EQ(kernels.size(), 2);
   EXPECT_EQ(kernels.back().tid, 1);
+  EXPECT_EQ(recorder.rows().size(), 1);
+}
+
+TEST_F(WorkloadProfilerTest, RowsSortByWorkloadThenKindThenLane) {
+  ProfileRecorder recorder(options(1));
+  WorkloadProfiler first(params(recorder, 0));
+  WorkloadProfiler second(params(recorder, 0, kIteration + 1));
+  auto laterWorkloadParams = params(recorder, 0);
+  laterWorkloadParams.workloadId = kWorkloadId + 1;
+  WorkloadProfiler laterWorkload(laterWorkloadParams);
+
+  first.beginRank(Time::fromNs(100));
+  second.beginRank(Time::fromNs(100));
+  [[maybe_unused]] const auto send =
+      first.beginOp(WorkloadProfileRow::SEND, Time::fromNs(100));
+  laterWorkload.beginRank(Time::fromNs(100));
+
+  std::map<std::string, int64_t> sortIndices;
+  for (const auto& row : recorder.rows()) {
+    sortIndices[recorder.strings()[row.name]] = row.sortIndex;
+  }
+  ASSERT_EQ(sortIndices.size(), 4);
+  EXPECT_LT(
+      sortIndices.at("stream 1 a2a"), sortIndices.at("stream 2 a2a lane 2"));
+  EXPECT_LT(
+      sortIndices.at("stream 2 a2a lane 2"),
+      sortIndices.at("stream 3 a2a SEND"));
+  EXPECT_LT(
+      sortIndices.at("stream 3 a2a SEND"), sortIndices.at("stream 4 a2a"));
+}
+
+TEST_F(WorkloadProfilerTest, AnOperationsKernelIsNamedForItsKindAndPeer) {
+  ProfileRecorder recorder(options(1));
+  WorkloadProfiler profiler(params(recorder, 0));
+  const auto send =
+      profiler.beginOp(WorkloadProfileRow::SEND, Time::fromNs(100));
+  const auto recv =
+      profiler.beginOp(WorkloadProfileRow::RECV, Time::fromNs(100));
+  const auto compute =
+      profiler.beginOp(WorkloadProfileRow::COMPUTE, Time::fromNs(100));
+
+  profiler.endOp(
+      send,
+      {.index = 0,
+       .queue = 0,
+       .message =
+           WorkloadProfiler::OpMessage{
+               .peer = 1, .channel = 2, .sizeBytes = 64}},
+      Time::fromNs(200));
+  profiler.endOp(
+      recv,
+      {.index = 1,
+       .queue = 1,
+       .message =
+           WorkloadProfiler::OpMessage{
+               .peer = 1, .channel = 2, .sizeBytes = 64}},
+      Time::fromNs(200));
+  profiler.endOp(compute, {.index = 2, .queue = 2}, Time::fromNs(200));
+
+  // Rank 1 runs on trace rank 2.
+  std::vector<std::string> names;
+  for (const auto& kernel : eventsOf(recorder, 'X')) {
+    names.emplace_back(recorder.strings()[kernel.name]);
+  }
+  const std::vector<std::string> expected{
+      "ncclSend to GPU 2", "ncclRecv from GPU 2", "packsim_compute"};
+  EXPECT_EQ(names, expected);
+}
+
+TEST_F(
+    WorkloadProfilerTest,
+    AnOperationWhosePeerHasNoAcceleratorNamesThePeerRank) {
+  auto workCfg = makeWorkload();
+  workCfg.rankToId()->erase(1);
+  ProfileRecorder recorder(options(1));
+  WorkloadProfiler profiler(
+      {.recorder = recorder,
+       .deviceRanks = *deviceRanks_,
+       .workCfg = workCfg,
+       .workloadId = kWorkloadId,
+       .rank = 0,
+       .traceRank = 3,
+       .iteration = kIteration});
+  const auto send =
+      profiler.beginOp(WorkloadProfileRow::SEND, Time::fromNs(100));
+
+  profiler.endOp(
+      send,
+      {.index = 0,
+       .queue = 0,
+       .message =
+           WorkloadProfiler::OpMessage{
+               .peer = 1, .channel = 0, .sizeBytes = 64}},
+      Time::fromNs(200));
+
+  const auto kernels = eventsOf(recorder, 'X');
+  ASSERT_EQ(kernels.size(), 1);
+  EXPECT_EQ(recorder.strings()[kernels.front().name], "ncclSend to rank 1");
+}
+
+TEST_F(WorkloadProfilerTest, ARecvKeepsItsLaneBusyAtItsEndAndASendDoesNot) {
+  ProfileRecorder recorder(options(1));
+  WorkloadProfiler profiler(params(recorder, 0));
+  const WorkloadProfiler::Op message{
+      .index = 0,
+      .queue = 0,
+      .message = WorkloadProfiler::OpMessage{
+          .peer = 1, .channel = 0, .sizeBytes = 64}};
+  const auto recv =
+      profiler.beginOp(WorkloadProfileRow::RECV, Time::fromNs(100));
+  const auto send =
+      profiler.beginOp(WorkloadProfileRow::SEND, Time::fromNs(100));
+  profiler.endOp(recv, message, Time::fromNs(500));
+  profiler.endOp(send, message, Time::fromNs(500));
+
+  const auto nextRecv =
+      profiler.beginOp(WorkloadProfileRow::RECV, Time::fromNs(500));
+  const auto nextSend =
+      profiler.beginOp(WorkloadProfileRow::SEND, Time::fromNs(500));
+
+  EXPECT_EQ(nextRecv.lane.index, 1);
+  EXPECT_EQ(nextSend.lane.index, 0);
+}
+
+TEST_F(
+    WorkloadProfilerTest,
+    AJoinTakesALaneButRecordsNoInstantBelowVerbosity1) {
+  ProfileRecorder recorder(options(0));
+  WorkloadProfiler profiler(params(recorder, 0));
+
+  profiler.recordJoin({.index = 3, .queue = 1}, Time::fromNs(100));
+
+  EXPECT_TRUE(recorder.events().empty());
   EXPECT_EQ(recorder.rows().size(), 1);
 }
 
