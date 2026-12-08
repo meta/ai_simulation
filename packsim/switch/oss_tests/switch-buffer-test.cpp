@@ -36,6 +36,24 @@ using ::testing::ThrowsMessage;
 namespace packsim {
 
 namespace {
+// The cells a PG paused with resumeOffsetCells > 0 must release to resume:
+// the fewest n with usedSharedCells - n <= floor(alpha * (freeSharedCells +
+// n)) - offsetCells, as each released cell also frees a shared cell, or
+// usedSharedCells while the limit stays below offsetCells.
+uint32_t cellsToReleaseBeforeResume(
+    const uint32_t usedSharedCells,
+    const uint32_t freeSharedCells,
+    const double alpha,
+    const uint32_t offsetCells) {
+  uint32_t n = 0;
+  while (n < usedSharedCells &&
+         usedSharedCells - n + offsetCells >
+             std::floor(alpha * (freeSharedCells + n))) {
+    ++n;
+  }
+  return n;
+}
+
 // A shared-cell limit that no test reaches.
 constexpr uint32_t kUnlimitedCells = INT32_MAX;
 } // namespace
@@ -463,18 +481,15 @@ TEST_P(DynShareTests, TestPfcWithResumeOffsetCells) {
   // enough)
   EXPECT_EQ(lastTestPfcState, PfcState::XOFF);
 
-  // Test resumeOffsetCells-based resume: Calculate XON threshold
-  // XON should trigger when: currentSharedUsage <= (highWater -
-  // resumeOffsetCells)
-  const uint32_t targetSharedUsage = recordedHighWater >= resumeOffsetCells
-      ? recordedHighWater - resumeOffsetCells
-      : 0;
-
-  // Drain to just above the XON threshold
-  const uint32_t currentSharedUsage = testBufStats.usedSharedCells;
-  if (currentSharedUsage > targetSharedUsage + 1) {
-    const uint32_t drainCells = currentSharedUsage - targetSharedUsage - 1;
-    testBuf->removePacket(port_, pg_, drainCells * cellSize_);
+  // XON comes once its shared cells are resumeOffsetCells below its limit.
+  const uint32_t releaseCells = cellsToReleaseBeforeResume(
+      testQueueTracker.stats.usedSharedCells,
+      testBufStats.availSharedCells,
+      alpha,
+      resumeOffsetCells);
+  ASSERT_GT(releaseCells, 0);
+  if (releaseCells > 1) {
+    testBuf->removePacket(port_, pg_, (releaseCells - 1) * cellSize_);
     EXPECT_EQ(lastTestPfcState, PfcState::XOFF); // Still in XOFF
   }
 
@@ -636,18 +651,15 @@ TEST_P(DynShareTests, TestResumeOffsetCells) {
   EXPECT_EQ(testBufStats.usedHdrmCells, 0);
   EXPECT_EQ(lastTestPfcState, PfcState::XOFF);
 
-  // Calculate how many bytes to drain to reach XON threshold
-  // XON should trigger when: currentSharedUsage <= (highWater -
-  // resumeOffsetCells)
-  const uint32_t targetSharedUsage = recordedHighWater >= resumeOffsetCells
-      ? recordedHighWater - resumeOffsetCells
-      : 0;
-
-  // Drain to just above the XON threshold
-  const uint32_t currentSharedUsage = testBufStats.usedSharedCells;
-  if (currentSharedUsage > targetSharedUsage + 1) {
-    const uint32_t drainCells = currentSharedUsage - targetSharedUsage - 1;
-    testBuf->removePacket(port_, pg_, drainCells * cellSize_);
+  // XON comes once its shared cells are resumeOffsetCells below its limit.
+  const uint32_t releaseCells = cellsToReleaseBeforeResume(
+      testQueueTracker.stats.usedSharedCells,
+      testBufStats.availSharedCells,
+      alpha,
+      resumeOffsetCells);
+  ASSERT_GT(releaseCells, 0);
+  if (releaseCells > 1) {
+    testBuf->removePacket(port_, pg_, (releaseCells - 1) * cellSize_);
     EXPECT_EQ(lastTestPfcState, PfcState::XOFF); // Still in XOFF
   }
 
@@ -731,15 +743,14 @@ TEST_P(DynShareTests, TestResumeOffsetCellsMultipleCycles) {
   testBuf->removePacket(port_, pg_, cellSize_); // Remove headroom
   EXPECT_EQ(testBufStats.usedHdrmCells, 0);
 
-  const uint32_t targetSharedUsage1 = firstHighWater >= resumeOffsetCells
-      ? firstHighWater - resumeOffsetCells
-      : 0;
-
   // Drain enough to trigger XON
-  uint32_t currentShared = testBufStats.usedSharedCells;
-  if (currentShared > targetSharedUsage1) {
-    testBuf->removePacket(
-        port_, pg_, (currentShared - targetSharedUsage1) * cellSize_);
+  const uint32_t releaseCells = cellsToReleaseBeforeResume(
+      testQueueTracker.stats.usedSharedCells,
+      testBufStats.availSharedCells,
+      alpha,
+      resumeOffsetCells);
+  if (releaseCells > 0) {
+    testBuf->removePacket(port_, pg_, releaseCells * cellSize_);
   }
   EXPECT_EQ(lastTestPfcState, PfcState::XON);
   EXPECT_EQ(testQueueTracker.stats.watermarkXoffSharedCells, 0);
@@ -817,7 +828,7 @@ TEST(SwitchBufferConfigTests, TestMutualExclusionValidation) {
     EXPECT_TRUE(tracker.resumeOffsetCells.has_value());
   });
 
-  // Test 4: Neither set - should succeed (no PFC resume)
+  // Test 4: Neither set - should succeed (resumes at the shared limit)
   pgCfg.xonHystCells().reset();
   pgCfg.resumeOffsetCells().reset();
 

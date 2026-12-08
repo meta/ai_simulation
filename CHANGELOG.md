@@ -47,12 +47,6 @@ on `main` has the detail.
   phase of a rank is a `gpu_user_annotation` span on the row the phase names,
   which the phases that name it share, or on the workload's `phases` row.
   Phases change no simulation output.
-- `PriorityGroupBufferConfig.resumeOffsetBase` (`PfcResumeOffsetBase`) in
-  `packsim/if/switch_config.thrift`: with `SHARED_LIMIT`, a paused PG resumes
-  once its shared cells fall to `resumeOffsetCells` below its shared limit at
-  the time, `floor(alpha * F)`, so the resume point moves as the pool fills
-  and drains. Unset, it is `SHARED_CELLS_AT_PAUSE`, which counts down from the
-  shared cells the PG held when it paused, as before.
 - The `--packsim_profile` flags of the `packsim` binary, which write into
   `Simulation.profiler`: with the profiler on, the run writes a Kineto-format
   Chrome JSON trace (gzip by default) next to the result file, also when the
@@ -189,6 +183,16 @@ on `main` has the detail.
   write latency function.
 
 ### Changed
+
+- A paused PG (`PriorityGroupBufferConfig`) counts `resumeOffsetCells` down
+  from its shared limit at the time, `floor(alpha * F)`, not from the shared
+  cells it held at the pause; at an offset of 0 it resumes below that limit,
+  or once it holds no shared cells when the limit is 0. `resumeOffsetCells`
+  needs `dynamicSharing`. `resumeOffsetBase` and `PfcResumeOffsetBase` are
+  removed; a JSON config that still sets the field loads and ignores it.
+  `xonHystCells` configs are unchanged. A PG with `dynamicSharing` and `pfc`
+  and neither resume field now resumes as with an offset of 0 instead of
+  never.
 
 - `WorkloadRank::send()` and `recv()` no longer take an `endpointId`: the
   queue pair they use decides the NICs. A call that still passes one can
