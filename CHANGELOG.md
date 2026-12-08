@@ -47,6 +47,13 @@ on `main` has the detail.
   phase of a rank is a `gpu_user_annotation` span on the row the phase names,
   which the phases that name it share, or on the workload's `phases` row.
   Phases change no simulation output.
+- Callback forms of the NIC datapath's reservations in
+  `packsim/nic/nic-datapath.h`, `reserveTxWithCallback()` and
+  `reserveRxWithCallback()`, which raise a callback when a packet may go on,
+  so that a datapath can finish a packet on events after its reservation. By
+  default they schedule the callback at the delay of the synchronous form, so
+  a datapath that does not override them gives the same events in the same
+  order.
 - The `--packsim_profile` flags of the `packsim` binary, which write into
   `Simulation.profiler`: with the profiler on, the run writes a Kineto-format
   Chrome JSON trace (gzip by default) next to the result file, also when the
