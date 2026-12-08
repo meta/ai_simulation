@@ -193,11 +193,15 @@ on `main` has the detail.
   A PG with `dynamicSharing` and `pfc`
   and neither resume field now resumes as with an offset of 0 instead of
   never.
-- A PG's `xonHystCells` is read as its `resumeOffsetCells`, and a PG without
-  `dynamicSharing` may set `resumeOffsetCells`, its limit being its shared
-  cells plus the buffer's free ones: the old `xonHystCells` behavior, except
-  that a PG holding no shared cell resumes when that limit is below the offset
-  or is 0. With neither `dynamicSharing` nor a resume field, a PG never resumes.
+- A PG's `xonHystCells` is read as its `resumeOffsetCells`: the old
+  `xonHystCells` behavior, except that a PG holding no shared cell resumes when
+  its limit is below the offset or is 0.
+- A lossless PG with `pfc` and `maxHdrmCells` above 0 must set
+  `dynamicSharing`; building the switch throws `std::invalid_argument`
+  otherwise. The CTSW and ATSW of the C++ 4-zone Clos builder, the
+  `deep_buffer_params()` default and the deep-buffer intent hardware template
+  are now dynamically shared, with the alpha of their generator's other
+  switches.
 
 - `WorkloadRank::send()` and `recv()` no longer take an `endpointId`: the
   queue pair they use decides the NICs. A call that still passes one can

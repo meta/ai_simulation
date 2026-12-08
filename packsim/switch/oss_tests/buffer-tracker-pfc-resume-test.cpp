@@ -35,23 +35,14 @@ packsim::thrift::PriorityGroupBufferConfig buildPgConfig(const double alpha) {
   return pgCfg;
 }
 
-// The state of a paused, statically shared PG with resumeOffsetCells
-// `offsetCells` after it checks for resume holding `usedSharedCells` shared
-// cells while the buffer has `freeSharedCells` free.
-PfcState checkStaticResume(
-    const uint32_t usedSharedCells,
-    const uint32_t freeSharedCells,
-    const uint32_t offsetCells) {
+// A statically shared PG that is lossless, sends PFC and has headroom.
+packsim::thrift::PriorityGroupBufferConfig buildStaticPfcPgConfig() {
   packsim::thrift::PriorityGroupBufferConfig pgCfg;
   pgCfg.dynamicSharing() = false;
-  pgCfg.resumeOffsetCells() = offsetCells;
-  QueueTracker pg(/*simCtx=*/nullptr, pgCfg);
-  SwitchStats bufferStats{.availSharedCells = freeSharedCells};
-  pg.bufferStats = &bufferStats;
-  pg.pfcState = PfcState::XOFF;
-  pg.stats.usedSharedCells = usedSharedCells;
-  pg.updatePfc();
-  return pg.pfcState;
+  pgCfg.lossless() = true;
+  pgCfg.pfc() = true;
+  pgCfg.maxHdrmCells() = 100;
+  return pgCfg;
 }
 } // namespace
 
@@ -157,18 +148,6 @@ TEST(PfcResumeConfigTest, StaysPausedWhileHeadroomIsUsed) {
   EXPECT_EQ(pg.pfcState, PfcState::XOFF);
 }
 
-TEST(PfcResumeConfigTest, AStaticPgWithNoResumeFieldStaysPaused) {
-  QueueTracker pg(
-      /*simCtx=*/nullptr, packsim::thrift::PriorityGroupBufferConfig{});
-  SwitchStats bufferStats{.availSharedCells = 1000};
-  pg.bufferStats = &bufferStats;
-  pg.pfcState = PfcState::XOFF;
-
-  pg.updatePfc();
-
-  EXPECT_EQ(pg.pfcState, PfcState::XOFF);
-}
-
 TEST(PfcResumeConfigTest, XonHystCellsIsReadAsTheResumeOffset) {
   packsim::thrift::PriorityGroupBufferConfig pgCfg;
   pgCfg.xonHystCells() = kResumeOffsetCells;
@@ -188,29 +167,41 @@ TEST(PfcResumeConfigTest, SettingXonHystCellsAndAnOffsetThrows) {
           "xonHystCells and resumeOffsetCells cannot be set at the same time")));
 }
 
-// A statically shared PG's limit is its shared cells plus the free ones.
-TEST(PfcResumeStaticPgTest, ResumesOnceTheFreeCellsReachTheOffset) {
-  EXPECT_EQ(checkStaticResume(50, 10, kResumeOffsetCells), PfcState::XON);
+TEST(PfcValidationTest, AStaticLosslessPfcPgWithHeadroomThrows) {
+  const auto pgCfg = buildStaticPfcPgConfig();
+
+  EXPECT_THAT(
+      [&pgCfg] { const QueueTracker pg(/*simCtx=*/nullptr, pgCfg); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "must set dynamicSharing = true (with alpha); statically shared "
+          "lossless PFC PGs are not supported")));
 }
 
-TEST(PfcResumeStaticPgTest, StaysPausedOneFreeCellShort) {
-  EXPECT_EQ(checkStaticResume(50, 9, kResumeOffsetCells), PfcState::XOFF);
+TEST(PfcValidationTest, AStaticPfcPgWithoutHeadroomLoads) {
+  auto pgCfg = buildStaticPfcPgConfig();
+  pgCfg.maxHdrmCells() = 0;
+
+  const QueueTracker pg(/*simCtx=*/nullptr, pgCfg);
+
+  EXPECT_FALSE(pg.dynamicSharing);
 }
 
-TEST(PfcResumeStaticPgTest, ALimitBelowTheOffsetResumesOnceEmpty) {
-  EXPECT_EQ(checkStaticResume(0, 5, kResumeOffsetCells), PfcState::XON);
+TEST(PfcValidationTest, AStaticLossyPgLoads) {
+  auto pgCfg = buildStaticPfcPgConfig();
+  pgCfg.lossless() = false;
+
+  const QueueTracker pg(/*simCtx=*/nullptr, pgCfg);
+
+  EXPECT_FALSE(pg.lossless);
 }
 
-TEST(PfcResumeStaticPgTest, AZeroOffsetResumesWithOneFreeCell) {
-  EXPECT_EQ(checkStaticResume(50, 1, /*offsetCells=*/0), PfcState::XON);
-}
+TEST(PfcValidationTest, AStaticLosslessPgWithoutPfcLoads) {
+  auto pgCfg = buildStaticPfcPgConfig();
+  pgCfg.pfc() = false;
 
-TEST(PfcResumeStaticPgTest, AZeroOffsetStaysPausedWithNoFreeCell) {
-  EXPECT_EQ(checkStaticResume(50, 0, /*offsetCells=*/0), PfcState::XOFF);
-}
+  const QueueTracker pg(/*simCtx=*/nullptr, pgCfg);
 
-TEST(PfcResumeStaticPgTest, AZeroOffsetResumesOnceEmptyUnderAZeroLimit) {
-  EXPECT_EQ(checkStaticResume(0, 0, /*offsetCells=*/0), PfcState::XON);
+  EXPECT_FALSE(pg.pfc);
 }
 
 } // namespace packsim

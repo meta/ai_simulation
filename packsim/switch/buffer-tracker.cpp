@@ -210,6 +210,11 @@ void QueueTracker::initialize(
   dynamicSharing = *pgCfg.dynamicSharing();
   pfc = *pgCfg.pfc();
   lossless = *pgCfg.lossless();
+  if (pfc && lossless && *pgCfg.maxHdrmCells() > 0 && !dynamicSharing) {
+    throw std::invalid_argument(
+        "A lossless PG with pfc and headroom must set dynamicSharing = true "
+        "(with alpha); statically shared lossless PFC PGs are not supported");
+  }
 }
 
 void QueueTracker::initialize(
@@ -325,33 +330,17 @@ void QueueTracker::updatePfc() {
     return;
   }
 
-  // No headroom in use, check if we should transition to XON
-  bool canTransitionToXon = false;
-
-  // Resume limit = the shared limit at the time - an offset, as on a switch
-  // whose resume limit is its shared limit minus a fixed offset. The shared
-  // limit, ignoring the PG and port caps, is what admission could let the PG
-  // hold: floor(alpha * F) with dynamic sharing, its shared cells plus F
-  // without, F being the buffer's free shared cells. At an offset of 0 the PG
-  // resumes below the limit, with room for a cell, or once it holds no shared
-  // cells, which a limit of 0 would otherwise never allow.
-  const auto isWithinResumeLimit = [this](const uint32_t offsetCells) {
-    const uint32_t freeCells = bufferStats->availSharedCells;
-    const uint32_t limit = dynamicSharing
-        ? static_cast<uint32_t>(std::floor(alpha * freeCells))
-        : stats.usedSharedCells + freeCells;
-    return stats.usedSharedCells <=
-        subtractFloorZero(limit, std::max(offsetCells, uint32_t{1}));
-  };
-  if (resumeOffsetCells.has_value()) {
-    canTransitionToXon = isWithinResumeLimit(resumeOffsetCells.value());
-  } else if (dynamicSharing) {
-    // No resume offset: resume as with an offset of 0. A statically shared PG
-    // with no offset never resumes.
-    canTransitionToXon = isWithinResumeLimit(/*offsetCells=*/0);
-  }
-
-  if (canTransitionToXon) {
+  // No headroom in use. Resume limit = the PG's dynamic shared limit
+  // floor(alpha * F), F being the buffer's free shared cells, minus the resume
+  // offset (0 when unset), as on a switch whose resume limit is its shared
+  // limit minus a fixed offset. At an offset of 0 the PG resumes below the
+  // limit, with room for a cell, or once it holds no shared cells, which a
+  // limit of 0 would otherwise never allow. Only a dynamically shared PG can
+  // pause (see `initialize`).
+  const auto limit =
+      static_cast<uint32_t>(std::floor(alpha * bufferStats->availSharedCells));
+  const uint32_t offsetCells = std::max(resumeOffsetCells.value_or(0), 1U);
+  if (stats.usedSharedCells <= subtractFloorZero(limit, offsetCells)) {
     pfcState = PfcState::XON;
     stats.watermarkXoffSharedCells = 0;
   }

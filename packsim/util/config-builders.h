@@ -84,7 +84,7 @@ struct PackSimSimConfig {
   // exactly the ports the topology wires to it (`wiredSpinePorts`).
   std::optional<SwitchPortCounts> spinePorts;
   bool rswDynShareEn = true;
-  bool bswDynShareEn = false;
+  bool bswDynShareEn = true;
   uint8_t numQueues = 1;
   uint8_t nicDataCos = 0;
   uint8_t nicAckCos = 0;
