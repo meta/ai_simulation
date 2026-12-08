@@ -27,7 +27,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 0,
                   "lossless": false,
                   "pfc": false
@@ -39,7 +39,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 100,
                   "lossless": true,
                   "pfc": true
@@ -51,7 +51,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 100,
                   "lossless": true,
                   "pfc": true
@@ -63,7 +63,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 100,
                   "lossless": true,
                   "pfc": true
@@ -75,7 +75,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 100,
                   "lossless": true,
                   "pfc": true
@@ -87,7 +87,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 100,
                   "lossless": true,
                   "pfc": true
@@ -99,7 +99,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 100,
                   "lossless": true,
                   "pfc": true
@@ -111,7 +111,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 100,
                   "lossless": true,
                   "pfc": true
@@ -330,7 +330,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 0,
                   "lossless": false,
                   "pfc": false
@@ -342,7 +342,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 100,
                   "lossless": true,
                   "pfc": true
@@ -354,7 +354,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 100,
                   "lossless": true,
                   "pfc": true
@@ -366,7 +366,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 100,
                   "lossless": true,
                   "pfc": true
@@ -378,7 +378,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 100,
                   "lossless": true,
                   "pfc": true
@@ -390,7 +390,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 100,
                   "lossless": true,
                   "pfc": true
@@ -402,7 +402,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 100,
                   "lossless": true,
                   "pfc": true
@@ -414,7 +414,7 @@
                   "dynamicSharing": true,
                   "alpha": 0.25,
                   "maxSharedCells": 2147483647,
-                  "xonHystCells": 17,
+                  "resumeOffsetCells": 17,
                   "maxHdrmCells": 100,
                   "lossless": true,
                   "pfc": true

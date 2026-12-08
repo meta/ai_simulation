@@ -187,12 +187,17 @@ on `main` has the detail.
 - A paused PG (`PriorityGroupBufferConfig`) counts `resumeOffsetCells` down
   from its shared limit at the time, `floor(alpha * F)`, not from the shared
   cells it held at the pause; at an offset of 0 it resumes below that limit,
-  or once it holds no shared cells when the limit is 0. `resumeOffsetCells`
-  needs `dynamicSharing`. `resumeOffsetBase` and `PfcResumeOffsetBase` are
+  or once it holds no shared cells when the limit is 0.
+  `resumeOffsetBase` and `PfcResumeOffsetBase` are
   removed; a JSON config that still sets the field loads and ignores it.
-  `xonHystCells` configs are unchanged. A PG with `dynamicSharing` and `pfc`
+  A PG with `dynamicSharing` and `pfc`
   and neither resume field now resumes as with an offset of 0 instead of
   never.
+- A PG's `xonHystCells` is read as its `resumeOffsetCells`, and a PG without
+  `dynamicSharing` may set `resumeOffsetCells`, its limit being its shared
+  cells plus the buffer's free ones: the old `xonHystCells` behavior, except
+  that a PG holding no shared cell resumes when that limit is below the offset
+  or is 0. With neither `dynamicSharing` nor a resume field, a PG never resumes.
 
 - `WorkloadRank::send()` and `recv()` no longer take an `endpointId`: the
   queue pair they use decides the NICs. A call that still passes one can
@@ -243,6 +248,13 @@ on `main` has the detail.
 - `Socket::onPacketSent` and `Socket::onPacketWrittenToMemory`, in
   `packsim/transport/transport.h`, are no longer pure virtual and do nothing
   unless overridden.
+
+### Deprecated
+
+- `PriorityGroupBufferConfig.xonHystCells`: set `resumeOffsetCells` instead.
+  A config that sets it loads with a warning; setting both still fails.
+- `Queue.xonHystCells` in results (`packsim/if/switches.thrift`): it stays and
+  holds the same value as `Queue.resumeOffsetCells`; read that field instead.
 
 ### Removed
 

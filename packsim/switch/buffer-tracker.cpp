@@ -123,11 +123,9 @@ packsim::switches::thrift::Queue QueueTracker::serializeState() const {
   serQ.portNum() = portNum;
   serQ.queueNum() = queueNum;
   serQ.alpha() = alpha;
-  if (xonHystCells.has_value()) {
-    serQ.xonHystCells() = xonHystCells.value();
-  }
   if (resumeOffsetCells.has_value()) {
     serQ.resumeOffsetCells() = resumeOffsetCells.value();
+    serQ.xonHystCells() = resumeOffsetCells.value();
   }
   serQ.canUsePortRsvd() = canUsePortRsvd;
   serQ.dynamicSharing() = dynamicSharing;
@@ -195,20 +193,18 @@ void QueueTracker::initialize(
   stats.availSharedCells = *pgCfg.maxSharedCells();
   stats.availHdrmCells = *pgCfg.maxHdrmCells();
   if (pgCfg.xonHystCells().has_value()) {
-    xonHystCells = *pgCfg.xonHystCells();
+    XLOGF_FIRST_N(
+        WARN, 1, "PG xonHystCells is deprecated, read as resumeOffsetCells");
+    resumeOffsetCells = *pgCfg.xonHystCells();
   }
   if (pgCfg.resumeOffsetCells().has_value()) {
     resumeOffsetCells = *pgCfg.resumeOffsetCells();
   }
-  if (xonHystCells.has_value() && resumeOffsetCells.has_value()) {
+  if (pgCfg.xonHystCells().has_value() &&
+      pgCfg.resumeOffsetCells().has_value()) {
     // raise an exception if both xonHystCells and resumeOffsetCells are set
     throw std::runtime_error(
         "xonHystCells and resumeOffsetCells cannot be set at the same time");
-  }
-  if (resumeOffsetCells.has_value() && !*pgCfg.dynamicSharing()) {
-    throw std::invalid_argument(
-        "PriorityGroupBufferConfig: resumeOffsetCells needs dynamicSharing; a "
-        "statically shared PG resumes through xonHystCells");
   }
   canUsePortRsvd = *pgCfg.canUsePortRsvd();
   dynamicSharing = *pgCfg.dynamicSharing();
@@ -333,29 +329,25 @@ void QueueTracker::updatePfc() {
   bool canTransitionToXon = false;
 
   // Resume limit = the shared limit at the time - an offset, as on a switch
-  // whose resume limit is its dynamic shared limit minus a fixed offset. At an
-  // offset of 0 the PG resumes below the limit, with room for a cell, or once
-  // it holds no shared cells, which a limit of 0 would otherwise never allow.
+  // whose resume limit is its shared limit minus a fixed offset. The shared
+  // limit, ignoring the PG and port caps, is what admission could let the PG
+  // hold: floor(alpha * F) with dynamic sharing, its shared cells plus F
+  // without, F being the buffer's free shared cells. At an offset of 0 the PG
+  // resumes below the limit, with room for a cell, or once it holds no shared
+  // cells, which a limit of 0 would otherwise never allow.
   const auto isWithinResumeLimit = [this](const uint32_t offsetCells) {
-    const uint32_t limit = std::floor(alpha * bufferStats->availSharedCells);
+    const uint32_t freeCells = bufferStats->availSharedCells;
+    const uint32_t limit = dynamicSharing
+        ? static_cast<uint32_t>(std::floor(alpha * freeCells))
+        : stats.usedSharedCells + freeCells;
     return stats.usedSharedCells <=
         subtractFloorZero(limit, std::max(offsetCells, uint32_t{1}));
   };
   if (resumeOffsetCells.has_value()) {
     canTransitionToXon = isWithinResumeLimit(resumeOffsetCells.value());
-  } else if (xonHystCells.has_value()) {
-    uint32_t availSharedCells = bufferStats->availSharedCells;
-    if (dynamicSharing) {
-      // Limit is max # cells this queue can use right now, including already
-      // buffered data
-      const uint32_t limit = std::floor(alpha * availSharedCells);
-      availSharedCells =
-          (limit >= stats.usedSharedCells) ? limit - stats.usedSharedCells : 0;
-    }
-    canTransitionToXon =
-        (availSharedCells >= xonHystCells.value()) && (availSharedCells > 0);
   } else if (dynamicSharing) {
-    // Neither resume field is set: resume as with an offset of 0.
+    // No resume offset: resume as with an offset of 0. A statically shared PG
+    // with no offset never resumes.
     canTransitionToXon = isWithinResumeLimit(/*offsetCells=*/0);
   }
 

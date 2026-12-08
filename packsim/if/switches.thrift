@@ -95,6 +95,8 @@ struct Queue {
   1: i32 portNum = -1;
   2: i32 queueNum = -1;
   3: double alpha = 0;
+  // Deprecated: the same value as resumeOffsetCells; to be removed once its
+  // readers move to resumeOffsetCells.
   4: optional uint64 xonHystCells;
   5: bool canUsePortRsvd = true;
   6: bool dynamicSharing = true;

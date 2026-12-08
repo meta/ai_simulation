@@ -436,7 +436,7 @@ packsim::thrift::SwitchConfig switchParamsToConfig(
           pg.pfc() = false;
         }
 
-        pg.xonHystCells() = xonHystCells;
+        pg.resumeOffsetCells() = xonHystCells;
         auto& queueCfg = portCfg.queueCfg()->at(q);
         queueCfg.wredEcnCfg()->queueProfileCfg() =
             cfg.queueProfileType().value();
@@ -642,7 +642,7 @@ packsim::thrift::SwitchConfig wedge100CfgToThrift(
         pg.alpha() = cfg.alpha().value();
         pg.maxSharedCells() = kUnlimitedCells;
         pg.maxHdrmCells() = 0U;
-        pg.xonHystCells() = 0U;
+        pg.resumeOffsetCells() = 0U;
         pg.lossless() = cfg.isLosslessPerPg().value().at(q);
         pg.pfc() = false;
         auto& queueCfg = pbc.queueCfg()->at(q);

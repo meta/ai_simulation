@@ -112,7 +112,7 @@ class FbSwitchTestHelpers {
         pgConfig.dynamicSharing() = true;
         pgConfig.alpha() = 0.5;
         pgConfig.maxSharedCells() = kUnlimitedCells;
-        pgConfig.xonHystCells() = 9U;
+        pgConfig.resumeOffsetCells() = 9U;
         pgConfig.maxHdrmCells() = 0U;
         pgConfig.lossless() = false;
         pgConfig.pfc() = false;

@@ -225,7 +225,7 @@ def build_priority_group(priority: int) -> JsonObject:
         "dynamicSharing": True,
         "alpha": ALPHA,
         "maxSharedCells": UNCAPPED_CELLS,
-        "xonHystCells": HYSTERESIS_CELLS,
+        "resumeOffsetCells": HYSTERESIS_CELLS,
         "maxHdrmCells": MAX_HDRM_CELLS if is_lossless else 0,
         "lossless": is_lossless,
         "pfc": is_lossless,

@@ -150,7 +150,7 @@ class DynShareTests
     constexpr uint32_t portRsvdCells = 5;
     constexpr uint32_t hdrmPoolCells = 1024;
     constexpr uint32_t portXonHystCells = 7;
-    constexpr uint32_t pgXonHystCells = 9;
+    constexpr uint32_t pgResumeOffsetCells = 9;
     constexpr uint32_t numPgs = 8;
     std::vector<double> alpha;
     std::vector<bool> canUsePortRsvd;
@@ -197,7 +197,7 @@ class DynShareTests
         pgbc.dynamicSharing() = true;
         pgbc.alpha() = alpha.at(pg);
         pgbc.maxSharedCells() = kUnlimitedCells;
-        pgbc.xonHystCells() = pgXonHystCells;
+        pgbc.resumeOffsetCells() = pgResumeOffsetCells;
         pgbc.maxHdrmCells() = maxHdrmCells.at(pg);
         pgbc.lossless() = lossless.at(pg);
         pgbc.pfc() = pfc.at(pg);
@@ -298,15 +298,13 @@ TEST_P(DynShareTests, TestRsvdPortAllocation) {
   }
 }
 
-TEST_P(DynShareTests, TestPfcWithXonHystCells) {
+TEST_P(DynShareTests, TestPfcWithTheFixtureResumeOffset) {
   if (!lossless_) {
     return;
   }
 
-  // This test specifically validates PFC behavior with xonHystCells mechanism
-  // Verify that xonHystCells is set
-  ASSERT_TRUE(queueTracker_->xonHystCells.has_value())
-      << "TestPfcWithXonHystCells expects xonHystCells to be configured";
+  ASSERT_TRUE(queueTracker_->resumeOffsetCells.has_value())
+      << "the fixture sets resumeOffsetCells on every PG";
 
   // Fill reserved space
   auto size = cellSize_ * queueTracker_->getAvailRsvdCells();
@@ -367,11 +365,11 @@ TEST_P(DynShareTests, TestPfcWithXonHystCells) {
   EXPECT_EQ(portStats_->usedHdrmCells, 0);
   expectPfcState(pausedIfPfc);
 
-  // Test xonHystCells-based resume: Drain to just before XON threshold
-  auto dynXonHyst = queueTracker_->xonHystCells.value();
-  // Solve for Q in `alpha * (B - Q) - xonHyst == Q` to get:
+  // Drain to just before the XON threshold
+  auto offsetCells = queueTracker_->resumeOffsetCells.value();
+  // Solve for Q in `alpha * (B - Q) - offset == Q` to get:
   auto xonCells =
-      std::floor(((alpha * sharedPoolCells) - dynXonHyst) / (1 + alpha));
+      std::floor(((alpha * sharedPoolCells) - offsetCells) / (1 + alpha));
   // Send out enough cells so that we're one above Xon cells
   auto sendCells = portStats_->usedSharedCells - xonCells - 1;
   buf_->removePacket(port_, pg_, sendCells * cellSize_);
@@ -383,7 +381,6 @@ TEST_P(DynShareTests, TestPfcWithXonHystCells) {
   buf_->removePacket(port_, pg_, cellSize_);
   expectPfcState(PfcState::XON);
 
-  // Verify high water mark is not used with xonHystCells
   EXPECT_EQ(queueTracker_->stats.watermarkXoffSharedCells, 0);
 }
 
@@ -392,7 +389,7 @@ TEST_P(DynShareTests, TestPfcWithResumeOffsetCells) {
     return;
   }
 
-  // Build a new config with resumeOffsetCells instead of xonHystCells
+  // Build a new config with another resumeOffsetCells than the fixture's
   auto testCfg = buildConfig(/*isLossless=*/true);
   constexpr uint32_t resumeOffsetCells = 8; // 8 cells resume offset
 
@@ -408,7 +405,6 @@ TEST_P(DynShareTests, TestPfcWithResumeOffsetCells) {
   // Update the config to use resumeOffsetCells
   for (auto& [portNum, portCfg] : *testCfg.ports()) {
     for (auto& pgCfgLocal : *portCfg.pgs()) {
-      pgCfgLocal.xonHystCells().reset(); // Clear xonHystCells
       pgCfgLocal.resumeOffsetCells() = resumeOffsetCells;
     }
   }
@@ -426,9 +422,7 @@ TEST_P(DynShareTests, TestPfcWithResumeOffsetCells) {
   auto& testQueueTracker = testBuf->queueTracker(port_, pg_);
   auto& testBufStats = testBuf->bufferStats();
 
-  // Verify resumeOffsetCells is set and xonHystCells is not
   ASSERT_TRUE(testQueueTracker.resumeOffsetCells.has_value());
-  EXPECT_FALSE(testQueueTracker.xonHystCells.has_value());
   EXPECT_EQ(testQueueTracker.resumeOffsetCells.value(), resumeOffsetCells);
 
   // Fill reserved space
@@ -572,7 +566,7 @@ TEST_P(DynShareTests, TestResumeOffsetCells) {
     return;
   }
 
-  // Build a new config with resumeOffsetCells instead of xonHystCells
+  // Build a new config with another resumeOffsetCells than the fixture's
   auto testCfg = buildConfig(/*isLossless=*/true);
   constexpr uint32_t resumeOffsetCells = 8; // 8 cells resume offset
 
@@ -584,7 +578,6 @@ TEST_P(DynShareTests, TestResumeOffsetCells) {
   // Update the config to use resumeOffsetCells
   for (auto& [portNum, portCfg] : *testCfg.ports()) {
     for (auto& pgCfgLocal : *portCfg.pgs()) {
-      pgCfgLocal.xonHystCells().reset(); // Clear xonHystCells
       pgCfgLocal.resumeOffsetCells() = resumeOffsetCells;
     }
   }
@@ -602,9 +595,7 @@ TEST_P(DynShareTests, TestResumeOffsetCells) {
   auto& testQueueTracker = testBuf->queueTracker(port_, pg_);
   auto& testBufStats = testBuf->bufferStats();
 
-  // Verify resumeOffsetCells is set and xonHystCells is not
   ASSERT_TRUE(testQueueTracker.resumeOffsetCells.has_value());
-  EXPECT_FALSE(testQueueTracker.xonHystCells.has_value());
   EXPECT_EQ(testQueueTracker.resumeOffsetCells.value(), resumeOffsetCells);
 
   // For non-PFC or non-lossless PGs, just verify basic functionality
@@ -687,7 +678,6 @@ TEST_P(DynShareTests, TestResumeOffsetCellsMultipleCycles) {
 
   for (auto& [portNum, portCfg] : *testCfg.ports()) {
     for (auto& pgCfgLocal : *portCfg.pgs()) {
-      pgCfgLocal.xonHystCells().reset();
       pgCfgLocal.resumeOffsetCells() = resumeOffsetCells;
     }
   }
@@ -806,15 +796,14 @@ TEST(SwitchBufferConfigTests, TestMutualExclusionValidation) {
       ThrowsMessage<std::runtime_error>(HasSubstr(
           "xonHystCells and resumeOffsetCells cannot be set at the same time")));
 
-  // Test 2: Only xonHystCells set - should succeed
+  // Test 2: Only xonHystCells set - read as resumeOffsetCells
   pgCfg.xonHystCells() = 10U;
   pgCfg.resumeOffsetCells().reset();
 
   EXPECT_NO_THROW({
     QueueTracker tracker(&simCtx);
     tracker.initialize(pgCfg);
-    EXPECT_TRUE(tracker.xonHystCells.has_value());
-    EXPECT_FALSE(tracker.resumeOffsetCells.has_value());
+    EXPECT_EQ(tracker.resumeOffsetCells, 10U);
   });
 
   // Test 3: Only resumeOffsetCells set - should succeed
@@ -824,7 +813,6 @@ TEST(SwitchBufferConfigTests, TestMutualExclusionValidation) {
   EXPECT_NO_THROW({
     QueueTracker tracker(&simCtx);
     tracker.initialize(pgCfg);
-    EXPECT_FALSE(tracker.xonHystCells.has_value());
     EXPECT_TRUE(tracker.resumeOffsetCells.has_value());
   });
 
@@ -835,9 +823,34 @@ TEST(SwitchBufferConfigTests, TestMutualExclusionValidation) {
   EXPECT_NO_THROW({
     QueueTracker tracker(&simCtx);
     tracker.initialize(pgCfg);
-    EXPECT_FALSE(tracker.xonHystCells.has_value());
     EXPECT_FALSE(tracker.resumeOffsetCells.has_value());
   });
+}
+
+TEST(SwitchBufferConfigTests, QueueStatsReportTheOffsetUnderBothNames) {
+  Scheduler scheduler;
+  SimContext simCtx{&scheduler, 0};
+  packsim::thrift::PriorityGroupBufferConfig pgCfg;
+  pgCfg.resumeOffsetCells() = 8U;
+  QueueTracker tracker(&simCtx);
+  tracker.initialize(pgCfg);
+
+  const auto serQ = tracker.serializeState();
+
+  EXPECT_EQ(serQ.resumeOffsetCells().value_or(0), 8U);
+  EXPECT_EQ(serQ.xonHystCells().value_or(0), 8U);
+}
+
+TEST(SwitchBufferConfigTests, QueueStatsSetNeitherNameWithoutAnOffset) {
+  Scheduler scheduler;
+  SimContext simCtx{&scheduler, 0};
+  QueueTracker tracker(&simCtx);
+  tracker.initialize(packsim::thrift::PriorityGroupBufferConfig{});
+
+  const auto serQ = tracker.serializeState();
+
+  EXPECT_FALSE(serQ.resumeOffsetCells().has_value());
+  EXPECT_FALSE(serQ.xonHystCells().has_value());
 }
 
 // Sweep across first and last ports (plus random ones: 1 and 8) and all PGs

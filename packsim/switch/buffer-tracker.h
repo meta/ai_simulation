@@ -199,12 +199,10 @@ struct QueueTracker {
   // `stats.cellSize`.
   CellDivider cellDivider;
   double alpha{0};
-  // PFC resume threshold, hysteresis form: when set, PFC resumes (XON) once
-  // the shared cells this PG could still take reach this value.
-  std::optional<uint32_t> xonHystCells;
   // PFC resume threshold, offset form: when set, PFC resumes once the shared
-  // cells in use are at most floor(alpha * F) minus this value (0 if
-  // negative); at 0, once they are below floor(alpha * F), or 0 when it is 0.
+  // cells in use are at most the PG's shared limit (see `updatePfc`) minus
+  // this value (0 if negative); at 0, once they are below the limit, or 0
+  // when it is 0.
   std::optional<uint32_t> resumeOffsetCells;
   uint16_t portNum{0};
   bool canUsePortRsvd{true};
