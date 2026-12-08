@@ -23,7 +23,9 @@ struct RawEvent {
 
   // Action to take when the time comes. Callables of up to 48 bytes that move
   // without throwing, such as a member function, its object and a PacketPtr,
-  // are stored inline, so scheduling them does not allocate.
+  // are stored inline, so scheduling them does not allocate. A
+  // folly::Function<void()> that holds such a callable does not allocate
+  // either: the engine moves it in as it is (PdesEngine::setEventFunc).
   // 64 bytes, 16-byte aligned: declared first so that its alignment adds no
   // padding and the event packs into 96 bytes.
   folly::Function<void()> func;

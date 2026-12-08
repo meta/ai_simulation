@@ -5,12 +5,14 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <folly/Function.h>
 #include <folly/system/HardwareConcurrency.h>
 #include <gflags/gflags.h>
 #include <gmock/gmock.h>
@@ -18,6 +20,7 @@
 
 #include "packsim/kernel/pdes/Event.h"
 #include "packsim/kernel/pdes/PdesEngine.h"
+#include "packsim/kernel/pdes/RawEvent.h"
 #include "packsim/kernel/pdes/SimulationContext.h"
 
 using ::testing::ElementsAre;
@@ -445,6 +448,41 @@ TEST(PdesEngine, EventIsActiveWhileItsCallbackRuns) {
 
   EXPECT_TRUE(activeDuringCallback);
   EXPECT_FALSE(handle.isActive());
+}
+
+// A folly::Function<void()> moved in without arguments is stored as it is.
+// Its 48-byte capture fills the function's inline storage, so a wrapper
+// around it would take a heap allocation. Both ways of scheduling store it so:
+// at a time on a context, and from an event on its own context.
+TEST(PdesEngine, AnEventFunctionMovedInIsStoredWithoutAnAllocation) {
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
+  SimulationContext context;
+  uint64_t sum = 0;
+  const std::array<uint64_t, 5> addends{1, 2, 3, 4, 5};
+  const auto makeFunc = [&sum, addends]() -> folly::Function<void()> {
+    return [&sum, addends] {
+      for (const uint64_t addend : addends) {
+        sum += addend;
+      }
+    };
+  };
+  folly::Function<void()> first = makeFunc();
+  ASSERT_EQ(first.heapAllocatedMemory(), 0U);
+  std::optional<size_t> secondHeapBytes;
+  const Event firstHandle =
+      pdes.scheduleAt(&context, /* timeFs= */ 15, std::move(first));
+  pdes.scheduleAt(&context, /* timeFs= */ 20, [&] {
+    const Event secondHandle = pdes.schedule(/* delayFs= */ 5, makeFunc());
+    secondHeapBytes = secondHandle.rawEvent->func.heapAllocatedMemory();
+  });
+  const size_t firstHeapBytes =
+      firstHandle.rawEvent->func.heapAllocatedMemory();
+
+  pdes.run();
+
+  EXPECT_EQ(firstHeapBytes, 0U);
+  EXPECT_EQ(secondHeapBytes, std::optional<size_t>{0});
+  EXPECT_EQ(sum, 30U);
 }
 
 TEST(PdesEngine, PdesEngineScheduleOnCurrentContextInThePastThrows) {

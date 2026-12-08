@@ -21,6 +21,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -248,17 +249,8 @@ class PdesEngine {
     }
     auto eventPtr = EventPool::get().pop();
     eventPtr->timeFs = timeFs;
-    // A C++20 pack init-capture, not std::bind. The one behavioural difference
-    // is that bind unwraps a std::reference_wrapper before the call while this
-    // passes it through; every callee takes a concrete reference, which the
-    // wrapper converts to implicitly. An event runs at most once -- a worker
-    // pops it, runs `func` and recycles it -- so the stored arguments are
-    // passed on as rvalues: a callee that takes one by value, such as a
-    // `PacketPtr` sink, takes it over instead of copying it.
-    eventPtr->func = [f = std::forward<TFunc>(func),
-                      ... a = std::forward<TArgs>(args)]() mutable {
-      std::invoke(f, std::move(a)...);
-    };
+    setEventFunc(
+        *eventPtr, std::forward<TFunc>(func), std::forward<TArgs>(args)...);
     eventPtr->context = context;
     eventPtr->setSortId(context->ctxIdx, context->nextEventId++);
     context->eventQ.push(eventPtr);
@@ -515,17 +507,8 @@ class PdesEngine {
 
     // Create a new event.
     eventPtr->timeFs = timeFs;
-    // A C++20 pack init-capture, not std::bind. The one behavioural difference
-    // is that bind unwraps a std::reference_wrapper before the call while this
-    // passes it through; every callee takes a concrete reference, which the
-    // wrapper converts to implicitly. An event runs at most once -- a worker
-    // pops it, runs `func` and recycles it -- so the stored arguments are
-    // passed on as rvalues: a callee that takes one by value, such as a
-    // `PacketPtr` sink, takes it over instead of copying it.
-    eventPtr->func = [f = std::forward<TFunc>(func),
-                      ... a = std::forward<TArgs>(args)]() mutable {
-      std::invoke(f, std::move(a)...);
-    };
+    setEventFunc(
+        *eventPtr, std::forward<TFunc>(func), std::forward<TArgs>(args)...);
     eventPtr->context = context;
 
     // Put the event into the right thread based on context. This approach
@@ -618,6 +601,38 @@ class PdesEngine {
   virtual time_point getTime() const;
 
  private:
+  /**
+   * Store in `event` the call of `func` with `args`. A `func` of the event's
+   * own function type, moved in without arguments, is stored as it is: a
+   * wrapper around it would not fit the function's inline storage and would
+   * take a heap allocation.
+   *
+   * Otherwise the call is a C++20 pack init-capture, not std::bind. The one
+   * behavioural difference is that bind unwraps a std::reference_wrapper
+   * before the call while this passes it through; every callee takes a
+   * concrete reference, which the wrapper converts to implicitly. An event
+   * runs at most once -- a worker pops it, runs `func` and recycles it -- so
+   * the stored arguments are passed on as rvalues: a callee that takes one by
+   * value, such as a `PacketPtr` sink, takes it over instead of copying it.
+   *
+   * @param  event  Event whose function this sets.
+   * @param  func   Callable the event runs.
+   * @param  args   Arguments the event passes to `func`.
+   */
+  template <typename TFunc, typename... TArgs>
+  static void setEventFunc(RawEvent& event, TFunc&& func, TArgs&&... args) {
+    if constexpr (
+        sizeof...(TArgs) == 0 &&
+        std::is_same_v<TFunc, decltype(RawEvent::func)>) {
+      event.func = std::forward<TFunc>(func);
+    } else {
+      event.func = [f = std::forward<TFunc>(func),
+                    ... a = std::forward<TArgs>(args)]() mutable {
+        std::invoke(f, std::move(a)...);
+      };
+    }
+  }
+
   /**
    * Move `worker`'s backlog of new events into their contexts' queues,
    * recycling those cancelled while they waited. Call it on that worker, or
