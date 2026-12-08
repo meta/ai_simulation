@@ -123,6 +123,11 @@ class FbSwitch : public FlexNode, public IPortObserver {
 
   uint64_t getCellsInQueue(uint8_t bufferIdx, uint16_t port, uint8_t pg) const;
 
+  // Number of egress buffers: getCellsInQueue takes a bufferIdx below it.
+  size_t getNumEgressBuffers() const noexcept {
+    return egressBufs_.size();
+  }
+
   // Credits only the port's lossless ingress headroom: `maxHdrmCells` summed
   // over the port's lossless priority groups, capped per buffer by
   // `headroomPoolCells`, and 0 on a switch without ingress buffering. Contract:

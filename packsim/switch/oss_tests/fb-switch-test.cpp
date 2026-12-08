@@ -70,6 +70,19 @@ TEST_F(FbSwitchTest, TestSummaryNumbersBuffersPerDirection) {
   }
 }
 
+TEST_F(FbSwitchTest, TestCountsItsEgressBuffers) {
+  constexpr uint32_t numPorts = 2;
+  auto config = FbSwitchTestHelpers::createTwoBufferSwitchConfig(numPorts);
+  auto lpmTable = FbSwitchTestHelpers::createMinimalLpmTable();
+  packsim::FlexNodeParams const params{
+      simContext_.get(), switchName_, flexDeviceId_, &lpmTable, nullptr};
+  packsim::FbSwitch const twoBufferSwitch(params, &config);
+
+  EXPECT_EQ(
+      twoBufferSwitch.getNumEgressBuffers(),
+      FbSwitchTestHelpers::kNumBuffersPerDirection);
+}
+
 TEST_F(FbSwitchTest, TestNonRecoverablePacketsThrowOnRoutingErrors) {
   // Setup switch with empty routing table
   auto const emptyLpmTable = FbSwitchTestHelpers::createEmptyLpmTable();
