@@ -27,6 +27,9 @@ on `main` has the detail.
   pair's DCQCN alpha at its initial value until its first CNP and starts its
   alpha-update and rate-increase timers then, instead of when the queue pair
   is created. False, the default, keeps starting them at creation.
+- DCQCN reads `DcqcnConfig.rpMinDecFac`: a cut takes at most `rpMinDecFac`
+  percent, 0 to 100, off the rate. The default, 50, gives the same rates as
+  before.
 - `RoceV2TransportConfig.maxUnackedPktsPerQp`: the most data packets a RoCEv2
   queue pair keeps unacknowledged. Beyond it, new data waits for a coalesced
   ACK (`NicConfig.ackCoalescingFactor`, which a limit needs, at most the limit)
@@ -276,6 +279,11 @@ on `main` has the detail.
 
 ### Changed
 
+- DCQCN applies `DcqcnConfig.rpGd` as Gd: a cut multiplies the rate by
+  `1 - alpha / Gd`, with `Gd = 2^(rpGd - 10)`, and alpha starts at
+  `rpInitialAlpha / 1024` whatever `rpGd` is. `rpGd` must be 10 or 11 and
+  `rpInitialAlpha` 0 to 1024; the default `rpGd`, 11, gives the same rates as
+  before.
 - A paused PG (`PriorityGroupBufferConfig`) counts `resumeOffsetCells` down
   from its shared limit at the time, `floor(alpha * F)`, not from the shared
   cells it held at the pause; at an offset of 0 it resumes below that limit,

@@ -31,7 +31,7 @@
 namespace packsim {
 
 namespace {
-// rpInitialAlpha / 2^(rpGd - 1) and rpDceTcpG / 1024 at the thrift defaults.
+// rpInitialAlpha / 1024 and rpDceTcpG / 1024 at the thrift defaults.
 constexpr double kInitialAlpha = 1023.0 / 1024.0;
 constexpr double kG = 1019.0 / 1024.0;
 // The controller truncates its rates to whole bits per second at every cut

@@ -38,6 +38,14 @@ constexpr double kBitsPerGbps = 1'000'000'000.0;
 constexpr uint64_t kMbpsToBps = 1'000'000;
 // DcqcnConfig.rpDceTcpG is g in units of 1/1024.
 constexpr double kDceTcpGScale = 1024.0;
+// DcqcnConfig.rpInitialAlpha is alpha in units of 1/1024.
+constexpr double kInitialAlphaScale = 1024.0;
+// DcqcnConfig.rpGd is log2 of Gd in units of 1/1024: Gd = 2^(rpGd - 10).
+constexpr int32_t kGdLog2Scale = 10;
+constexpr int32_t kMinRpGd = 10;
+constexpr int32_t kMaxRpGd = 11;
+// DcqcnConfig.rpMinDecFac is in percent.
+constexpr double kPercent = 100.0;
 
 // Wakeup tokens: `smtu`, and with rpWholePackets at least a full packet's.
 uint32_t getWakeupBytes(
@@ -65,6 +73,27 @@ void DcqcnCongestionControl::validateConfig(
   const double g = cfg.rpDceTcpG().value() / kDceTcpGScale;
   if (!((g >= 0.0) && (g <= 1.0))) {
     throw std::runtime_error("Invalid rpDceTcpG value: g must be in [0, 1]");
+  }
+  const int32_t rpGd = *cfg.rpGd();
+  if (rpGd < kMinRpGd || rpGd > kMaxRpGd) {
+    throw std::invalid_argument(
+        fmt::format(
+            "DcqcnConfig.rpGd {} must be 10 or 11: Gd = 2^(rpGd - 10) is 1 or 2",
+            rpGd));
+  }
+  const double initialAlpha = cfg.rpInitialAlpha().value();
+  if (!(initialAlpha >= 0.0 && initialAlpha <= kInitialAlphaScale)) {
+    throw std::invalid_argument(
+        fmt::format(
+            "DcqcnConfig.rpInitialAlpha {} must be 0 to 1024: alpha in units of 1/1024, at most 1",
+            initialAlpha));
+  }
+  const int32_t minDecFac = *cfg.rpMinDecFac();
+  if (minDecFac < 0 || minDecFac > kPercent) {
+    throw std::invalid_argument(
+        fmt::format(
+            "DcqcnConfig.rpMinDecFac {} must be 0 to 100: the most percent of the rate a cut takes off",
+            minDecFac));
   }
   const double minRateBps = cfg.rpMinRate().value() * kMbpsToBps;
   // A cut never takes the rate below rpMinRate, so a minimum below 1 bps would
@@ -121,6 +150,8 @@ DcqcnCongestionControl::DcqcnCongestionControl(
       maxRate_(nicSpeed) {
   validateConfig(cfg, nicSpeed);
   g_ = cfg.rpDceTcpG().value() / kDceTcpGScale;
+  gd_ = std::exp2(*cfg.rpGd() - kGdLog2Scale);
+  minDecFactor_ = 1 - (*cfg.rpMinDecFac() / kPercent);
   rateIncreaseTimerPeriod_ =
       Duration::fromUs(cfg.rpTimerReset().value(), Rounding::TruncateToUnit{});
   clampTgtRate_ = cfg.rpClampTgtRate().value();
@@ -133,8 +164,7 @@ DcqcnCongestionControl::DcqcnCongestionControl(
   isNpCnpPacingPerQp_ = *cfg.npCnpPacingPerQp();
   isPacedInWholePackets_ = *cfg.rpWholePackets();
 
-  alpha_ =
-      cfg.rpInitialAlpha().value() / (std::pow(2, (cfg.rpGd().value() - 1)));
+  alpha_ = cfg.rpInitialAlpha().value() / kInitialAlphaScale;
 
   pacer_.emplace(
       simCtx,
@@ -314,7 +344,9 @@ void DcqcnCongestionControl::cnpRateUpdate() {
       alpha_,
       g_,
       currRate_.getBps());
-  const double reducedRate = (currRate_.getBps() * (1 - (alpha_ / 2.0)));
+  const double reducedRate = std::max(
+      currRate_.getBps() * (1 - (alpha_ / gd_)),
+      currRate_.getBps() * minDecFactor_);
   const double updRate =
       std::max(static_cast<double>(minRate_.getBps()), reducedRate);
   XLOGF(

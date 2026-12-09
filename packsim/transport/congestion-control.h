@@ -261,8 +261,10 @@ class DcqcnCongestionControl final : public CongestionControl {
    * @throw std::runtime_error if `rpDceTcpG` is outside [0, 1024];
    *        std::invalid_argument if `rpMinRate` is below 1 bps (0, negative or
    *        NaN) or above `nicSpeed`, if `rpTimerReset` is outside
-   *        [1, `Duration::getUsUpperBound()`) us, or if `dcqcnEnable` is set
-   *        and `rpDceTcpRtt` is outside that range.
+   *        [1, `Duration::getUsUpperBound()`) us, if `dcqcnEnable` is set
+   *        and `rpDceTcpRtt` is outside that range, if `rpGd` is not 10 or
+   *        11, if `rpInitialAlpha` is outside [0, 1024], or if `rpMinDecFac`
+   *        is outside [0, 100].
    */
   static void validateConfig(
       const packsim::thrift::DcqcnConfig& cfg,
@@ -385,6 +387,10 @@ class DcqcnCongestionControl final : public CongestionControl {
   // Config values cached at construction (avoid repeated thrift field access).
   // rpDceTcpG / 1024.0
   double g_;
+  // Gd = 2^(rpGd - 10): a cut multiplies the rate by 1 - alpha / Gd.
+  double gd_;
+  // 1 - rpMinDecFac / 100: the least share of the rate a cut keeps.
+  double minDecFactor_;
   // rpTimerReset, truncated to whole microseconds
   Duration rateIncreaseTimerPeriod_;
   // rpMinRate in bps

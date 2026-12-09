@@ -40,14 +40,18 @@ struct DcqcnConfig {
   2: double rpDceTcpG = 1019;
   // in us
   3: double rpDceTcpRtt = 1;
+  // Alpha's initial value in units of 1/1024, 0 to 1024: 1023 is 1023/1024.
   4: double rpInitialAlpha = 1023;
 
   //Rate Decrease
-  // Not read by the simulator.
+  // In percent, 0 to 100: the most a single cut takes off the rate; 0 never
+  // cuts it, 100 sets no limit, and the default 50 halves it at most.
   5: i32 rpMinDecFac = 50;
   // In Mbps, from 0.000001 (1 bps) up to the NIC speed: a CNP never cuts the
   // rate below it.
   6: double rpMinRate = 1.5;
+  // log2 of Gd in units of 1/1024, 10 or 11: a cut multiplies the rate by
+  // 1 - alpha / Gd, with Gd = 2^(rpGd - 10), so 11 is Gd = 2 and 10 is Gd = 1.
   7: i32 rpGd = 11;
   // in us
   8: uint32 rpRateReduceMonitorPeriod = 4;
@@ -103,7 +107,7 @@ struct DcqcnConfig {
   23: bool rpWholePackets = false;
   // With dcqcnEnable, true starts a QP's alpha-update timer at the QP's first
   // CNP instead of when the QP is created, so alpha keeps its initial value,
-  // rpInitialAlpha / 2^(rpGd - 1), until that CNP, as NVIDIA's DCQCN parameter
+  // rpInitialAlpha / 1024, until that CNP, as NVIDIA's DCQCN parameter
   // reference describes the initial alpha: "the initial value of alpha that
   // should be used when receiving the first CNP for a flow". The first CNP
   // starts the timer even when the QP has gone idle before it; the timer then
