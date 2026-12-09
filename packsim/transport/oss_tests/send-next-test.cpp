@@ -341,6 +341,83 @@ TEST_F(SendNextTest, SendNextThrowsWhenNoSocketsExist) {
       ThrowsMessage<std::runtime_error>(HasSubstr("No sockets present")));
 }
 
+// -- send turn limit tests --
+
+TEST_F(SendNextTest, DefaultConfigKeepsEightSendTurnsInFlight) {
+  EXPECT_EQ(transport_->maxActiveSends_, 8u);
+}
+
+TEST_F(SendNextTest, MaxInFlightSendTurnsLimitsTheTurnsSendNextStarts) {
+  RoceTransportConfig roceCfg;
+  roceCfg.maxInFlightSendTurns = 2;
+  auto transport = makeTransport(roceCfg);
+  transport->setSendPacketFn([](const PacketPtr&) { return true; });
+  for (uint16_t qpn = 0; qpn < 3; ++qpn) {
+    queueMessage(
+        static_cast<RoceSocketBase*>(
+            transport->connect(FlexDeviceId{{1, 0, 1, qpn}}, 1234, qpn, qpn)),
+        1000);
+  }
+
+  transport->realSendNext();
+
+  EXPECT_EQ(transport->activeSends_, 2u);
+  EXPECT_EQ(transport->activeRoceSockets_.size(), 1u)
+      << "The third socket should wait for a turn to complete";
+}
+
+// The send turn limit a transport takes with the RoceV2TransportConfig
+// default, 0, under one congestion control.
+struct SendTurnLimitCase {
+  // The suffix of the test name, e.g. "Dcqcn".
+  std::string name;
+  RoceTransportConfig::CongestionControl congestionControl;
+  uint32_t defaultMaxActiveSends;
+};
+
+class SendTurnLimitTest
+    : public SendNextTest,
+      public ::testing::WithParamInterface<SendTurnLimitCase> {};
+
+TEST_P(SendTurnLimitTest, ZeroMaxInFlightSendTurnsKeepsTheDefault) {
+  RoceTransportConfig roceCfg;
+  roceCfg.congestionControl = GetParam().congestionControl;
+  roceCfg.maxInFlightSendTurns = 0;
+
+  EXPECT_EQ(
+      makeTransport(roceCfg)->maxActiveSends_,
+      GetParam().defaultMaxActiveSends);
+}
+
+TEST_P(SendTurnLimitTest, PositiveMaxInFlightSendTurnsReplacesTheDefault) {
+  RoceTransportConfig roceCfg;
+  roceCfg.congestionControl = GetParam().congestionControl;
+  roceCfg.maxInFlightSendTurns = 3;
+
+  EXPECT_EQ(makeTransport(roceCfg)->maxActiveSends_, 3u);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    EveryCongestionControl,
+    SendTurnLimitTest,
+    ::testing::Values(
+        SendTurnLimitCase{
+            .name = "None",
+            .congestionControl = RoceTransportConfig::CongestionControl::NONE,
+            .defaultMaxActiveSends = 8},
+        SendTurnLimitCase{
+            .name = "Dcqcn",
+            .congestionControl = RoceTransportConfig::CongestionControl::DCQCN,
+            .defaultMaxActiveSends = 256},
+        SendTurnLimitCase{
+            .name = "ZtrRtt",
+            .congestionControl =
+                RoceTransportConfig::CongestionControl::ZTR_RTT,
+            .defaultMaxActiveSends = 256}),
+    [](const ::testing::TestParamInfo<SendTurnLimitCase>& info) {
+      return info.param.name;
+    });
+
 // -- send order tests --
 
 TEST_F(SendNextTest, DefaultConfigServesSocketsInCreationOrder) {

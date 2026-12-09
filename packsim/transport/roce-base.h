@@ -63,6 +63,9 @@ struct RoceTransportConfig {
   // RoceV2TransportConfig.sendOrder.
   packsim::thrift::RoceV2SendOrder sendOrder =
       packsim::thrift::RoceV2SendOrder::CREATION_ORDER;
+  // RoceV2TransportConfig.maxInFlightSendTurns, which cannot be negative: 0
+  // keeps the transport's default.
+  uint32_t maxInFlightSendTurns = 0;
   // RoceV2TransportConfig.maxUnackedPktsPerQp; 0 for no limit.
   uint32_t maxUnackedPktsPerQp = 0;
 
@@ -76,9 +79,9 @@ struct RoceTransportConfig {
    * @return           The equivalent RoceTransportConfig.
    *
    * @throw std::invalid_argument  If `transport` is unset, is a non-RoCE
-   *                               variant, has an unset sub-union arm or a
+   *                               variant, has an unset sub-union arm, a
    *                               `sendOrder` that is not a RoceV2SendOrder
-   *                               value.
+   *                               value or a negative `maxInFlightSendTurns`.
    */
   static RoceTransportConfig fromThrift(
       const packsim::thrift::TransportConfig& transport);
@@ -746,7 +749,10 @@ class RoceTransportBase : public Transport {
   folly::F14FastMap<PacketPtr, RoceSocketBase*> rttProbeTxSockets_;
   uint32_t nextDst_{0};
   uint32_t activeSends_{0};
-  uint32_t maxActiveSends_{8};
+  // The most send turns in flight at once, over all sockets: the config's
+  // maxInFlightSendTurns when it is positive, else the default the constructor
+  // picks for the congestion control.
+  uint32_t maxActiveSends_;
   uint32_t byteQuota_{kSendTurnBytes};
   // The send and receive queue limit of each socket. It is empty when the
   // queues are unlimited.

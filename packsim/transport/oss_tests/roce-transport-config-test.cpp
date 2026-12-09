@@ -195,6 +195,15 @@ TEST(RoceTransportConfigFromThrift, NegativeMaxUnackedPktsPerQpThrows) {
           "-1")));
 }
 
+TEST(
+    RoceTransportConfigFromThrift,
+    SendOrderAndSendTurnLimitKeepTheirDefaults) {
+  const auto cfg = RoceTransportConfig::fromThrift(
+      makeRoce(makeDummyCongestionControl(), makeDummyLossRecovery()));
+  EXPECT_EQ(cfg.sendOrder, tc::RoceV2SendOrder::CREATION_ORDER);
+  EXPECT_EQ(cfg.maxInFlightSendTurns, 0u);
+}
+
 TEST(RoceTransportConfigFromThrift, SendOrderIsMapped) {
   auto transport =
       makeRoce(makeDummyCongestionControl(), makeDummyLossRecovery());
@@ -203,6 +212,31 @@ TEST(RoceTransportConfigFromThrift, SendOrderIsMapped) {
   const auto cfg = RoceTransportConfig::fromThrift(transport);
 
   EXPECT_EQ(cfg.sendOrder, tc::RoceV2SendOrder::SCATTERED);
+}
+
+TEST(RoceTransportConfigFromThrift, MaxInFlightSendTurnsIsMapped) {
+  auto transport =
+      makeRoce(makeDcqcnCongestionControl(), makeDummyLossRecovery());
+  transport.roceV2()->maxInFlightSendTurns() = 32;
+
+  const auto cfg = RoceTransportConfig::fromThrift(transport);
+
+  EXPECT_EQ(cfg.maxInFlightSendTurns, 32u);
+}
+
+TEST(RoceTransportConfigFromThrift, SendOrderAndSendTurnLimitReadFromJson) {
+  // As a config file sets them, in the Simple JSON the simulator reads.
+  const auto transport =
+      apache::thrift::SimpleJSONSerializer::deserialize<tc::TransportConfig>(
+          R"({"roceV2": {"congestionControl": {"dummy": {}},
+                         "lossRecovery": {"dummy": {}},
+                         "sendOrder": 1,
+                         "maxInFlightSendTurns": 256}})");
+
+  const auto cfg = RoceTransportConfig::fromThrift(transport);
+
+  EXPECT_EQ(cfg.sendOrder, tc::RoceV2SendOrder::SCATTERED);
+  EXPECT_EQ(cfg.maxInFlightSendTurns, 256u);
 }
 
 TEST(RoceTransportConfigFromThrift, SendOrderOutsideTheEnumThrows) {
@@ -215,6 +249,18 @@ TEST(RoceTransportConfigFromThrift, SendOrderOutsideTheEnumThrows) {
       ThrowsMessage<std::invalid_argument>(HasSubstr(
           "RoceV2TransportConfig.sendOrder is 7, not a RoceV2SendOrder "
           "value")));
+}
+
+TEST(RoceTransportConfigFromThrift, NegativeMaxInFlightSendTurnsThrows) {
+  auto transport =
+      makeRoce(makeDummyCongestionControl(), makeDummyLossRecovery());
+  transport.roceV2()->maxInFlightSendTurns() = -1;
+
+  EXPECT_THAT(
+      [&] { RoceTransportConfig::fromThrift(transport); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "RoceV2TransportConfig.maxInFlightSendTurns is -1, below "
+          "0")));
 }
 
 TEST(RoceTransportConfigFromThrift, ComposableDcqcnPlusGoBackN) {

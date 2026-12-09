@@ -60,15 +60,17 @@ on `main` has the detail.
   `TcpSocket::getTcpStats()` returns, sampled per socket as time series.
   The end-of-run socket summary also prints `tlps=` and `fastRecoveries=`
   next to `rtos=`.
-- `sendOrder` (`RoceV2SendOrder`) in `RoceV2TransportConfig`
-  (`packsim/if/roce_v2_config.thrift`): the order of the round robin in which a
-  NIC's RoCEv2 transport hands out send turns to its queue pairs.
-  `CREATION_ORDER` keeps the queue pairs in the order they were created;
-  `SCATTERED` reorders them by a multiplicative hash of that order, so queue
-  pairs created one after another, such as several to one peer, no longer take
-  consecutive turns. `SCATTERED` only reorders queue pairs that wait while all
-  send turns are in flight; it does not change who goes first at the start of
-  an all-to-all. It defaults to the previous behaviour, so every existing
+- `sendOrder` (`RoceV2SendOrder`) and `maxInFlightSendTurns` in
+  `RoceV2TransportConfig` (`packsim/if/roce_v2_config.thrift`): the order of the
+  round robin in which a NIC's RoCEv2 transport hands out send turns to its
+  queue pairs, and the most turns it keeps in flight. `CREATION_ORDER` keeps
+  the queue pairs in the order they were created; `SCATTERED` reorders them by
+  a multiplicative hash of that order, so queue pairs created one after another,
+  such as several to one peer, no longer take consecutive turns. `SCATTERED`
+  only reorders queue pairs that wait while all send turns are in flight; it
+  does not change who goes first at the start of an all-to-all. A positive
+  `maxInFlightSendTurns` replaces the default limit of 8 turns, or 256 with
+  DCQCN or ZTR-RTT. Both default to the previous behaviour, so every existing
   config gives the same results.
 - ZTR-RTT congestion control for the RoCEv2 transport, selected by the
   `ztrRtt` arm (`ZtrRttCcConfig`) of `RoceV2CongestionControlConfig` in

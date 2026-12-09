@@ -80,6 +80,9 @@ struct RoceTransportConfig {
   // RoceV2TransportConfig.sendOrder.
   packsim::thrift::RoceV2SendOrder sendOrder =
       packsim::thrift::RoceV2SendOrder::CREATION_ORDER;
+  // RoceV2TransportConfig.maxInFlightSendTurns, which cannot be negative: 0
+  // keeps the transport's default.
+  uint32_t maxInFlightSendTurns = 0;
   // RoceV2TransportConfig.maxUnackedPktsPerQp; 0 for no limit.
   uint32_t maxUnackedPktsPerQp = 0;
 
@@ -91,8 +94,9 @@ struct RoceTransportConfig {
 With `NONE` for both, you get optimistic RoCE (no loss recovery, no rate
 limiting). `creditFlowControl` makes a SEND wait for receive credit that the
 peer reports in its ACKs, and `maxUnackedPktsPerQp` caps the data packets a
-queue pair has not had acknowledged; see `if/roce_v2_config.thrift`. `sendOrder` shapes
-the scheduling described under *Transport-level scheduling* below.
+queue pair has not had acknowledged; see `if/roce_v2_config.thrift`. `sendOrder` and
+`maxInFlightSendTurns` shape the scheduling described under *Transport-level
+scheduling* below.
 `RoceTransportBase::makeSocket()` turns the config into a factory for each
 strategy it selects, and the `RoceSocketBase` constructor calls them, so every
 socket builds and owns its own components.
@@ -130,6 +134,18 @@ round-robins across active sockets, with these priorities:
 3. Send new data from the queue, as many packets as the per-QP window has room
    for; a full window sends nothing
 4. Remove socket from active set when nothing remains
+
+A visit that sends is a send turn: up to `kSendTurnBytes` (64 KiB) of the
+socket's retransmissions or queued messages. Only the last packet of a turn
+asks to be told when it leaves, and the turn stays in flight until then
+(`onPacketSent()`) or until the NIC drops that packet (`onPacketDropped()`);
+either call frees the turn and runs `sendNext()` again. The transport keeps at
+most `maxActiveSends_` turns in flight over all its sockets:
+`RoceV2TransportConfig.maxInFlightSendTurns` when that is positive, else 8, or
+256 with DCQCN or ZTR-RTT (`resolveMaxActiveSends()`). A turn whose last packet
+waits behind a PFC pause holds its place until that packet leaves, so turns
+stuck behind one paused port can stop the transport from sending on its other
+ports.
 
 The round robin visits the sockets that have work in the order of their key in
 `activeRoceSockets_`, one turn per socket per round, and resumes after the last
@@ -385,9 +401,9 @@ describes for error recovery.
 ### 2-7. Same pattern as error recovery
 
 Add the enum; wire it into `RoceTransportBase::makeSocket()` through its
-`congestionControlFactory`, and extend the `maxActiveSends_` check in the
-`RoceTransportBase` constructor if your controller rate-limits sockets, as
-DCQCN and ZTR-RTT do; add thrift config (the congestion-control side is
+`congestionControlFactory`, and extend `resolveMaxActiveSends()` in
+`transport/roce-base.cpp` if your controller rate-limits sockets, as DCQCN and
+ZTR-RTT do; add thrift config (the congestion-control side is
 `union RoceV2CongestionControlConfig`); map the arm onto the enum in
 `fromThrift()` — the congestion-control switch above it has the same
 no-`default` shape — add tests, and build.

@@ -59,6 +59,10 @@ constexpr uint32_t kControlPacketBytes = 4;
 constexpr uint8_t kRetransmitHopLimit = 192;
 constexpr uint8_t kDefaultHopLimit = 64;
 
+// The send turns a transport without a rate-based congestion control keeps in
+// flight while RoceV2TransportConfig.maxInFlightSendTurns is 0.
+constexpr uint32_t kDefaultMaxActiveSends = 8;
+
 // A rate-based congestion control (DCQCN, ZTR-RTT) uses a higher
 // maxActiveSends to accommodate rate-limited sockets.
 constexpr uint32_t kRateLimitedMaxActiveSends = 256;
@@ -156,6 +160,46 @@ packsim::thrift::RoceV2SendOrder checkSendOrder(
       fmt::format(
           "RoceV2TransportConfig.sendOrder is {}, not a RoceV2SendOrder value",
           static_cast<int32_t>(sendOrder)));
+}
+
+/**
+ * Check RoceV2TransportConfig.maxInFlightSendTurns.
+ *
+ * @param maxInFlightSendTurns  The field's value.
+ *
+ * @return                      The value, as a count.
+ *
+ * @throw std::invalid_argument  If the value is negative.
+ */
+uint32_t checkMaxInFlightSendTurns(const int32_t maxInFlightSendTurns) {
+  if (maxInFlightSendTurns < 0) {
+    throw std::invalid_argument(
+        fmt::format(
+            "RoceV2TransportConfig.maxInFlightSendTurns is {}, below 0: 0 keeps "
+            "the transport's default, a positive value replaces it",
+            maxInFlightSendTurns));
+  }
+  return static_cast<uint32_t>(maxInFlightSendTurns);
+}
+
+/**
+ * The most send turns a transport built with `roceCfg` keeps in flight.
+ *
+ * @param roceCfg  The transport's config.
+ *
+ * @return         `roceCfg.maxInFlightSendTurns` when it is positive, else
+ *                 kRateLimitedMaxActiveSends with DCQCN or ZTR-RTT and
+ *                 kDefaultMaxActiveSends without congestion control.
+ */
+uint32_t resolveMaxActiveSends(const RoceTransportConfig& roceCfg) noexcept {
+  if (roceCfg.maxInFlightSendTurns > 0) {
+    return roceCfg.maxInFlightSendTurns;
+  }
+  const bool isRateLimited = roceCfg.congestionControl ==
+          RoceTransportConfig::CongestionControl::DCQCN ||
+      roceCfg.congestionControl ==
+          RoceTransportConfig::CongestionControl::ZTR_RTT;
+  return isRateLimited ? kRateLimitedMaxActiveSends : kDefaultMaxActiveSends;
 }
 
 /**
@@ -280,6 +324,8 @@ RoceTransportConfig RoceTransportConfig::fromThrift(
       }
       config.creditFlowControl = *roceThriftConfig.creditFlowControl();
       config.sendOrder = checkSendOrder(*roceThriftConfig.sendOrder());
+      config.maxInFlightSendTurns =
+          checkMaxInFlightSendTurns(*roceThriftConfig.maxInFlightSendTurns());
       if (*roceThriftConfig.maxUnackedPktsPerQp() < 0) {
         throw std::invalid_argument(
             fmt::format(
@@ -1407,6 +1453,7 @@ RoceTransportBase::RoceTransportBase(
     const RoceTransportConfig& roceCfg)
     : Transport(simCtx, id, nicConfig),
       defaultQueueToMemory_(simCtx, nicConfig),
+      maxActiveSends_(resolveMaxActiveSends(roceCfg)),
       // NicConfig::maxQpDepth is signed; a value of zero or less means no
       // limit.
       maxQpDepth_(
@@ -1439,7 +1486,6 @@ RoceTransportBase::RoceTransportBase(
       RoceTransportConfig::CongestionControl::DCQCN) {
     DcqcnCongestionControl::validateConfig(
         *nicConfig->dcqcnCfg(), DataRate(*nicConfig->speed()));
-    maxActiveSends_ = kRateLimitedMaxActiveSends;
   }
 
   // Compute RoCE packet encapsulation overhead (header sizes + Ethernet
@@ -1458,7 +1504,6 @@ RoceTransportBase::RoceTransportBase(
     const DataRate nicSpeed(*nicConfig->speed());
     ZtrRttCongestionControl::validateConfig(
         roceCfg_.ztrRtt, nicSpeed, encapBytes_);
-    maxActiveSends_ = kRateLimitedMaxActiveSends;
     const uint64_t bandwidthBps =
         ZtrRttCongestionControl::resolveBandwidth(roceCfg_.ztrRtt, nicSpeed)
             .getBps();

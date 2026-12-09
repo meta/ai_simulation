@@ -181,8 +181,9 @@ union RoceV2LossRecoveryConfig {
 
 // The order in which the transport hands out send turns to its queue pairs. It
 // visits the queue pairs that have something to send in a round robin, one send
-// turn per visit, in the order of a key each queue pair takes from its creation
-// index on the NIC: 0 for the first queue pair created, 1 for the next.
+// turn per visit (see RoceV2TransportConfig.maxInFlightSendTurns), in the order
+// of a key each queue pair takes from its creation index on the NIC: 0 for the
+// first queue pair created, 1 for the next.
 enum RoceV2SendOrder {
   // The key is the creation index: queue pairs are visited in the order they
   // were created, so queue pairs created one after another, such as several to
@@ -221,10 +222,21 @@ struct RoceV2TransportConfig {
   3: bool creditFlowControl = false;
   // The order of the round robin that hands out this transport's send turns;
   // see RoceV2SendOrder. It decides only which waiting queue pair gets the next
-  // turn to free up: while fewer turns are in flight than the transport's
-  // limit, a queue pair that becomes ready to send gets a turn at once,
-  // whatever its key.
+  // turn to free up: while fewer turns are in flight than the limit
+  // (maxInFlightSendTurns), a queue pair that becomes ready to send gets a turn
+  // at once, whatever its key.
   4: RoceV2SendOrder sendOrder = RoceV2SendOrder.CREATION_ORDER;
+  // The most send turns this transport keeps in flight at once, over all its
+  // queue pairs. A send turn is one visit of the round robin to a queue pair:
+  // it hands the NIC up to 64 KiB of the queue pair's messages, or of its
+  // retransmissions, and stays in flight until the last packet of the turn has
+  // left the NIC or been dropped there. So a turn whose last packet waits
+  // behind a PFC pause holds its place until that packet leaves.
+  // 0 keeps the transport's default: 8, or 256 with DCQCN or ZTR-RTT. A
+  // positive value replaces the default under every congestion control; for
+  // example, 256 gives a transport without congestion control the limit
+  // DCQCN and ZTR-RTT have. A negative value fails the build of the simulation.
+  5: i32 maxInFlightSendTurns = 0;
   // Most data packets a queue pair keeps unacknowledged. Once this many have
   // left since the last PSN an ACK covers, the queue pair sends no new data
   // until a coalesced ACK (NicConfig.ackCoalescingFactor) or the ACK of its
