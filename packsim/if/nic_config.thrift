@@ -85,6 +85,18 @@ struct DcqcnConfig {
   20: uint32 rateLimiterBucketSize = 65536;
   // Token refresh period in ns
   21: double rateLimiterRefreshPeriodNs = 1000.0;
+  // NP (notification point): the least time, in us, between two CNPs
+  // (congestion notification packets) one NIC port sends, e.g. 4, over all
+  // its queue pairs. A CE-marked packet (data, ACK, NACK or CNP) arriving
+  // sooner after the port's last CNP gets none; a port's first one always
+  // does. The port is the packet's arrival port, a modelling choice. 0, the
+  // default, answers every CE-marked packet. NVIDIA NICs call this
+  // MIN_TIME_BETWEEN_CNPS, default 4: "Minimum time between sending CNPs
+  // from the port, in μsecs." (DOCA 3.6, DCQCN CC Parameters). DCQCN only.
+  22: uint32 npMinTimeBetweenCnpsUs = 0;
+  // true paces CNPs per queue pair, each timed from its own last CNP, instead
+  // of per port. Default false.
+  27: bool npCnpPacingPerQp = false;
 }
 
 // Drop types for NicConfig.pktDropCfg. Drop injection is not modelled, so none

@@ -165,7 +165,7 @@ class ZtrRttCongestionControl final : public CongestionControl {
   void onBytesSent(uint32_t dataBytes) override;
 
   // As a receiver, answer a packet marked ECN-CE with a CNP.
-  void onPacketReceived(bool ecnCe) override;
+  void onPacketReceived(bool ecnCe, uint16_t nicPort) override;
 
   std::optional<uint32_t> takeRttProbeRequest() override;
   void onRttProbeSent(uint32_t probeId, Time sentAt) override;

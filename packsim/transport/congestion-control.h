@@ -42,6 +42,17 @@ class CongestionControlSocket {
   virtual void emitCongestionNotification() = 0;
 
   /**
+   * Emit one CNP toward the sender unless NIC port `nicPort`, over all queue
+   * pairs of the NIC, sent one less than `minGap` (zero: never) ago.
+   *
+   * @param nicPort  The NIC port, e.g. 0.
+   * @param minGap   The least time between two CNPs of the port.
+   */
+  virtual void emitPortPacedCongestionNotification(
+      uint16_t nicPort,
+      Duration minGap) = 0;
+
+  /**
    * Notify the transport the socket may be able to send again (rate-limiter
    * tokens replenished, congestion window opened, ...).
    */
@@ -112,10 +123,11 @@ class CongestionControl {
    * A packet arrived at the receiver. The strategy may emit feedback via its
    * socket (DCQCN emits a CNP). Default: ignore.
    *
-   * @param ecnCe  True if the packet carried an ECN-CE (Explicit Congestion
-   *               Notification, Congestion Experienced) mark.
+   * @param ecnCe    True if the packet carried an ECN-CE (Explicit Congestion
+   *                 Notification, Congestion Experienced) mark.
+   * @param nicPort  The NIC port the packet arrived on, e.g. 0.
    */
-  virtual void onPacketReceived(bool /* ecnCe */) {}
+  virtual void onPacketReceived(bool /* ecnCe */, uint16_t /* nicPort */) {}
 
   // ---- RTT probes (override only in a delay-based strategy) ----
   /**
@@ -270,9 +282,9 @@ class DcqcnCongestionControl final : public CongestionControl {
    */
   void onCongestionSignal() override;
 
-  // A packet arrived at the receiver; emit a CNP toward the sender when it
-  // carried an ECN-CE mark.
-  void onPacketReceived(bool ecnCe) override;
+  // Answer a packet that arrived marked ECN-CE on NIC port `nicPort` with a
+  // CNP, paced per port or per queue pair (DcqcnConfig.npCnpPacingPerQp).
+  void onPacketReceived(bool ecnCe, uint16_t nicPort) override;
 
   // Cancel all recurring DCQCN timers so the simulation can finish.
   void cancelTimers() override;
@@ -361,6 +373,11 @@ class DcqcnCongestionControl final : public CongestionControl {
   bool clampTgtRate_;
 
   Time rateReduceMonitorPeriod_;
+  // DcqcnConfig.npMinTimeBetweenCnpsUs and npCnpPacingPerQp.
+  Duration npMinTimeBetweenCnps_;
+  bool isNpCnpPacingPerQp_;
+  // When this queue pair last sent a CNP, with per-queue-pair pacing.
+  std::optional<Time> lastCnpTime_;
   bool rateReduceMonitorTimerRunning_{false};
 };
 

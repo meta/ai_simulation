@@ -786,7 +786,9 @@ void RoceSocketBase::onPacketRcvd(const PacketPtr& pktPtr) {
   const bool isCeMarked =
       pktPtr.as<Ipv6Packet>()->ecn == Ipv6Packet::EcnType::ECN_CE;
   if (congestionControl_) {
-    congestionControl_->onPacketReceived(isCeMarked);
+    // `tag.port` is the NIC port the packet arrived on (Endpoint::onPacketRcvd
+    // sets it). DCQCN paces CNPs per arrival port, a modelling choice.
+    congestionControl_->onPacketReceived(isCeMarked, pktPtr->tag.port);
   }
 
   RocePacket* pkt = pktPtr.as<RocePacket>();
@@ -1212,6 +1214,14 @@ void RoceSocketBase::emitCongestionNotification() {
        .isAck = false,
        .isCnp = true});
   createAndSendPkt(info);
+}
+
+void RoceSocketBase::emitPortPacedCongestionNotification(
+    const uint16_t nicPort,
+    const Duration minGap) {
+  if (transport()->tryReservePortCnp(nicPort, minGap)) {
+    emitCongestionNotification();
+  }
 }
 
 uint64_t RoceSocketBase::executeRetransmit(const uint64_t quota) {
@@ -2158,6 +2168,18 @@ void RoceTransportBase::onBufferBacklogChanged(const bool backlogged) {
   }
   isRxBacklogged_ = isBacklogged;
   onRxBacklogChanged(isBacklogged);
+}
+
+bool RoceTransportBase::tryReservePortCnp(
+    const uint16_t nicPort,
+    const Duration minGap) {
+  const Time now = simCtx_->now();
+  const auto [it, isFirstCnp] = lastPortCnpTimes_.try_emplace(nicPort, now);
+  if (!isFirstCnp && Duration::between(it->second, now) < minGap) {
+    return false;
+  }
+  it->second = now;
+  return true;
 }
 
 NicRxBuffer* RoceTransportBase::queueToMemory(const uint16_t portNum) {

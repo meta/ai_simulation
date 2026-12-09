@@ -28,6 +28,7 @@
 #include "packsim/if/gen-cpp2/results_types.h"
 #include "packsim/if/gen-cpp2/roce_v2_config_types.h"
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/duration.h"
 #include "packsim/kernel/time.h"
 #include "packsim/nic/nic-rx-buffer.h"
 #include "packsim/packet/ptr/PacketPtr.h"
@@ -222,6 +223,9 @@ class RoceSocketBase : public Socket,
 
   // Emit one CNP toward the sender (CongestionControlSocket interface).
   void emitCongestionNotification() override;
+  // CongestionControlSocket interface, paced by the transport.
+  void emitPortPacedCongestionNotification(uint16_t nicPort, Duration minGap)
+      override;
 
   // What this socket sent for a delay-based congestion control.
   struct RttProbeCounts {
@@ -798,6 +802,18 @@ class RoceTransportBase : public Transport {
 
   // Sorted by physical port number so QP-to-port assignment is deterministic.
   std::map<uint16_t, SendPacketFn> portSendPacketFns_;
+
+  /**
+   * Whether NIC port `nicPort`, which sends at most one CNP every `minGap`, may
+   * send one now; if so, now becomes its last CNP time.
+   *
+   * @param nicPort  The NIC port, e.g. 0.
+   * @param minGap   The least time between two CNPs of the port.
+   * @return         True if the port may send the CNP.
+   */
+  bool tryReservePortCnp(uint16_t nicPort, Duration minGap);
+  // When each NIC port last sent a CNP; a port is added at its first CNP.
+  folly::F14FastMap<uint16_t, Time> lastPortCnpTimes_;
 
  private:
   // Give @p buffer this transport's receive-side gain function, or none.

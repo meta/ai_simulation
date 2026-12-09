@@ -15,6 +15,7 @@
 
 #include "packsim/kernel/data-rate.h"
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/duration.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
@@ -39,6 +40,9 @@ class TestCongestionControl final : public CongestionControl {
 class TestCongestionControlSocket final : public CongestionControlSocket {
  public:
   void emitCongestionNotification() override {
+    ++cnpCount_;
+  }
+  void emitPortPacedCongestionNotification(uint16_t, Duration) override {
     ++cnpCount_;
   }
   void wakeupForSend() override {}
@@ -133,10 +137,10 @@ TEST_F(DcqcnCongestionControlTest, OnCongestionSignalReducesCurrentRate) {
 TEST_F(DcqcnCongestionControlTest, OnPacketReceivedEmitsCnpOnlyForEcnCe) {
   // A non-ECN packet draws no feedback; an ECN-CE packet makes DCQCN emit one
   // CNP toward the sender via its socket.
-  controller_->onPacketReceived(/*ecnCe=*/false);
+  controller_->onPacketReceived(/*ecnCe=*/false, /*nicPort=*/0);
   EXPECT_EQ(socket_.cnpCount(), 0);
 
-  controller_->onPacketReceived(/*ecnCe=*/true);
+  controller_->onPacketReceived(/*ecnCe=*/true, /*nicPort=*/0);
   EXPECT_EQ(socket_.cnpCount(), 1);
 }
 
@@ -162,8 +166,8 @@ TEST(CongestionControlAbcTest, DefaultHooksAreInertNoOps) {
 
   EXPECT_FALSE(base.isSendBlocked());
   base.onCongestionSignal();
-  base.onPacketReceived(/*ecnCe=*/true);
-  base.onPacketReceived(/*ecnCe=*/false);
+  base.onPacketReceived(/*ecnCe=*/true, /*nicPort=*/0);
+  base.onPacketReceived(/*ecnCe=*/false, /*nicPort=*/0);
   base.cancelTimers();
 
   // Send gating routes through the concrete override.

@@ -15,6 +15,7 @@
 #include "packsim/if/gen-cpp2/config_types.h"
 #include "packsim/kernel/data-rate.h"
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/duration.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/transport/congestion-control.h"
@@ -26,6 +27,7 @@ namespace packsim {
 class NoopCongestionControlSocket final : public CongestionControlSocket {
  public:
   void emitCongestionNotification() override {}
+  void emitPortPacedCongestionNotification(uint16_t, Duration) override {}
   void wakeupForSend() override {}
 };
 

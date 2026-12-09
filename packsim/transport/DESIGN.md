@@ -121,7 +121,7 @@ The socket delegates to its strategy components at key points:
 | `onRttProbePacketSent()` (a probe's first departure, from `RoceTransportBase::onPacketSent()`) | — | `onRttProbeSent()` |
 | `rttProbePacketRcvd()` (an echo) | — | `onRttSample()` — the RTT and the ports the probe and its echo left on |
 | `cnpRcvd()` | — | `onCongestionSignal()` — triggers rate reduction |
-| `onPacketRcvd()` (every packet, before dispatch) | — | `onPacketReceived()` — DCQCN and ZTR-RTT emit a CNP for an ECN-marked packet |
+| `onPacketRcvd()` (every packet, before dispatch) | — | `onPacketReceived()` — ZTR-RTT emits a CNP for every ECN-marked packet, DCQCN at most one per NIC port (per queue pair with `npCnpPacingPerQp`) every `npMinTimeBetweenCnpsUs` |
 | `RoceTransportBase::trySendOnSocket()` | `isSendBlocked()` | `isSendBlocked()`; when it holds back a socket that has work, `onSendBlocked()` — ZTR-RTT re-arms its wakeup |
 | `ackRcvd()` and `onPacketWrittenToMemory()`, once the QP has no send or receive outstanding | — | `cancelTimers()` |
 
@@ -395,7 +395,7 @@ class CubicController final : public CongestionControl {
 
   // Congestion feedback — override only what the algorithm uses.
   void onCongestionSignal() override;         // the sender received a CNP
-  void onPacketReceived(bool ecnCe) override; // every packet the socket receives
+  void onPacketReceived(bool ecnCe, uint16_t nicPort) override; // every packet
 
   // Optional: hold sends back entirely, and stop timers once the QP is idle.
   bool isSendBlocked() const noexcept override;

@@ -109,6 +109,8 @@ DcqcnCongestionControl::DcqcnCongestionControl(
   rpThreshold_ = *cfg.rpThreshold();
   rateAddIncrease_ = DataRate(cfg.rpAiRate().value() * kMbpsToBps);
   rateReduceMonitorPeriod_ = Time::fromUs(*cfg.rpRateReduceMonitorPeriod());
+  npMinTimeBetweenCnps_ = Duration::fromUs(*cfg.npMinTimeBetweenCnpsUs());
+  isNpCnpPacingPerQp_ = *cfg.npCnpPacingPerQp();
 
   alpha_ =
       cfg.rpInitialAlpha().value() / (std::pow(2, (cfg.rpGd().value() - 1)));
@@ -143,10 +145,24 @@ DcqcnCongestionControl::~DcqcnCongestionControl() {
   cancelRateTimers();
 }
 
-void DcqcnCongestionControl::onPacketReceived(const bool ecnCe) {
-  if (ecnCe) {
-    socket_->emitCongestionNotification();
+void DcqcnCongestionControl::onPacketReceived(
+    const bool ecnCe,
+    const uint16_t nicPort) {
+  if (!ecnCe) {
+    return;
   }
+  if (!isNpCnpPacingPerQp_) {
+    socket_->emitPortPacedCongestionNotification(
+        nicPort, npMinTimeBetweenCnps_);
+    return;
+  }
+  const Time now = simCtx_->now();
+  if (lastCnpTime_.has_value() &&
+      Duration::between(*lastCnpTime_, now) < npMinTimeBetweenCnps_) {
+    return;
+  }
+  lastCnpTime_ = now;
+  socket_->emitCongestionNotification();
 }
 
 void DcqcnCongestionControl::registerTracerSnapshots() {

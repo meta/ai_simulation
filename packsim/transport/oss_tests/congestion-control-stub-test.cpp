@@ -63,7 +63,7 @@ class StubCongestionControl final : public CongestionControl {
   void onBytesSent(uint32_t dataBytes) override {
     bytesSent_ += dataBytes;
   }
-  void onPacketReceived(bool ecnCe) override {
+  void onPacketReceived(bool ecnCe, uint16_t /* nicPort */) override {
     if (ecnCe) {
       socket_.emitCongestionNotification();
     }

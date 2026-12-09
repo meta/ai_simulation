@@ -63,6 +63,7 @@ class RecordingSocket final : public CongestionControlSocket {
   void emitCongestionNotification() override {
     ++cnps;
   }
+  void emitPortPacedCongestionNotification(uint16_t, Duration) override {}
   void wakeupForSend() override {
     ++wakeups;
   }
@@ -590,7 +591,7 @@ TEST_F(ZtrRttCongestionControlTest, ACnpLeavesTheRateAsItIs) {
 TEST_F(ZtrRttCongestionControlTest, AnUnmarkedPacketGetsNoCnp) {
   makeController();
 
-  cc_->onPacketReceived(/*ecnCe=*/false);
+  cc_->onPacketReceived(/*ecnCe=*/false, /*nicPort=*/0);
 
   EXPECT_EQ(0, socket_.cnps);
 }
@@ -598,7 +599,7 @@ TEST_F(ZtrRttCongestionControlTest, AnUnmarkedPacketGetsNoCnp) {
 TEST_F(ZtrRttCongestionControlTest, ACeMarkedPacketIsAnsweredWithACnp) {
   makeController();
 
-  cc_->onPacketReceived(/*ecnCe=*/true);
+  cc_->onPacketReceived(/*ecnCe=*/true, /*nicPort=*/0);
 
   EXPECT_EQ(1, socket_.cnps);
 }

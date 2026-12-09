@@ -17,6 +17,10 @@ on `main` has the detail.
   (all of them at once when that is 0), standing in for the NVLink segment and
   the per-step work of the ring that the network does not see. Unset, every
   chunk is released at the start, as before.
+- `DcqcnConfig.npMinTimeBetweenCnpsUs`: under DCQCN, a NIC port sends at
+  most one CNP every that many microseconds over all its queue pairs (per
+  queue pair with `npCnpPacingPerQp`). 0, the default, answers every
+  CE-marked packet, as before.
 - `RoceV2TransportConfig.maxUnackedPktsPerQp`: the most data packets a RoCEv2
   queue pair keeps unacknowledged. Beyond it, new data waits for a coalesced
   ACK (`NicConfig.ackCoalescingFactor`, which a limit needs, at most the limit)

@@ -279,7 +279,9 @@ bool ZtrRttCongestionControl::isSendBlocked() const noexcept {
   return !pacer_.hasWakeupBytes();
 }
 
-void ZtrRttCongestionControl::onPacketReceived(const bool ecnCe) {
+void ZtrRttCongestionControl::onPacketReceived(
+    const bool ecnCe,
+    const uint16_t /* nicPort */) {
   if (ecnCe) {
     socket_->emitCongestionNotification();
   }
