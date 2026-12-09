@@ -195,6 +195,28 @@ TEST(RoceTransportConfigFromThrift, NegativeMaxUnackedPktsPerQpThrows) {
           "-1")));
 }
 
+TEST(RoceTransportConfigFromThrift, SendOrderIsMapped) {
+  auto transport =
+      makeRoce(makeDummyCongestionControl(), makeDummyLossRecovery());
+  transport.roceV2()->sendOrder() = tc::RoceV2SendOrder::SCATTERED;
+
+  const auto cfg = RoceTransportConfig::fromThrift(transport);
+
+  EXPECT_EQ(cfg.sendOrder, tc::RoceV2SendOrder::SCATTERED);
+}
+
+TEST(RoceTransportConfigFromThrift, SendOrderOutsideTheEnumThrows) {
+  auto transport =
+      makeRoce(makeDummyCongestionControl(), makeDummyLossRecovery());
+  transport.roceV2()->sendOrder() = static_cast<tc::RoceV2SendOrder>(7);
+
+  EXPECT_THAT(
+      [&] { RoceTransportConfig::fromThrift(transport); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "RoceV2TransportConfig.sendOrder is 7, not a RoceV2SendOrder "
+          "value")));
+}
+
 TEST(RoceTransportConfigFromThrift, ComposableDcqcnPlusGoBackN) {
   const auto cfg = RoceTransportConfig::fromThrift(
       makeRoce(makeDcqcnCongestionControl(), makeGoBackNLossRecovery(3)));

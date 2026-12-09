@@ -77,6 +77,9 @@ struct RoceTransportConfig {
   bool selectiveGapRepair = false;
   // RoceV2TransportConfig.creditFlowControl.
   bool creditFlowControl = false;
+  // RoceV2TransportConfig.sendOrder.
+  packsim::thrift::RoceV2SendOrder sendOrder =
+      packsim::thrift::RoceV2SendOrder::CREATION_ORDER;
   // RoceV2TransportConfig.maxUnackedPktsPerQp; 0 for no limit.
   uint32_t maxUnackedPktsPerQp = 0;
 
@@ -88,7 +91,8 @@ struct RoceTransportConfig {
 With `NONE` for both, you get optimistic RoCE (no loss recovery, no rate
 limiting). `creditFlowControl` makes a SEND wait for receive credit that the
 peer reports in its ACKs, and `maxUnackedPktsPerQp` caps the data packets a
-queue pair has not had acknowledged; see `if/roce_v2_config.thrift`.
+queue pair has not had acknowledged; see `if/roce_v2_config.thrift`. `sendOrder` shapes
+the scheduling described under *Transport-level scheduling* below.
 `RoceTransportBase::makeSocket()` turns the config into a factory for each
 strategy it selects, and the `RoceSocketBase` constructor calls them, so every
 socket builds and owns its own components.
@@ -126,6 +130,29 @@ round-robins across active sockets, with these priorities:
 3. Send new data from the queue, as many packets as the per-QP window has room
    for; a full window sends nothing
 4. Remove socket from active set when nothing remains
+
+The round robin visits the sockets that have work in the order of their key in
+`activeRoceSockets_`, one turn per socket per round, and resumes after the last
+socket it served (`nextSocketIndex_` holds the key to resume at).
+`RoceV2TransportConfig.sendOrder` sets the key from the socket's creation index
+(`socketReady()`):
+
+- `CREATION_ORDER`, the default, uses the index itself. Sockets created one
+  after another, for example several queue pairs to one peer, are neighbours
+  in the round robin, so the turns in flight at one time can all belong to one
+  destination.
+- `SCATTERED` uses the index times 2654435761 modulo 2^32. The multiplier is
+  odd, so the keys stay distinct: the same sockets get the same turns, in an
+  order that puts sockets created one after another far apart. Eight sockets,
+  indexes 0 to 7, are served as 0, 5, 2, 7, 4, 1, 6, 3. `SCATTERED` only
+  reorders queue pairs that wait while all send turns are in flight; it does
+  not change who goes first at the start of an all-to-all.
+
+The key decides only which of the sockets waiting for a turn gets the next one
+to free up. While fewer turns are in flight than the transport's limit
+(`maxActiveSends_`), no socket waits for a free turn: `socketReady()` serves a
+socket as soon as it has work, so turns leave in the order the sockets become
+ready, whatever their keys.
 
 ### Multi-port behaviour
 

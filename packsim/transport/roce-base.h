@@ -60,6 +60,9 @@ struct RoceTransportConfig {
   bool selectiveGapRepair = false;
   // RoceV2TransportConfig.creditFlowControl.
   bool creditFlowControl = false;
+  // RoceV2TransportConfig.sendOrder.
+  packsim::thrift::RoceV2SendOrder sendOrder =
+      packsim::thrift::RoceV2SendOrder::CREATION_ORDER;
   // RoceV2TransportConfig.maxUnackedPktsPerQp; 0 for no limit.
   uint32_t maxUnackedPktsPerQp = 0;
 
@@ -73,7 +76,9 @@ struct RoceTransportConfig {
    * @return           The equivalent RoceTransportConfig.
    *
    * @throw std::invalid_argument  If `transport` is unset, is a non-RoCE
-   *                               variant, or has an unset sub-union arm.
+   *                               variant, has an unset sub-union arm or a
+   *                               `sendOrder` that is not a RoceV2SendOrder
+   *                               value.
    */
   static RoceTransportConfig fromThrift(
       const packsim::thrift::TransportConfig& transport);
@@ -761,7 +766,11 @@ class RoceTransportBase : public Transport {
   // Encapsulation overhead in bytes (computed in constructor).
   uint32_t encapBytes_{0};
 
-  // Active socket tracking for round-robin scheduling.
+  // Active socket tracking for round-robin scheduling. socketIndices_ holds
+  // each socket's creation index, and activeRoceSockets_ the sockets that have
+  // work, by the key RoceTransportConfig::sendOrder gives that index (see
+  // socketReady()). sendNext() visits them in key order and resumes at the key
+  // in nextSocketIndex_.
   folly::F14FastMap<RoceSocketBase*, uint32_t> socketIndices_;
   std::map<uint32_t, RoceSocketBase*> activeRoceSockets_;
   std::optional<uint32_t> nextSocketIndex_;

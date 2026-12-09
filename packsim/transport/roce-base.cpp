@@ -63,6 +63,11 @@ constexpr uint8_t kDefaultHopLimit = 64;
 // maxActiveSends to accommodate rate-limited sockets.
 constexpr uint32_t kRateLimitedMaxActiveSends = 256;
 
+// Knuth's multiplicative hashing constant, close to 2^32 divided by the golden
+// ratio (The Art of Computer Programming, vol. 3, section 6.4). It is odd, so
+// multiplying by it modulo 2^32 maps distinct 32-bit values to distinct values.
+constexpr uint32_t kScatteredSendOrderMultiplier = 2654435761U;
+
 // Whether `pkt` is a receiver's echo of an RTT probe.
 bool isRttEcho(const RocePacket& pkt) noexcept {
   return packetIs<RoceRttProbePacket>(pkt) &&
@@ -128,6 +133,47 @@ void validateRnrTimeIdx(const RoceTransportConfig& roceCfg) {
             roceCfg.rnrTimeIdx,
             tableSize - 1));
   }
+}
+
+/**
+ * Check RoceV2TransportConfig.sendOrder, which a config can set to any
+ * integer.
+ *
+ * @param sendOrder  The field's value.
+ *
+ * @return           `sendOrder`.
+ *
+ * @throw std::invalid_argument  If `sendOrder` is not a RoceV2SendOrder value.
+ */
+packsim::thrift::RoceV2SendOrder checkSendOrder(
+    const packsim::thrift::RoceV2SendOrder sendOrder) {
+  switch (sendOrder) {
+    case packsim::thrift::RoceV2SendOrder::CREATION_ORDER:
+    case packsim::thrift::RoceV2SendOrder::SCATTERED:
+      return sendOrder;
+  }
+  throw std::invalid_argument(
+      fmt::format(
+          "RoceV2TransportConfig.sendOrder is {}, not a RoceV2SendOrder value",
+          static_cast<int32_t>(sendOrder)));
+}
+
+/**
+ * The key of a socket in the round robin of its transport
+ * (RoceTransportBase::activeRoceSockets_).
+ *
+ * @param sendOrder    RoceTransportConfig::sendOrder.
+ * @param socketIndex  The socket's creation index on its transport.
+ *
+ * @return             `socketIndex`, or under SCATTERED `socketIndex` times
+ *                     kScatteredSendOrderMultiplier modulo 2^32.
+ */
+uint32_t getRoundRobinKey(
+    const packsim::thrift::RoceV2SendOrder sendOrder,
+    const uint32_t socketIndex) noexcept {
+  return sendOrder == packsim::thrift::RoceV2SendOrder::SCATTERED
+      ? socketIndex * kScatteredSendOrderMultiplier
+      : socketIndex;
 }
 
 uint64_t flexDeviceIdSum(const FlexDeviceId& id) noexcept {
@@ -233,6 +279,7 @@ RoceTransportConfig RoceTransportConfig::fromThrift(
           throw std::invalid_argument("unsupported RoCE loss recovery config");
       }
       config.creditFlowControl = *roceThriftConfig.creditFlowControl();
+      config.sendOrder = checkSendOrder(*roceThriftConfig.sendOrder());
       if (*roceThriftConfig.maxUnackedPktsPerQp() < 0) {
         throw std::invalid_argument(
             fmt::format(
@@ -1537,7 +1584,8 @@ void RoceTransportBase::socketReady(RoceSocketBase* socket) {
   // Add socket to active set for round-robin scheduling.
   const auto it = socketIndices_.find(socket);
   if (it != socketIndices_.end()) {
-    activeRoceSockets_.emplace(it->second, socket);
+    activeRoceSockets_.emplace(
+        getRoundRobinKey(roceCfg_.sendOrder, it->second), socket);
   }
   sendNext();
 }

@@ -179,6 +179,26 @@ union RoceV2LossRecoveryConfig {
   2: GoBackNLrConfig goBackN;
 }
 
+// The order in which the transport hands out send turns to its queue pairs. It
+// visits the queue pairs that have something to send in a round robin, one send
+// turn per visit, in the order of a key each queue pair takes from its creation
+// index on the NIC: 0 for the first queue pair created, 1 for the next.
+enum RoceV2SendOrder {
+  // The key is the creation index: queue pairs are visited in the order they
+  // were created, so queue pairs created one after another, such as several to
+  // one peer, take consecutive turns.
+  CREATION_ORDER = 0,
+  // The key is the creation index times 2654435761, modulo 2^32 (Knuth's
+  // multiplicative hash). The multiplier is odd, so no two queue pairs share a
+  // key: the round robin visits the same queue pairs, one turn each per round,
+  // in another fixed order, in which queue pairs created one after another lie
+  // far apart. With eight queue pairs, indexes 0 to 7, the round robin visits
+  // them as 0, 5, 2, 7, 4, 1, 6, 3. SCATTERED only reorders queue pairs that
+  // wait while all send turns are in flight; it does not change who goes first
+  // at the start of an all-to-all.
+  SCATTERED = 1,
+}
+
 // Selects congestion control and loss recovery independently; for example,
 // `dcqcn` can be combined with `goBackN`.
 struct RoceV2TransportConfig {
@@ -199,6 +219,12 @@ struct RoceV2TransportConfig {
   // whether real networks and hardware behave this way is not yet clear and may
   // need validating.
   3: bool creditFlowControl = false;
+  // The order of the round robin that hands out this transport's send turns;
+  // see RoceV2SendOrder. It decides only which waiting queue pair gets the next
+  // turn to free up: while fewer turns are in flight than the transport's
+  // limit, a queue pair that becomes ready to send gets a turn at once,
+  // whatever its key.
+  4: RoceV2SendOrder sendOrder = RoceV2SendOrder.CREATION_ORDER;
   // Most data packets a queue pair keeps unacknowledged. Once this many have
   // left since the last PSN an ACK covers, the queue pair sends no new data
   // until a coalesced ACK (NicConfig.ackCoalescingFactor) or the ACK of its

@@ -7,15 +7,33 @@
 
 #include "packsim/transport/roce-base.h"
 
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
+#include <folly/ConstexprMath.h>
+#include <folly/container/HeterogeneousAccess.h>
+#include <folly/lang/Hint.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 
+#include "packsim/if/gen-cpp2/nic_config_types.h"
+#include "packsim/if/gen-cpp2/roce_v2_config_types.h"
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/scheduler.h"
+#include "packsim/kernel/sim-context.h"
+#include "packsim/kernel/trace.h"
+#include "packsim/packet/ptr/PacketPtr.h"
+#include "packsim/packet/roce.h"
+#include "packsim/transport/error-recovery.h"
+#include "packsim/transport/roce-constants.h"
+#include "packsim/transport/transport.h"
 
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
@@ -93,6 +111,52 @@ class SendNextTest : public ::testing::Test {
     msg->dstIdx = socket->getDstId();
     socket->send(msg.get());
     messages_.emplace_back(std::move(msg));
+  }
+
+  // A transport on the fixture's NIC built with `roceCfg`.
+  std::unique_ptr<TestableRoceTransport> makeTransport(
+      const RoceTransportConfig& roceCfg) {
+    return std::make_unique<TestableRoceTransport>(
+        &simCtx_, srcId_, &nicCfg_, roceCfg);
+  }
+
+  /**
+   * Serve eight sockets, created with QPNs 0 to 7 in that order, each with a
+   * message of two send turns queued before the first send, keeping one turn
+   * in flight at a time: each packet leaves, and calls back, as soon as it is
+   * sent.
+   *
+   * @param transport  The transport to run; its send function, callbacks and
+   *                   send turn limit are replaced.
+   *
+   * @return           The QPN of each turn, in the order the turns left.
+   */
+  std::vector<uint32_t> serveTwoTurnsEach(TestableRoceTransport& transport) {
+    std::vector<uint32_t> turnQpns;
+    std::optional<uint32_t> lastQpn;
+    transport.setSendPacketFn([&](const PacketPtr& pkt) {
+      const uint32_t qpn = pkt.as<RocePacket>()->dstQPN();
+      // A turn leaves as consecutive packets of one queue pair.
+      if (lastQpn != qpn) {
+        turnQpns.emplace_back(qpn);
+        lastQpn = qpn;
+      }
+      transport.onPacketSent(pkt, nullptr);
+      return true;
+    });
+    transport.setOnMessageAckedCallback([](Message*) {});
+    transport.setOnMessageReceivedCallback([](Message*) {});
+    transport.maxActiveSends_ = 1;
+    for (uint16_t qpn = 0; qpn < 8; ++qpn) {
+      auto* socket = static_cast<RoceSocketBase*>(
+          transport.connect(FlexDeviceId{{1, 0, 1, qpn}}, 1234, qpn, qpn));
+      queueMessage(socket, kSendTurnBytes + 1000);
+    }
+
+    transport.autoSend_ = true;
+    transport.realSendNext();
+    scheduler_.run();
+    return turnQpns;
   }
 };
 
@@ -275,6 +339,29 @@ TEST_F(SendNextTest, SendNextThrowsWhenNoSocketsExist) {
   EXPECT_THAT(
       [&] { transport_->realSendNext(); },
       ThrowsMessage<std::runtime_error>(HasSubstr("No sockets present")));
+}
+
+// -- send order tests --
+
+TEST_F(SendNextTest, DefaultConfigServesSocketsInCreationOrder) {
+  auto transport = makeTransport(RoceTransportConfig{});
+
+  const std::vector<uint32_t> expected{
+      0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
+  EXPECT_EQ(serveTwoTurnsEach(*transport), expected);
+}
+
+TEST_F(SendNextTest, ScatteredOrderServesSocketsInHashedOrder) {
+  RoceTransportConfig roceCfg;
+  roceCfg.sendOrder = packsim::thrift::RoceV2SendOrder::SCATTERED;
+  auto transport = makeTransport(roceCfg);
+
+  // Creation index i has key i * 2654435761 mod 2^32: 0, 2654435761,
+  // 1013904226, 3668339987, 2027808452, 387276917, 3041712678 and 1401181143
+  // for 0 to 7. Every round serves each socket once, in key order.
+  const std::vector<uint32_t> expected{
+      0, 5, 2, 7, 4, 1, 6, 3, 0, 5, 2, 7, 4, 1, 6, 3};
+  EXPECT_EQ(serveTwoTurnsEach(*transport), expected);
 }
 
 } // namespace packsim
