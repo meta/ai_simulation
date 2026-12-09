@@ -46,6 +46,11 @@ constexpr int32_t kMinRpGd = 10;
 constexpr int32_t kMaxRpGd = 11;
 // DcqcnConfig.rpMinDecFac is in percent.
 constexpr double kPercent = 100.0;
+// DcqcnConfig.rpByteReset is in units of 64 bytes, as NVIDIA's RPG_BYTE_RESET.
+constexpr uint64_t kByteResetUnitBytes = 64;
+// Exclusive upper bound on rpByteReset (2^32 units), so that the byte count
+// fits a uint64_t.
+constexpr double kByteResetUnitsUpperBound = 4294967296.0;
 
 // Wakeup tokens: `smtu`, and with rpWholePackets at least a full packet's.
 uint32_t getWakeupBytes(
@@ -64,6 +69,27 @@ uint32_t getWakeupBytes(
             packetTokens));
   }
   return std::max(smtu, packetTokens);
+}
+
+// The byte-counter parameters, read only with byteCntEnable.
+void validateByteCounter(
+    const packsim::thrift::DcqcnConfig& cfg,
+    const DataRate& nicSpeed) {
+  const double byteResetUnits = cfg.rpByteReset().value();
+  if (!(byteResetUnits >= 1.0 && byteResetUnits < kByteResetUnitsUpperBound)) {
+    throw std::invalid_argument(
+        fmt::format(
+            "DcqcnConfig.rpByteReset {} must be at least 1 and below 2^32 with byteCntEnable: it is the bytes between two byte-counter rate increases, in units of 64 bytes",
+            byteResetUnits));
+  }
+  const double haiRateBps = cfg.rpHaiRate().value() * kMbpsToBps;
+  if (!(haiRateBps >= 0.0 && haiRateBps <= nicSpeed.getBps())) {
+    throw std::invalid_argument(
+        fmt::format(
+            "DcqcnConfig.rpHaiRate {} Mbps must be at least 0 and at most the NIC speed of {} Mbps with byteCntEnable",
+            cfg.rpHaiRate().value(),
+            nicSpeed.getBps() / static_cast<double>(kMbpsToBps)));
+  }
 }
 } // namespace
 
@@ -130,6 +156,9 @@ void DcqcnCongestionControl::validateConfig(
             rateIncreasePeriodUs,
             Duration::getUsUpperBound()));
   }
+  if (*cfg.byteCntEnable()) {
+    validateByteCounter(cfg, nicSpeed);
+  }
 }
 
 DcqcnCongestionControl::DcqcnCongestionControl(
@@ -160,6 +189,12 @@ DcqcnCongestionControl::DcqcnCongestionControl(
       DataRate(static_cast<uint64_t>(cfg.rpMinRate().value() * kMbpsToBps));
   rpThreshold_ = *cfg.rpThreshold();
   rateAddIncrease_ = DataRate(cfg.rpAiRate().value() * kMbpsToBps);
+  byteCounterEnabled_ = *cfg.byteCntEnable();
+  if (byteCounterEnabled_) {
+    rateHyperIncrease_ = DataRate(cfg.rpHaiRate().value() * kMbpsToBps);
+    byteCounterResetBytes_ =
+        static_cast<uint64_t>(cfg.rpByteReset().value()) * kByteResetUnitBytes;
+  }
   rateReduceMonitorPeriod_ = Time::fromUs(*cfg.rpRateReduceMonitorPeriod());
   npMinTimeBetweenCnps_ = Duration::fromUs(*cfg.npMinTimeBetweenCnpsUs());
   isNpCnpPacingPerQp_ = *cfg.npCnpPacingPerQp();
@@ -242,6 +277,14 @@ size_t DcqcnCongestionControl::adjustQuota(const size_t requestedQuota) const {
 
 void DcqcnCongestionControl::onBytesSent(const uint32_t dataBytes) {
   pacer_->onBytesSent(dataBytes);
+  if (!byteCounterEnabled_) {
+    return;
+  }
+  bytesSinceByteCounterEvent_ += dataBytes;
+  while (bytesSinceByteCounterEvent_ >= byteCounterResetBytes_) {
+    bytesSinceByteCounterEvent_ -= byteCounterResetBytes_;
+    increaseRate(/*isTimerEvent=*/false);
+  }
 }
 
 void DcqcnCongestionControl::onCongestionSignal() {
@@ -383,11 +426,13 @@ void DcqcnCongestionControl::cnpRateUpdate() {
   if (clampTgtRate_) {
     targetRate_ = currRate_;
   } else {
-    if (numTimeBasedRateIncrEvents_ != 0) {
+    if (numTimeBasedRateIncrEvents_ != 0 || numByteBasedRateIncrEvents_ != 0) {
       targetRate_ = currRate_;
     }
   }
   numTimeBasedRateIncrEvents_ = 0;
+  numByteBasedRateIncrEvents_ = 0;
+  bytesSinceByteCounterEvent_ = 0;
 
   XLOGF(
       DBG,
@@ -442,6 +487,10 @@ void DcqcnCongestionControl::rateIncreaseTimer() {
       srcHost_.toString(),
       dstHost_.toString(),
       numTimeBasedRateIncrEvents_);
+  if (byteCounterEnabled_) {
+    increaseRate(/*isTimerEvent=*/true);
+    return;
+  }
   numTimeBasedRateIncrEvents_++;
   if (rpStage_ == RpStageType::FAST_RECOVERY) {
     fastRecoveryTime();
@@ -522,6 +571,35 @@ void DcqcnCongestionControl::activeIncreaseTime() {
       (currRate_.getBps() / kBitsPerGbps),
       (targetRate_.getBps() / kBitsPerGbps),
       alpha_);
+}
+
+RpStageType DcqcnCongestionControl::stageFromCounters() const noexcept {
+  const bool timerReachedThreshold =
+      numTimeBasedRateIncrEvents_ >= rpThreshold_;
+  const bool bytesReachedThreshold =
+      numByteBasedRateIncrEvents_ >= rpThreshold_;
+  if (timerReachedThreshold && bytesReachedThreshold) {
+    return RpStageType::HYPER_INCREASE;
+  }
+  if (timerReachedThreshold || bytesReachedThreshold) {
+    return RpStageType::AI;
+  }
+  return RpStageType::FAST_RECOVERY;
+}
+
+void DcqcnCongestionControl::increaseRate(const bool isTimerEvent) {
+  const RpStageType stage = stageFromCounters();
+  ++(isTimerEvent ? numTimeBasedRateIncrEvents_ : numByteBasedRateIncrEvents_);
+  if (stage == RpStageType::HYPER_INCREASE) {
+    targetRate_ = std::min(
+        DataRate(targetRate_.getBps() + rateHyperIncrease_.getBps()), maxRate_);
+  } else if (stage == RpStageType::AI) {
+    targetRate_ = std::min(
+        DataRate(targetRate_.getBps() + rateAddIncrease_.getBps()), maxRate_);
+  }
+  currRate_ = DataRate(currRate_.getBps() / 2 + targetRate_.getBps() / 2);
+  rpStage_ = stageFromCounters();
+  pacer_->setRate(currRate_);
 }
 
 } // namespace packsim

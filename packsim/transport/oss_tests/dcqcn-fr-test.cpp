@@ -5,15 +5,18 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
+#include <folly/lang/Hint.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 
+#include "packsim/if/gen-cpp2/nic_config_types.h"
 #include "packsim/kernel/data-rate.h"
 #include "packsim/kernel/device-id.h"
 #include "packsim/kernel/duration.h"
@@ -43,8 +46,7 @@ TEST_P(DcqcnFrAiTest, TestCnpFrAi) {
   const DataRate lineRate("200Gbps");
   EXPECT_EQ(cc_->currentRate(), lineRate);
   EXPECT_EQ(cc_->targetRate(), lineRate);
-  auto alpha =
-      cfg_.rpInitialAlpha().value() / (std::pow(2, (cfg_.rpGd().value() - 1)));
+  auto alpha = cfg_.rpInitialAlpha().value() / 1024;
   EXPECT_EQ(cc_->alpha(), alpha);
   auto oldCurrRate = cc_->currentRate();
   auto oldAlpha = cc_->alpha();
@@ -304,5 +306,199 @@ INSTANTIATE_TEST_SUITE_P(
     DcqcnFrAiTestSweep,
     DcqcnFrAiTest,
     ::testing::Values(80));
+
+// One step of a byte-counter scenario and the state the reaction point holds
+// after it. The expected values come from an independent Python model of the
+// DOCA "DCQCN CC Algorithm" page, run with the same events and parameters.
+struct RpStep {
+  enum class Event : uint8_t { CNP, BYTES_SENT, NONE };
+  uint64_t atUs;
+  Event event;
+  uint32_t payloadBytes;
+  double currRateBps;
+  double targetRateBps;
+  uint32_t timerEvents;
+  uint32_t byteEvents;
+};
+
+// The byte counter on a 200 Gbps NIC: an event per 1024 payload bytes
+// (rpByteReset 16), AI 5 Mbps, threshold 1, alpha fixed at 1023/1024 (no
+// dcqcnEnable), and the rate-increase timer every 300 us from the last cut.
+// Every scenario starts with a cut, a byte-counter event and a second cut,
+// which sets the target to the current rate, so increases are not capped.
+class DcqcnByteCounterTest : public ::testing::Test {
+ protected:
+  // C++ rates are whole bps and each half of an average is truncated; every
+  // average halves the error, so it stays below 3 bps.
+  static constexpr double kRateToleranceBps = 3.0;
+  static constexpr RpStep::Event kCnp = RpStep::Event::CNP;
+  static constexpr RpStep::Event kBytes = RpStep::Event::BYTES_SENT;
+  static constexpr RpStep::Event kNone = RpStep::Event::NONE;
+
+  void makeController(const bool byteCntEnable) {
+    cfg_.byteCntEnable() = byteCntEnable;
+    cfg_.rpByteReset() = 16;
+    cfg_.rpAiRate() = 5;
+    cc_ = std::make_unique<DcqcnCongestionControl>(
+        socket_,
+        simCtx_,
+        cfg_,
+        FlexDeviceId({1, 20}),
+        FlexDeviceId({1, 10}),
+        DataRate("200Gbps"),
+        /*smtu=*/4096,
+        /*encapBytes=*/58);
+  }
+
+  // Run the warm-up and then `steps`, checking the state after every step.
+  void runSteps(const std::vector<RpStep>& steps) {
+    std::vector<RpStep> allSteps{
+        {10, kCnp, 0, 100097656250.0, 200000000000.0, 0, 0},
+        {20, kBytes, 1024, 150048828125.0, 200000000000.0, 0, 1},
+        {30, kCnp, 0, 75097680091.858, 150048828125.0, 0, 0}};
+    allSteps.insert(allSteps.end(), steps.begin(), steps.end());
+    for (const RpStep& step : allSteps) {
+      simCtx_.schedule(
+          Time::fromUs(step.atUs), [this, step] { applyAndCheck(step); });
+    }
+    scheduler_.run(Time::fromUs(allSteps.back().atUs + 1));
+  }
+
+  void applyAndCheck(const RpStep& step) {
+    SCOPED_TRACE(::testing::Message() << "at " << step.atUs << " us");
+    if (step.event == RpStep::Event::CNP) {
+      cc_->onCongestionSignal();
+    } else if (step.event == RpStep::Event::BYTES_SENT) {
+      // As the socket does: ask for the quota, then send within it.
+      ASSERT_EQ(cc_->adjustQuota(step.payloadBytes), step.payloadBytes);
+      cc_->onBytesSent(step.payloadBytes);
+    }
+    EXPECT_NEAR(
+        cc_->currentRate().getBps(), step.currRateBps, kRateToleranceBps);
+    EXPECT_EQ(cc_->rateLimit(), cc_->currentRate());
+    EXPECT_NEAR(
+        cc_->targetRate().getBps(), step.targetRateBps, kRateToleranceBps);
+    EXPECT_EQ(cc_->numRateIncreaseEvents(), step.timerEvents);
+    EXPECT_EQ(cc_->numByteRateIncreaseEvents(), step.byteEvents);
+  }
+
+  Scheduler scheduler_;
+  SimContext simCtx_{&scheduler_, 0};
+  // Declared before cc_ so it outlives the controller holding a reference.
+  NoopCongestionControlSocket socket_;
+  packsim::thrift::DcqcnConfig cfg_;
+  std::unique_ptr<DcqcnCongestionControl> cc_;
+};
+
+TEST_F(DcqcnByteCounterTest, BytesMoveFastRecoveryToActiveIncrease) {
+  makeController(/*byteCntEnable=*/true);
+
+  runSteps({
+      // FR: the average with the unchanged target.
+      {40, kBytes, 1024, 112573254108.429, 150048828125.0, 0, 1},
+      // AI: the byte count reached the threshold, so the target rises 5 Mbps.
+      {50, kBytes, 1024, 131313541116.714, 150053828125.0, 0, 2},
+  });
+
+  EXPECT_EQ(cc_->rpStage(), RpStageType::AI);
+}
+
+TEST_F(DcqcnByteCounterTest, BothCountersAtThresholdStartHyperIncrease) {
+  makeController(/*byteCntEnable=*/true);
+
+  runSteps({
+      {40, kBytes, 1024, 112573254108.429, 150048828125.0, 0, 1},
+      // The timer tick at 330 us is AI: only the byte count was at threshold.
+      {331, kNone, 0, 131313541116.714, 150053828125.0, 1, 1},
+      // HAI: both counts were at threshold, so the target rises 50 Mbps.
+      {340, kBytes, 1024, 140708684620.857, 150103828125.0, 1, 2},
+  });
+
+  EXPECT_EQ(cc_->rpStage(), RpStageType::HYPER_INCREASE);
+}
+
+TEST_F(DcqcnByteCounterTest, CutClearsTheCountsAndTheBytesCounted) {
+  makeController(/*byteCntEnable=*/true);
+
+  runSteps({
+      {40, kBytes, 1024, 112573254108.429, 150048828125.0, 0, 1},
+      {50, kBytes, 1000, 112573254108.429, 150048828125.0, 0, 1},
+      // The byte count was 1, so the target becomes the current rate.
+      {60, kCnp, 0, 56341594463.447, 112573254108.429, 0, 0},
+      // The 1000 bytes before the cut no longer count: 24 more are no event.
+      {70, kBytes, 24, 56341594463.447, 112573254108.429, 0, 0},
+      {80, kBytes, 1000, 84457424285.938, 112573254108.429, 0, 1},
+  });
+}
+
+TEST_F(DcqcnByteCounterTest, OnlyPayloadBytesCount) {
+  makeController(/*byteCntEnable=*/true);
+
+  // Three 300-byte packets take 1074 bytes with their 58-byte headers but
+  // carry 900 payload bytes, so they are no event; 124 more payload bytes are.
+  runSteps({
+      {40, kBytes, 300, 75097680091.858, 150048828125.0, 0, 0},
+      {41, kBytes, 300, 75097680091.858, 150048828125.0, 0, 0},
+      {42, kBytes, 300, 75097680091.858, 150048828125.0, 0, 0},
+      {43, kBytes, 124, 112573254108.429, 150048828125.0, 0, 1},
+  });
+}
+
+TEST_F(DcqcnByteCounterTest, OneSendOfTwoResetsRaisesTwiceUpToTheLineRate) {
+  makeController(/*byteCntEnable=*/true);
+
+  // A cut with both counts at 0 keeps the target at the line rate and the
+  // tick at 300 us is FR, so the send is a capped AI, then a capped HAI.
+  cc_->onCongestionSignal();
+  simCtx_.schedule(Time::fromUs(301), [this] {
+    ASSERT_EQ(cc_->adjustQuota(2048), 2048);
+    cc_->onBytesSent(/*dataBytes=*/2048);
+  });
+  scheduler_.run(Time::fromUs(302));
+
+  EXPECT_EQ(cc_->numByteRateIncreaseEvents(), 2);
+  EXPECT_EQ(cc_->rpStage(), RpStageType::HYPER_INCREASE);
+  EXPECT_EQ(cc_->targetRate(), DataRate("200Gbps"));
+  EXPECT_NEAR(cc_->currentRate().getBps(), 187512207031.25, kRateToleranceBps);
+}
+
+TEST_F(DcqcnByteCounterTest, WithoutByteCntEnableBytesRaiseNothing) {
+  makeController(/*byteCntEnable=*/false);
+  cc_->onCongestionSignal();
+  const DataRate cutRate = cc_->currentRate();
+  scheduler_.run(Time::fromUs(20));
+  ASSERT_EQ(cc_->adjustQuota(4096), 4096);
+
+  cc_->onBytesSent(/*dataBytes=*/4096);
+
+  EXPECT_EQ(cc_->currentRate(), cutRate);
+  EXPECT_EQ(cc_->numByteRateIncreaseEvents(), 0);
+}
+
+TEST(DcqcnConstructionTest, ByteResetBelowOneUnitIsRejected) {
+  packsim::thrift::DcqcnConfig cfg;
+  cfg.byteCntEnable() = true;
+  cfg.rpByteReset() = 0;
+
+  EXPECT_THAT(
+      [&cfg] {
+        DcqcnCongestionControl::validateConfig(cfg, DataRate("200Gbps"));
+      },
+      ThrowsMessage<std::invalid_argument>(
+          HasSubstr("DcqcnConfig.rpByteReset 0 must be at least 1")));
+}
+
+TEST(DcqcnConstructionTest, NegativeHaiRateIsRejected) {
+  packsim::thrift::DcqcnConfig cfg;
+  cfg.byteCntEnable() = true;
+  cfg.rpHaiRate() = -1;
+
+  EXPECT_THAT(
+      [&cfg] {
+        DcqcnCongestionControl::validateConfig(cfg, DataRate("200Gbps"));
+      },
+      ThrowsMessage<std::invalid_argument>(
+          HasSubstr("DcqcnConfig.rpHaiRate -1 Mbps must be at least 0")));
+}
 
 } // namespace packsim

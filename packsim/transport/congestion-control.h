@@ -195,17 +195,20 @@ class CongestionControl {
 };
 
 // Rate-increase stage of the DCQCN reaction point. Fast recovery converges the
-// current rate back toward the target; active increase then probes for more.
+// current rate back toward the target; active increase then probes for more,
+// and hyper increase, reached only with the byte counter on, probes faster.
 enum class RpStageType : uint8_t {
   FAST_RECOVERY = 0,
   AI = 1,
+  HYPER_INCREASE = 2,
 };
 
 /**
  * DCQCN congestion control for RoCE sockets.
  *
  * Owns the whole reaction-point algorithm: the alpha and rate-increase timers,
- * the fast-recovery/active-increase stage machine, and the token bucket that
+ * the optional byte counter, the fast-recovery / active-increase /
+ * hyper-increase stage machine, and the token bucket that
  * paces sends at the current rate. The owning socket gates every send on
  * adjustQuota() and feeds back congestion through onCongestionSignal() (a CNP
  * arrived at the sender) and onPacketReceived() (an ECN-CE mark to reflect).
@@ -264,8 +267,10 @@ class DcqcnCongestionControl final : public CongestionControl {
    *        NaN) or above `nicSpeed`, if `rpTimerReset` is outside
    *        [1, `Duration::getUsUpperBound()`) us, if `dcqcnEnable` is set
    *        and `rpDceTcpRtt` is outside that range, if `rpGd` is not 10 or
-   *        11, if `rpInitialAlpha` is outside [0, 1024], or if `rpMinDecFac`
-   *        is outside [0, 100].
+   *        11, if `rpInitialAlpha` is outside [0, 1024], if `rpMinDecFac`
+   *        is outside [0, 100], or if `byteCntEnable` is set and
+   *        `rpByteReset` is outside [1, 2^32) or `rpHaiRate` is outside
+   *        [0, `nicSpeed`].
    */
   static void validateConfig(
       const packsim::thrift::DcqcnConfig& cfg,
@@ -281,9 +286,10 @@ class DcqcnCongestionControl final : public CongestionControl {
   size_t adjustQuota(size_t requestedQuota) const override;
 
   /**
-   * Consume tokens after sending bytes.
+   * Consume tokens after sending bytes and, with the byte counter on, raise
+   * the rate once per rpByteReset x 64 payload bytes.
    *
-   * @param dataBytes  The number of data bytes that were sent.
+   * @param dataBytes  The number of payload bytes that were sent.
    */
   void onBytesSent(uint32_t dataBytes) override;
 
@@ -325,6 +331,10 @@ class DcqcnCongestionControl final : public CongestionControl {
   uint32_t numRateIncreaseEvents() const noexcept {
     return numTimeBasedRateIncrEvents_;
   }
+  // Byte-counter events since the last CNP reset the counter.
+  uint32_t numByteRateIncreaseEvents() const noexcept {
+    return numByteBasedRateIncrEvents_;
+  }
   // Rate currently programmed into the pacing token bucket. Tracks
   // currentRate() except while a stage transition is mid-flight.
   DataRate rateLimit() const {
@@ -343,6 +353,12 @@ class DcqcnCongestionControl final : public CongestionControl {
   void rateIncreaseTimer();
   void fastRecoveryTime();
   void activeIncreaseTime();
+  // With the byte counter on, a timer tick or a byte-counter event: count it
+  // and raise the rate in the stage the counts held before it (a modelling
+  // choice for DOCA's "begins after"; the DCQCN paper counts first).
+  void increaseRate(bool isTimerEvent);
+  // The stage the next rate increase runs in, from the two counters.
+  RpStageType stageFromCounters() const noexcept;
   // Non-virtual so the destructor can reuse it.
   void cancelRateTimers();
   // Start the alpha timer: its first tick is one alpha period from now.
@@ -389,6 +405,9 @@ class DcqcnCongestionControl final : public CongestionControl {
   // restarted by every rate cut, stopped by cancelRateTimers().
   std::optional<Ticker> rateIncreaseTicker_;
   uint32_t numTimeBasedRateIncrEvents_{0};
+  uint32_t numByteBasedRateIncrEvents_{0};
+  // Payload bytes sent since the last byte-counter event or rate cut.
+  uint64_t bytesSinceByteCounterEvent_{0};
   RpStageType rpStage_{RpStageType::FAST_RECOVERY};
   bool gotCnpDuringAlphaInterval_{false};
 
@@ -407,6 +426,12 @@ class DcqcnCongestionControl final : public CongestionControl {
   DataRate minRate_;
   // rpAiRate in bps
   DataRate rateAddIncrease_;
+  // rpHaiRate in bps; set only with byteCntEnable
+  DataRate rateHyperIncrease_;
+  // byteCntEnable
+  bool byteCounterEnabled_;
+  // rpByteReset x 64; 0 without byteCntEnable
+  uint64_t byteCounterResetBytes_{0};
   // rpThreshold
   uint32_t rpThreshold_;
   // rpClampTgtRate

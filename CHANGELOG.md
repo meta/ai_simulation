@@ -34,6 +34,10 @@ on `main` has the detail.
   a `rpRateReduceMonitorPeriod` window that saw a CNP ends, once per window
   while CNPs keep arriving, instead of at the first CNP. False, the default,
   keeps the cut at the first CNP.
+- DCQCN reads `DcqcnConfig.byteCntEnable`: true raises the rate after every
+  `rpByteReset` x 64 payload bytes sent as well as on the rate-increase timer,
+  and adds hyper increase (`rpHaiRate`) once both counts since the last rate
+  cut reach `rpThreshold`. The default, false, keeps the timer alone.
 - `RoceV2TransportConfig.maxUnackedPktsPerQp`: the most data packets a RoCEv2
   queue pair keeps unacknowledged. Beyond it, new data waits for a coalesced
   ACK (`NicConfig.ackCoalescingFactor`, which a limit needs, at most the limit)

@@ -62,14 +62,17 @@ struct DcqcnConfig {
   10: bool rpClampTgtRateAti = true;
   // in us
   11: double rpTimerReset = 300;
-  // In units of 64 bytes. Not read by the simulator.
+  // In units of 64 bytes, e.g. 32767 (about 2 MiB). With byteCntEnable, each
+  // rpByteReset x 64 payload bytes a QP first sends (no headers and no
+  // retransmissions) is one byte-counter event; then in [1, 2^32), truncated.
   12: double rpByteReset = 32767;
   // valid values 1 to 31
   13: uint32 rpThreshold = 1;
   // In Mbps. Active increase raises the target rate by this much per timer
-  // period, up to the NIC speed.
+  // period or byte-counter event (byteCntEnable), up to the NIC speed.
   14: double rpAiRate = 1;
-  // In Mbps. Not read by the simulator.
+  // In Mbps, read only with byteCntEnable, from 0 up to the NIC speed: the
+  // hyper increase of the target rate per event (see byteCntEnable).
   15: double rpHaiRate = 50;
 
   //other related
@@ -82,7 +85,13 @@ struct DcqcnConfig {
   // starts: the rate-increase timer starts at the QP's first rate cut, and the
   // alpha-update timer never runs, so alpha keeps its initial value.
   16: bool dcqcnEnable = false;
-  // Not read by the simulator.
+  // True adds the byte counter (rpByteReset) to the rate-increase timer: each
+  // timer tick or byte-counter event averages the current rate with the
+  // target, after first raising the target by rpAiRate when one of the two
+  // counts since the last rate cut has reached rpThreshold, or by rpHaiRate
+  // when both have. A rate cut clears both counts and the bytes counted so
+  // far, and sets the target to the current rate when either count was not 0.
+  // False keeps the timer as the only rate-increase event.
   17: bool byteCntEnable = false;
   // Burst size in Bytes
   20: uint32 rateLimiterBucketSize = 65536;
