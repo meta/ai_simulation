@@ -261,6 +261,10 @@ struct Simulation {
   // transport completed messages in error, when workload ranks did not
   // complete, or when bytes are missing or extra.
   130: bool allowIncompleteWorkloads = false;
+  // False to leave each `WorkloadResult.workCfg` default-constructed instead
+  // of copying its `newWorkloadSchedule` entry, to reduce result size. The
+  // schedule is still in the result when `includeConfigInResults` is true.
+  134: bool includeWorkloadConfigsInResults = true;
 
   // @oss-disable
   // @oss-disable

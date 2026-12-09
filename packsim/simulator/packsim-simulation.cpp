@@ -1088,9 +1088,13 @@ void PackSimSimulation::getWorkloadResults(
     wkldResult.messagesCompletedInError() = messagesCompletedInError;
   }
 
+  const bool includeWorkloadConfigs =
+      *simCfg_->includeWorkloadConfigsInResults();
   for (const auto& workCfg : *simCfg_->newWorkloadSchedule()->workloads()) {
     auto [it, inserted] = workloads.try_emplace(*workCfg.name());
-    it->second.workCfg() = workCfg;
+    if (includeWorkloadConfigs) {
+      it->second.workCfg() = workCfg;
+    }
     if (inserted) {
       it->second.name() = *workCfg.name();
       it->second.inputName() = *workCfg.name();
@@ -1100,9 +1104,11 @@ void PackSimSimulation::getWorkloadResults(
   }
 
   // Use results from first iteration to populate configs for other iterations.
-  for (auto& [_, wkldResult] : workloads) {
-    if (*wkldResult.iteration() > 1) {
-      wkldResult.workCfg() = *workloads.at(*wkldResult.inputName()).workCfg();
+  if (includeWorkloadConfigs) {
+    for (auto& [_, wkldResult] : workloads) {
+      if (*wkldResult.iteration() > 1) {
+        wkldResult.workCfg() = *workloads.at(*wkldResult.inputName()).workCfg();
+      }
     }
   }
 

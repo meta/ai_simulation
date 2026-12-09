@@ -89,13 +89,17 @@ struct PerMessageResult {
 struct WorkloadResult {
   1: string name = "";
   3: uint32 workloadId = 0;
+  // A copy of the workload's `Simulation.newWorkloadSchedule` entry;
+  // default-constructed when `Simulation.includeWorkloadConfigsInResults` is
+  // false.
   4: workload.Workload workCfg;
   10: uint64 startTimeNs = 0;
   11: uint64 endTimeNs = 0;
   12: uint64 runTimeNs = 0;
   13: map<uint32, PerRankWorkloadResult> perRank;
   // Not populated by the simulator: always empty. Each rank's device id is in
-  // `workCfg.rankToId`.
+  // `workCfg.rankToId`; when `workCfg` is empty, in the workload's
+  // `config.newWorkloadSchedule` entry, if `includeConfigInResults` embedded it.
   20: RankToHostMap rankToHost;
   // A workload type's own result, if it reports one; otherwise `defaultRes`.
   24: WorkloadSpecificResult specificResult = {"defaultRes": DefaultRes{}};

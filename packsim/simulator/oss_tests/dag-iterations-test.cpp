@@ -55,7 +55,9 @@ packsim::workload::thrift::WorkloadDag makeDag(
 
 // Runs both incasts as one DAG, the second after the first, with per-message
 // tracking on, repeating the DAG at least `minIterations` times.
-packsim::thrift::SimulationResult runIncastDag(const uint32_t minIterations) {
+packsim::thrift::SimulationResult runIncastDag(
+    const uint32_t minIterations,
+    const bool includeWorkloadConfigs = true) {
   auto simCfg = buildTwoIncastSim();
   auto& schedule = *simCfg.newWorkloadSchedule();
   auto& workloads = *schedule.workloads();
@@ -66,6 +68,7 @@ packsim::thrift::SimulationResult runIncastDag(const uint32_t minIterations) {
       {{"TestWorkload_0", {}}, {"TestWorkload_1", {"TestWorkload_0"}}}));
   schedule.minIterationsPerDag() = minIterations;
   simCfg.networkLevelFeatureConfig().ensure().enablePerMessageTracking() = true;
+  simCfg.includeWorkloadConfigsInResults() = includeWorkloadConfigs;
 
   PackSimSimulation sim(&simCfg);
   sim.run();
@@ -116,6 +119,35 @@ TEST(DagIterationsTest, MinIterationsPerDagRunsEveryIterationOfTheDag) {
       *workloads.at("TestWorkload_1").endTimeNs())
       << "the second iteration starts only after the whole DAG finished its "
          "first";
+}
+
+TEST(DagIterationsTest, EveryIterationResultCarriesItsInputWorkloadConfig) {
+  const auto result = runIncastDag(/* minIterations= */ 2);
+
+  const std::map<std::string, std::string> expectedConfigNames{
+      {"TestWorkload_0", "TestWorkload_0"},
+      {"TestWorkload_1", "TestWorkload_1"},
+      {"TestWorkload_0_ITER_2", "TestWorkload_0"},
+      {"TestWorkload_1_ITER_2", "TestWorkload_1"},
+  };
+  std::map<std::string, std::string> configNames;
+  for (const auto& [name, workload] : *result.workloads()) {
+    configNames.emplace(name, *workload.workCfg()->name());
+  }
+  EXPECT_EQ(configNames, expectedConfigNames);
+}
+
+TEST(DagIterationsTest, OmittedWorkloadConfigsKeepEveryWorkloadResult) {
+  const auto result = runIncastDag(
+      /* minIterations= */ 2, /* includeWorkloadConfigs= */ false);
+
+  const auto& workloads = *result.workloads();
+  ASSERT_EQ(workloads.size(), 4u);
+  for (const auto& [name, workload] : workloads) {
+    EXPECT_EQ(*workload.workCfg(), packsim::workload::thrift::Workload{})
+        << name << " still carries its workload config";
+    EXPECT_EQ(workload.perRank()->size(), kRanksPerIncast) << name;
+  }
 }
 
 TEST(DagIterationsTest, PerMessageTrackingMatchesEveryReceiveInEveryIteration) {

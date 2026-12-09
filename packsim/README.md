@@ -94,9 +94,12 @@ The omissions are deliberate, not accidental:
   `SimulationResult.requestStats` and `Switch.egressQueues`
   (`if/results.thrift`, `if/switches.thrift`) stay empty or zero on every run,
   and `WorkloadResult.specificResult` is always `defaultRes`. Each rank's
-  device id is in `WorkloadResult.workCfg.rankToId`, a batch is reported only
-  as a whole, under its own name, and when `SwitchConfig.useEgress` is set
-  `Switch.egressBuffers` holds the egress buffers' queues.
+  device id is in `WorkloadResult.workCfg.rankToId` (when
+  `Simulation.includeWorkloadConfigsInResults` is false, which leaves `workCfg`
+  empty, in `SimulationResult.config.newWorkloadSchedule`, provided
+  `includeConfigInResults` is true), a batch is reported only as a whole, under
+  its own name, and when `SwitchConfig.useEgress` is set `Switch.egressBuffers`
+  holds the egress buffers' queues.
 - **No Python layer.** Result analysis, notebooks and the plotting library are
   not included; the one Python file, `examples/make_example_config.py`, writes
   the example config. Results written in Thrift's Compact (`.cf`) or Binary

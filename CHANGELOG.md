@@ -82,6 +82,10 @@ on `main` has the detail.
   algorithm has. Ranks in symmetric positions share one program through peers
   written relative to the rank. Each rank pair gets one queue pair for every
   channel up to the highest its operations use.
+- `Simulation.includeWorkloadConfigsInResults` in `packsim/if/config.thrift`:
+  set it false to leave each `WorkloadResult.workCfg` empty instead of a copy
+  of its `newWorkloadSchedule` entry, which the result already holds when
+  `includeConfigInResults` is true. Unset, nothing changes.
 - `NicConfig.writeLatencyNs` in `packsim/if/nic_config.thrift`: the fixed
   latency of a NIC writing a received payload into its memory, for a transport
   that holds each received packet until its payload is written. Unset, nothing
