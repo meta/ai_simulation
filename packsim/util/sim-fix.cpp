@@ -37,6 +37,7 @@
 #include "packsim/workloads/builder.h"
 #include "packsim/workloads/dataflow.h"
 
+using packsim::workload::thrift::AllReduceAlgorithm;
 using packsim::workload::thrift::Workload;
 using packsim::workload::thrift::WorkloadSpecificConfig;
 
@@ -1012,15 +1013,87 @@ void fixChannelNics(std::vector<Workload>& workloads) {
 }
 
 /**
- * Whether `w` has a queue pair on a NIC pair other than (0, 0).
+ * Whether `w` sends nothing over the network between ranks of one NV domain
+ * (see Workload.rankToNvDomain): AllToAll, and collectives whose algorithm is
+ * RING.
+ *
+ * @param w  The workload.
+ *
+ * @return   True if `w` is an AllToAll, or an AllReduce, AllGather or
+ *           ReduceScatter with algorithm RING.
+ */
+bool skipsNvDomainPeers(const Workload& w) {
+  const auto& config = *w.config();
+  const auto type = config.getType();
+  if (type == WorkloadSpecificConfig::Type::allToAll) {
+    return true;
+  }
+  if (type == WorkloadSpecificConfig::Type::allReduce) {
+    return *config.allReduce()->algorithm() == AllReduceAlgorithm::RING;
+  }
+  if (type == WorkloadSpecificConfig::Type::allGather) {
+    return *config.allGather()->algorithm() == AllReduceAlgorithm::RING;
+  }
+  if (type == WorkloadSpecificConfig::Type::reduceScatter) {
+    return *config.reduceScatter()->algorithm() == AllReduceAlgorithm::RING;
+  }
+  return false;
+}
+
+/**
+ * Whether the queue pairs between the ranks of `rankPair` carry data over the
+ * network: not when `w` skips the peers in a rank's own NV domain and the two
+ * ranks share one.
+ *
+ * @param w         The workload.
+ * @param rankPair  A rank pair of the workload.
+ *
+ * @return          False if `w` skips the peers in a rank's own NV domain (see
+ *                  skipsNvDomainPeers) and both ranks are in one NV domain,
+ *                  true otherwise.
+ */
+bool isNetworkRankPair(
+    const Workload& w,
+    const packsim::thrift::RankPair& rankPair) {
+  if (!w.rankToNvDomain().has_value() || !skipsNvDomainPeers(w)) {
+    return true;
+  }
+  const auto& nvDomains = *w.rankToNvDomain();
+  const auto srcIt = nvDomains.find(*rankPair.srcRank());
+  const auto dstIt = nvDomains.find(*rankPair.dstRank());
+  return srcIt == nvDomains.end() || dstIt == nvDomains.end() ||
+      srcIt->second != dstIt->second;
+}
+
+/**
+ * Whether `w` has a queue pair whose data crosses the network.
  *
  * @param w  The workload, after buildNicQPNMap.
  *
- * @return   True if a rank pair has a queue pair on a NIC pair other than
+ * @return   True if a rank pair in nicQpnPairMap crosses the network (see
+ *           isNetworkRankPair).
+ */
+bool hasNetworkQps(const Workload& w) {
+  return std::ranges::any_of(*w.nicQpnPairMap(), [&w](const auto& entry) {
+    return isNetworkRankPair(w, entry.first);
+  });
+}
+
+/**
+ * Whether `w` has a queue pair whose data crosses the network on a NIC pair
+ * other than (0, 0).
+ *
+ * @param w  The workload, after buildNicQPNMap.
+ *
+ * @return   True if a rank pair that crosses the network (see
+ *           isNetworkRankPair) has a queue pair on a NIC pair other than
  *           (0, 0) in nicQpnPairMap.
  */
 bool hasQpsOffFirstNics(const Workload& w) {
   for (const auto& [rankPair, qpnsByNicPair] : *w.nicQpnPairMap()) {
+    if (!isNetworkRankPair(w, rankPair)) {
+      continue;
+    }
     for (const auto& [nicPair, qpnPairs] : qpnsByNicPair) {
       if (*nicPair.srcNicIdx() != 0 || *nicPair.dstNicIdx() != 0) {
         return true;
@@ -1032,12 +1105,12 @@ bool hasQpsOffFirstNics(const Workload& w) {
 
 /**
  * Warn about each workload whose ranks have several NIC addresses in
- * rankToIdList but that sends on NIC 0 alone: it has queue pairs, all of them
- * on NIC pair (0, 0) in nicQpnPairMap, and no channelSettings. A RING
- * collective with nicSelectionMode ALL_AVAILABLE_NICS is no exception: it
- * takes its NIC paths from nicQpnPairMap too. Such a workload may mean to use
- * NIC 0 alone, so it is not rejected. A workload that sets rankToNvDomain is
- * not checked.
+ * rankToIdList but that sends on NIC 0 alone: it has queue pairs whose data
+ * crosses the network (see hasNetworkQps), all of them on NIC pair (0, 0) in
+ * nicQpnPairMap, and no channelSettings. A RING collective with
+ * nicSelectionMode ALL_AVAILABLE_NICS is no exception: it takes its NIC paths
+ * from nicQpnPairMap too. Such a workload may mean to use NIC 0 alone, so it
+ * is not rejected.
  *
  * @param workloads  The workloads, after buildNicQPNMap and fixRankToIdList.
  */
@@ -1047,16 +1120,15 @@ void warnOfWorkloadsOnFirstNicAlone(const std::vector<Workload>& workloads) {
     for (const auto& [rank, nicIds] : *w.rankToIdList()) {
       maxNumNics = std::max(maxNumNics, nicIds.size());
     }
-    if (maxNumNics < 2 || w.nicQpnPairMap()->empty() ||
-        w.channelSettings().has_value() || w.rankToNvDomain().has_value() ||
-        hasQpsOffFirstNics(w)) {
+    if (maxNumNics < 2 || !hasNetworkQps(w) ||
+        w.channelSettings().has_value() || hasQpsOffFirstNics(w)) {
       continue;
     }
     XLOGF(
         WARN,
         "Workload {}: its ranks have up to {} NIC addresses in rankToIdList, "
-        "but it sends on NIC 0 alone: all its queue pairs are on NIC pair "
-        "(0, 0) and it has no channelSettings",
+        "but it sends on NIC 0 alone: all its queue pairs that cross the "
+        "network are on NIC pair (0, 0) and it has no channelSettings",
         *w.name(),
         maxNumNics);
   }

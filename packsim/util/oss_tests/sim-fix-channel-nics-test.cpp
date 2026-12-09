@@ -596,8 +596,9 @@ TEST_F(FixupSimCfgNicZeroWarningTest, WarnsOfAMultiNicWorkloadOnNicZeroAlone) {
       getNicZeroWarnings(),
       ElementsAre(
           "Workload a2a: its ranks have up to 2 NIC addresses in "
-          "rankToIdList, but it sends on NIC 0 alone: all its queue pairs are "
-          "on NIC pair (0, 0) and it has no channelSettings"));
+          "rankToIdList, but it sends on NIC 0 alone: all its queue pairs "
+          "that cross the network are on NIC pair (0, 0) and it has no "
+          "channelSettings"));
 }
 
 TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfAChannelWorkload) {
@@ -668,9 +669,7 @@ TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfAWorkloadWithoutQueuePairs) {
   EXPECT_THAT(getNicZeroWarnings(), IsEmpty());
 }
 
-// A workload that sets rankToNvDomain is not checked: here an AllToAll whose
-// two ranks share an NV domain, so they send nothing to each other over the
-// network.
+// An AllToAll sends nothing over the network between ranks of one NV domain.
 TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfAWorkloadWithinOneNvDomain) {
   auto simCfg =
       makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/std::nullopt);
@@ -680,6 +679,137 @@ TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfAWorkloadWithinOneNvDomain) {
   fixupSimCfg(simCfg, random);
 
   EXPECT_THAT(getNicZeroWarnings(), IsEmpty());
+}
+
+// A RING AllReduce sends nothing over the network between ranks of one NV
+// domain.
+TEST_F(
+    FixupSimCfgNicZeroWarningTest,
+    DoesNotWarnOfARingAllReduceWithinOneNvDomain) {
+  auto simCfg =
+      makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/std::nullopt);
+  auto& wkld = getOnlyWorkload(simCfg);
+  auto& allReduce = wkld.config()->allReduce().ensure();
+  allReduce.sizeBytes() = 1000000;
+  allReduce.numRails() = 1;
+  allReduce.algorithm() = packsim::workload::thrift::AllReduceAlgorithm::RING;
+  wkld.rankToNvDomain() = {{0, 0}, {1, 0}};
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getNicZeroWarnings(), IsEmpty());
+}
+
+// A RING ReduceScatter sends nothing over the network between ranks of one NV
+// domain.
+TEST_F(
+    FixupSimCfgNicZeroWarningTest,
+    DoesNotWarnOfARingReduceScatterWithinOneNvDomain) {
+  auto simCfg =
+      makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/std::nullopt);
+  auto& wkld = getOnlyWorkload(simCfg);
+  auto& reduceScatter = wkld.config()->reduceScatter().ensure();
+  reduceScatter.sizeBytes() = 1000000;
+  reduceScatter.numRails() = 1;
+  reduceScatter.algorithm() =
+      packsim::workload::thrift::AllReduceAlgorithm::RING;
+  wkld.rankToNvDomain() = {{0, 0}, {1, 0}};
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getNicZeroWarnings(), IsEmpty());
+}
+
+// An incast sends to the peers in its own NV domain as well.
+TEST_F(FixupSimCfgNicZeroWarningTest, WarnsOfAnIncastWithinOneNvDomain) {
+  auto simCfg =
+      makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/std::nullopt);
+  auto& wkld = getOnlyWorkload(simCfg);
+  wkld.name() = "incast";
+  wkld.config()->incast().ensure();
+  wkld.rankToNvDomain() = {{0, 0}, {1, 0}};
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(
+      getNicZeroWarnings(),
+      ElementsAre(HasSubstr(
+          "Workload incast: its ranks have up to 2 NIC addresses in "
+          "rankToIdList, but it sends on NIC 0 alone")));
+}
+
+// Each rail's two ranks share an NV domain, so no rail sends anything over the
+// network.
+TEST_F(
+    FixupSimCfgNicZeroWarningTest,
+    DoesNotWarnOfARingWithinOneNvDomainPerRail) {
+  auto simCfg = SimFixTestFixture::makeTwoRailAllGatherSimCfg({});
+  auto& wkld = getOnlyWorkload(simCfg);
+  wkld.config()->allGather()->nicSelectionMode() =
+      packsim::workload::thrift::RingNicSelectionMode::ALL_AVAILABLE_NICS;
+  wkld.rankToNvDomain() = {{0, 0}, {2, 0}, {1, 1}, {3, 1}};
+  setNumNics(wkld, /*numNics=*/2);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getNicZeroWarnings(), IsEmpty());
+}
+
+// A recursive AllGather sends to the peers in its own NV domain as well.
+TEST_F(
+    FixupSimCfgNicZeroWarningTest,
+    WarnsOfARecursiveAllGatherWithinOneNvDomainPerRail) {
+  auto simCfg = SimFixTestFixture::makeTwoRailAllGatherSimCfg({});
+  auto& wkld = getOnlyWorkload(simCfg);
+  wkld.config()->allGather()->algorithm() =
+      packsim::workload::thrift::AllReduceAlgorithm::RECURSIVE_MSG_OPT;
+  wkld.rankToNvDomain() = {{0, 0}, {2, 0}, {1, 1}, {3, 1}};
+  setNumNics(wkld, /*numNics=*/2);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(
+      getNicZeroWarnings(),
+      ElementsAre(
+          HasSubstr("Workload ag-rail0: "), HasSubstr("Workload ag-rail1: ")));
+}
+
+// Only the pair inside NV domain 0 is off NIC pair (0, 0); the pairs with rank
+// 2, which cross the network, are all on it.
+TEST_F(
+    FixupSimCfgNicZeroWarningTest,
+    WarnsWhenOnlyAPairInsideAnNvDomainLeavesNicZero) {
+  auto simCfg =
+      makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/std::nullopt);
+  auto& wkld = getOnlyWorkload(simCfg);
+  wkld.numEndpoints() = 3;
+  (*wkld.rankToId())[2] = {2};
+  setNumNics(wkld, /*numNics=*/2);
+  wkld.rankToNvDomain() = {{0, 0}, {1, 0}, {2, 1}};
+  auto& qpTemplates = *wkld.qpTemplates();
+  qpTemplates.emplace_back(
+      SimFixTestFixture::createQpTemplate(0, 1, 1, 1, {0}, {0}));
+  qpTemplates.emplace_back(
+      SimFixTestFixture::createQpTemplate(1, 0, 1, 1, {0}, {0}));
+  for (const uint32_t rank : {0U, 1U}) {
+    qpTemplates.emplace_back(
+        SimFixTestFixture::createQpTemplate(rank, 2, 0, 0, {0}, {0}));
+    qpTemplates.emplace_back(
+        SimFixTestFixture::createQpTemplate(2, rank, 0, 0, {0}, {0}));
+  }
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(
+      getNicZeroWarnings(),
+      ElementsAre(
+          HasSubstr("Workload a2a: its ranks have up to 2 NIC addresses")));
 }
 
 } // namespace packsim
