@@ -20,6 +20,7 @@
 #include "packsim/transport/error-recovery.h"
 #include "packsim/transport/roce-base.h"
 
+using ::testing::AllOf;
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
 
@@ -513,9 +514,33 @@ TEST_F(ErrorRecoveryAdpHooksTest, ExactAckOnEmptySentMsgsThrows) {
 
   EXPECT_THAT(
       [&]() { socketRef.onPacketRcvd(makeAckPacket(/*seqNum=*/0, /*psn=*/1)); },
-      ThrowsMessage<std::runtime_error>(
-          HasSubstr("Received ACK with no outstanding sent messages")));
+      ThrowsMessage<std::runtime_error>(AllOf(
+          HasSubstr(
+              "Received ACK with no outstanding sent messages: ACK of "
+              "sequence number 0 on node "),
+          HasSubstr(" QPN 0 to "),
+          HasSubstr("workload none"))));
   EXPECT_TRUE(ackedSequenceNums_.empty());
+}
+
+TEST_F(
+    ErrorRecoveryAdpHooksTest,
+    DataWithoutReceiveOrRecoveryThrowsNamingTheQp) {
+  auto socket = makeSocket(/*factory=*/nullptr);
+  ASSERT_NE(socket, nullptr) << "makeSocket returned null";
+  // @lint-ignore NULLSAFECLANG nullable-dereference -- ASSERT_NE is fatal.
+  RoceSocketBase& socketRef = *socket;
+  auto pkt = createPacket<PacketType::ROCE>(64);
+  pkt.as<RocePacket>()->setOpcode(/*isFirstPkt=*/true, /*isLastPkt=*/true);
+
+  EXPECT_THAT(
+      [&]() { socketRef.onPacketRcvd(pkt); },
+      ThrowsMessage<std::runtime_error>(AllOf(
+          HasSubstr(
+              "Send RNR not implemented without error recovery: PSN 0 "
+              "arrived with no receive posted for it, on node "),
+          HasSubstr(" QPN 0 to "),
+          HasSubstr("workload none"))));
 }
 
 TEST_F(ErrorRecoveryAdpHooksTest, ExactAckWithMismatchedFifoSequenceThrows) {

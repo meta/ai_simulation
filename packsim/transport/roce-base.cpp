@@ -329,6 +329,20 @@ std::optional<uint32_t> resolveAckCoalescingFactor(
   return static_cast<uint32_t>(factor);
 }
 
+// `socket`'s QP and workload, for an error message, e.g. "node 1:0:1:1:: QPN 7
+// to 1:0:1:2:: QPN 8, workload A2A_0". A QP that a packet opened, because no
+// workload had one with its QPN, has no workload.
+std::string describeQp(const Socket& socket) {
+  const auto* const workload = socket.getWorkload();
+  return fmt::format(
+      "node {} QPN {} to {} QPN {}, workload {}",
+      socket.getSrcId().toString(),
+      socket.getLocalQPN(),
+      socket.getDstId().toString(),
+      socket.getRemoteQPN(),
+      workload != nullptr ? workload->name()->c_str() : "none");
+}
+
 } // namespace
 
 RoceTransportConfig RoceTransportConfig::fromThrift(
@@ -1162,7 +1176,12 @@ void RoceSocketBase::sendRnr(const uint32_t psn) {
     errorRecovery_->onSendRnrRequested(psn);
     return;
   }
-  throw std::runtime_error("Send RNR not implemented without error recovery");
+  throw std::runtime_error(
+      fmt::format(
+          "Send RNR not implemented without error recovery: PSN {} arrived "
+          "with no receive posted for it, on {}",
+          psn,
+          describeQp(*this)));
 }
 
 void RoceSocketBase::emitNackPacket(
@@ -1319,7 +1338,12 @@ void RoceSocketBase::cancelTimersIfComplete() {
 
 Message* RoceSocketBase::removeSentMessage(const uint32_t seqNum) {
   if (sentMsgs_.empty()) {
-    throw std::runtime_error("Received ACK with no outstanding sent messages");
+    throw std::runtime_error(
+        fmt::format(
+            "Received ACK with no outstanding sent messages: ACK of sequence "
+            "number {} on {}",
+            seqNum,
+            describeQp(*this)));
   }
   if (!outOfOrderPktSupport_) {
     if (sentMsgs_.front()->sequenceNumber != seqNum) {
