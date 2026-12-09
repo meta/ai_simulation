@@ -103,8 +103,10 @@ on `main` has the detail.
   entries of each rail, renumbered, and rejects one between ranks of two rails.
 - A warning when a workload's ranks have several NIC addresses in
   `rankToIdList` but it sends on NIC 0 alone: no `channelSettings`, and every
-  queue pair that crosses the network on NIC pair (0, 0). The simulation still
-  runs.
+  queue pair that crosses the network on NIC pair (0, 0); and one when a
+  channel workload's ranks are on nodes with several NIC endpoints but have one
+  NIC address each in `rankToIdList`, which leaves their channels on NIC 0. The
+  simulation still runs.
 - The `--packsim_profile` flags of the `packsim` binary, which write into
   `Simulation.profiler`: with the profiler on, the run writes a Kineto-format
   Chrome JSON trace (gzip by default) next to the result file, also when the

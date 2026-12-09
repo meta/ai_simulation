@@ -26,6 +26,7 @@
 
 #include "packsim/if/gen-cpp2/config_types.h"
 #include "packsim/if/gen-cpp2/qp_pair_config_types.h"
+#include "packsim/if/gen-cpp2/topology_types.h"
 #include "packsim/if/gen-cpp2/workload_types.h"
 #include "packsim/kernel/random.h"
 #include "packsim/util/oss_tests/sim-fix-test-fixture.h"
@@ -90,6 +91,17 @@ packsim::thrift::Simulation makeAllToAllSimCfg(
 packsim::workload::thrift::Workload& getOnlyWorkload(
     packsim::thrift::Simulation& simCfg) {
   return simCfg.newWorkloadSchedule()->workloads()->at(0);
+}
+
+// Put each rank of `simCfg`'s only workload on its own node of the topology,
+// with `numEndpoints` NIC endpoints.
+void addRankNodes(packsim::thrift::Simulation& simCfg, uint32_t numEndpoints) {
+  for (const auto& [rank, nodeId] : *getOnlyWorkload(simCfg).rankToId()) {
+    auto& node =
+        (*simCfg.flex_topology()->nodes())["accel" + std::to_string(rank)];
+    node.id() = nodeId;
+    node.endpointCfgs()->resize(numEndpoints);
+  }
 }
 
 /**
@@ -563,16 +575,26 @@ class FixupSimCfgNicZeroWarningTest : public ::testing::Test {
    * @return  The text of each such warning, oldest first.
    */
   std::vector<std::string> getNicZeroWarnings() const {
-    std::vector<std::string> nicZeroWarnings;
-    for (const auto& warning : collector_->getWarnings()) {
-      if (warning.find("sends on NIC 0 alone") != std::string::npos) {
-        nicZeroWarnings.emplace_back(warning);
-      }
-    }
-    return nicZeroWarnings;
+    return getWarningsWith("sends on NIC 0 alone");
+  }
+
+  // The warnings fixupSimCfg logged about channel ranks with one address.
+  std::vector<std::string> getOneAddressWarnings() const {
+    return getWarningsWith("have one NIC address in rankToIdList");
   }
 
  private:
+  // The collected warnings that contain `text`, oldest first.
+  std::vector<std::string> getWarningsWith(const std::string& text) const {
+    std::vector<std::string> warnings;
+    for (const auto& warning : collector_->getWarnings()) {
+      if (warning.find(text) != std::string::npos) {
+        warnings.emplace_back(warning);
+      }
+    }
+    return warnings;
+  }
+
   // The root log category, whose handlers see every warning.
   static folly::LogCategory& getRootCategory() {
     return *folly::LoggerDB::get().getCategory("");
@@ -810,6 +832,125 @@ TEST_F(
       getNicZeroWarnings(),
       ElementsAre(
           HasSubstr("Workload a2a: its ranks have up to 2 NIC addresses")));
+}
+
+// When a workload has no rankToIdList, fixRankToIdList gives each rank its
+// node's id alone, so on a node with two NIC endpoints its channels use NIC 0
+// alone.
+TEST_F(
+    FixupSimCfgNicZeroWarningTest,
+    WarnsOfChannelRanksWithOneAddressOnNodesWithTwoNics) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/1, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).rankToIdList()->clear();
+  addRankNodes(simCfg, /*numEndpoints=*/2);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(
+      getOneAddressWarnings(),
+      ElementsAre(HasSubstr(
+          "Workload a2a: 2 of its ranks are on nodes with up to 2 NIC "
+          "endpoints but have one NIC address in rankToIdList, so their "
+          "channels use NIC 0 alone")));
+}
+
+// Only a channel workload is checked, and only its ranks on nodes with several
+// endpoints count.
+TEST_F(FixupSimCfgNicZeroWarningTest, CountsOnlyChannelRanksOnMultiNicNodes) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/1, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).rankToIdList()->clear();
+  addRankNodes(simCfg, /*numEndpoints=*/1);
+  (*simCfg.flex_topology()->nodes())["accel0"].endpointCfgs()->resize(4);
+  auto withoutChannels = getOnlyWorkload(simCfg);
+  withoutChannels.name() = "a2a-without-channels";
+  withoutChannels.channelSettings().reset();
+  simCfg.newWorkloadSchedule()->workloads()->emplace_back(
+      std::move(withoutChannels));
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(
+      getOneAddressWarnings(),
+      ElementsAre(HasSubstr(
+          "Workload a2a: 1 of its ranks are on nodes with up to 4 NIC "
+          "endpoints")));
+}
+
+// The simulator places a rank on the node whose id equals its own once both
+// are padded with zero fields.
+TEST_F(FixupSimCfgNicZeroWarningTest, MatchesNodeIdsPaddedWithZeros) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/1, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).rankToIdList()->clear();
+  addRankNodes(simCfg, /*numEndpoints=*/2);
+  for (auto& [name, node] : *simCfg.flex_topology()->nodes()) {
+    node.id()->resize(3);
+  }
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(
+      getOneAddressWarnings(),
+      ElementsAre(HasSubstr("Workload a2a: 2 of its ranks are on nodes")));
+}
+
+TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfAnAddressPerNic) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  addRankNodes(simCfg, /*numEndpoints=*/2);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getOneAddressWarnings(), IsEmpty());
+}
+
+TEST_F(
+    FixupSimCfgNicZeroWarningTest,
+    SkipsChannelRanksOnNodesNotInTheTopology) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/1, /*numQPsPerChannel=*/2);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getOneAddressWarnings(), IsEmpty());
+}
+
+TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfOneAddressOnOneNicNodes) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/1, /*numQPsPerChannel=*/2);
+  addRankNodes(simCfg, /*numEndpoints=*/1);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getOneAddressWarnings(), IsEmpty());
+}
+
+TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfOneAddressWithoutChannels) {
+  auto simCfg =
+      makeAllToAllSimCfg(/*numNics=*/1, /*numQPsPerChannel=*/std::nullopt);
+  getOnlyWorkload(simCfg).rankToIdList()->clear();
+  addRankNodes(simCfg, /*numEndpoints=*/2);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getOneAddressWarnings(), IsEmpty());
+}
+
+TEST_F(
+    FixupSimCfgNicZeroWarningTest,
+    DoesNotWarnOfChannelRanksWithinOneNvDomain) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/1, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).rankToIdList()->clear();
+  getOnlyWorkload(simCfg).rankToNvDomain() = {{0, 0}, {1, 0}};
+  addRankNodes(simCfg, /*numEndpoints=*/2);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getOneAddressWarnings(), IsEmpty());
 }
 
 } // namespace packsim

@@ -29,8 +29,10 @@
 
 #include "packsim/if/gen-cpp2/qp_pair_config_types.h"
 #include "packsim/if/gen-cpp2/topology_constants.h"
+#include "packsim/if/gen-cpp2/topology_types.h"
 #include "packsim/if/gen-cpp2/workload_constants.h"
 #include "packsim/if/gen-cpp2/workload_types.h"
+#include "packsim/kernel/device-id.h"
 // @oss-disable
 // @oss-disable
 // @oss-disable
@@ -1134,6 +1136,65 @@ void warnOfWorkloadsOnFirstNicAlone(const std::vector<Workload>& workloads) {
   }
 }
 
+/**
+ * Warn about each channel workload with ranks on nodes that have several NIC
+ * endpoints but one NIC address each in rankToIdList: their channels then use
+ * M = 1, NIC 0 alone, without an error. rankToIdList needs one address per
+ * endpoint, in endpointCfgs order, for a channel to reach the node's NICs;
+ * when a workload has no rankToIdList, fixRankToIdList gives each rank its
+ * node's id alone. A rank whose node is not in flex_topology, and a workload
+ * whose ranks exchange nothing over the network (see hasNetworkQps), are
+ * skipped.
+ *
+ * @param simCfg  The simulation, after buildNicQPNMap and fixRankToIdList.
+ */
+void warnOfChannelRanksWithOneNicAddress(
+    const packsim::thrift::Simulation& simCfg) {
+  const auto& workloads = *simCfg.newWorkloadSchedule()->workloads();
+  if (std::ranges::none_of(workloads, [](const Workload& w) {
+        return w.channelSettings().has_value();
+      })) {
+    return;
+  }
+  // By FlexDeviceId, which pads an id with zero fields as the simulator does
+  // when it places a rank on its node. A node with one endpoint is left out:
+  // its ranks need only one address.
+  folly::F14FastMap<FlexDeviceId, size_t> numEndpointsByNodeId;
+  for (const auto& [name, node] : *simCfg.flex_topology()->nodes()) {
+    if (node.endpointCfgs()->size() > 1) {
+      numEndpointsByNodeId.emplace(
+          FlexDeviceId(*node.id()), node.endpointCfgs()->size());
+    }
+  }
+  for (const auto& w : workloads) {
+    if (!w.channelSettings().has_value() || !hasNetworkQps(w)) {
+      continue;
+    }
+    size_t numRanks = 0;
+    size_t maxNumEndpoints = 0;
+    for (const auto& [rank, nodeId] : *w.rankToId()) {
+      const auto it = numEndpointsByNodeId.find(FlexDeviceId(nodeId));
+      if (it != numEndpointsByNodeId.end() &&
+          getNumNicAddresses(w, rank) == 1) {
+        ++numRanks;
+        maxNumEndpoints = std::max(maxNumEndpoints, it->second);
+      }
+    }
+    if (numRanks == 0) {
+      continue;
+    }
+    XLOGF(
+        WARN,
+        "Workload {}: {} of its ranks are on nodes with up to {} NIC "
+        "endpoints but have one NIC address in rankToIdList, so their "
+        "channels use NIC 0 alone; give each rank one address per endpoint, "
+        "in endpointCfgs order",
+        *w.name(),
+        numRanks,
+        maxNumEndpoints);
+  }
+}
+
 } // namespace
 
 // Separate function to fix a single workload function so we can call it
@@ -1398,6 +1459,7 @@ void fixupSimCfg(packsim::thrift::Simulation& simCfg, Random& random) {
   fixRankToIdList(simCfg);
   fixChannelNics(*simCfg.newWorkloadSchedule()->workloads());
   warnOfWorkloadsOnFirstNicAlone(*simCfg.newWorkloadSchedule()->workloads());
+  warnOfChannelRanksWithOneNicAddress(simCfg);
   // @oss-disable
       // @oss-disable
   // @oss-disable
