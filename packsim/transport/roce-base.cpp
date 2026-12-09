@@ -1017,6 +1017,22 @@ uint64_t RoceSocketBase::executeRetransmit(const uint64_t quota) {
   return batch.totalBytes;
 }
 
+void RoceSocketBase::onRttProbePacketSent(
+    RoceRttProbePacket& pkt,
+    const std::optional<uint16_t> nicPort) {
+  // Stamped in the packet as its last bit leaves, as a NIC stamps its timestamp
+  // into the packet. The link has just scheduled the packet's arrival at the
+  // next hop, but an event for another context runs in a later PDES frame,
+  // after this event, so no other thread touches the packet while it is
+  // stamped. Only the far end reads the stamps.
+  const Time now = simCtx_->now();
+  pkt.probeSentAt = now;
+  pkt.probeNicPort = nicPort;
+  if (congestionControl_) {
+    congestionControl_->onRttProbeSent(pkt.probeId, now);
+  }
+}
+
 void RoceSocketBase::cancelTimersIfComplete() {
   if (!congestionControl_) {
     return;
@@ -1502,6 +1518,35 @@ bool RoceTransportBase::sendPacketWithCallback(
   return sendPacket(socket, pkt);
 }
 
+bool RoceTransportBase::sendRttProbePacket(
+    RoceSocketBase* socket,
+    const PacketPtr& pkt) {
+  rttProbeTxSockets_[pkt] = socket;
+  if (sendPacket(socket, pkt)) {
+    return true;
+  }
+  // A packet the send function refuses neither leaves nor is dropped.
+  rttProbeTxSockets_.erase(pkt);
+  return false;
+}
+
+bool RoceTransportBase::stampSentRttProbePacket(
+    const PacketPtr& pkt,
+    const std::optional<uint16_t> nicPort) {
+  auto* const probe = pkt.tryAs<RoceRttProbePacket>();
+  if (probe == nullptr) {
+    return false;
+  }
+  const auto it = rttProbeTxSockets_.find(pkt);
+  if (it == rttProbeTxSockets_.end()) {
+    return false;
+  }
+  RoceSocketBase* const socket = it->second;
+  rttProbeTxSockets_.erase(it);
+  socket->onRttProbePacketSent(*probe, nicPort);
+  return true;
+}
+
 bool RoceTransportBase::writePacketToMemory(
     RoceSocketBase* /* socket */,
     const PacketPtr& pkt) {
@@ -1548,12 +1593,19 @@ void RoceTransportBase::countEcnSent(const RocePacket& pkt) {
 
 bool RoceTransportBase::onPacketSent(
     const PacketPtr& pkt,
-    EthernetPort* /* ethPort */) {
+    EthernetPort* ethPort) {
   // Every RoCE packet that left the NIC comes back here, with or without a
   // send callback, carrying any ECN-CE mark the NIC's own egress queue set.
   if (const auto* rocePkt = pkt.tryAs<RocePacket>();
       rocePkt != nullptr && rocePkt->ecn == Ipv6Packet::EcnType::ECN_CE) {
     countEcnSent(*rocePkt);
+  }
+  if (stampSentRttProbePacket(
+          pkt,
+          ethPort == nullptr
+              ? std::nullopt
+              : std::optional<uint16_t>{ethPort->getPortNum()})) {
+    return true;
   }
   const auto it = packetTxCbSocket_.find(pkt);
   if (it != packetTxCbSocket_.end()) {
@@ -1570,6 +1622,11 @@ bool RoceTransportBase::onPacketSent(
 }
 
 void RoceTransportBase::onPacketDropped(const PacketPtr& pkt) {
+  // A probe or echo the NIC drops is only forgotten. Its strategy times the
+  // probe out, as it does one lost on its path.
+  if (rttProbeTxSockets_.erase(pkt) > 0) {
+    return;
+  }
   const auto it = packetTxCbSocket_.find(pkt);
   if (it == packetTxCbSocket_.end()) {
     return;

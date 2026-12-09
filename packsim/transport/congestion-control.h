@@ -103,6 +103,17 @@ class CongestionControl {
    */
   virtual void onPacketReceived(bool /* ecnCe */) {}
 
+  // ---- RTT probes (override only in a delay-based strategy) ----
+  /**
+   * The probe takeRttProbeRequest() asked for has left the NIC. A probe the NIC
+   * drops before it leaves is never reported, so a strategy that waits for it
+   * times its request out. Default: ignore.
+   *
+   * @param probeId  The probe's id.
+   * @param sentAt   When its last bit left the NIC.
+   */
+  virtual void onRttProbeSent(uint32_t /* probeId */, Time /* sentAt */) {}
+
   // ---- Scheduler / lifecycle ----
   /**
    * Whether the socket should skip sending entirely right now — a stronger

@@ -30,6 +30,7 @@
 #include "packsim/kernel/time.h"
 #include "packsim/nic/nic-rx-buffer.h"
 #include "packsim/packet/ptr/PacketPtr.h"
+#include "packsim/packet/roce-rtt-probe.h"
 #include "packsim/packet/roce.h"
 #include "packsim/transport/congestion-control.h"
 #include "packsim/transport/error-recovery.h"
@@ -390,6 +391,18 @@ class RoceSocketBase : public Socket,
   // std::nullopt without a limit.
   std::optional<uint32_t> getWindowRoomPkts() const noexcept;
 
+  /**
+   * Stamp an RTT probe of this socket with the time its last bit leaves the
+   * NIC and the port it leaves on, and tell the congestion control the time.
+   *
+   * @param pkt      The probe.
+   * @param nicPort  The NIC port it left on; empty for a transport driven
+   *                 without ports.
+   */
+  void onRttProbePacketSent(
+      RoceRttProbePacket& pkt,
+      std::optional<uint16_t> nicPort);
+
  protected:
   friend class RoceTransportBase;
 
@@ -566,6 +579,18 @@ class RoceTransportBase : public Transport {
       size_t numPorts) noexcept;
 
   bool sendPacketWithCallback(RoceSocketBase* socket, const PacketPtr& pkt);
+  /**
+   * Send an RTT probe or echo of `socket`, which
+   * RoceSocketBase::onRttProbePacketSent stamps as it leaves the NIC, and
+   * forget it if the send function refuses it. Unlike a send with callback, it
+   * holds no send slot (`activeSends_`).
+   *
+   * @param socket  The socket the packet belongs to.
+   * @param pkt     The probe or echo.
+   *
+   * @return        Whatever sendPacket() returns.
+   */
+  bool sendRttProbePacket(RoceSocketBase* socket, const PacketPtr& pkt);
   bool writePacketToMemory(RoceSocketBase* socket, const PacketPtr& pkt);
   void onPacketWrittenToMemory(const PacketPtr& pkt);
 
@@ -608,6 +633,21 @@ class RoceTransportBase : public Transport {
   uint8_t getCosForPacketType(const RocePacket& pkt) const noexcept;
 
   /**
+   * Hand an RTT probe or echo this transport sent to its socket to stamp, and
+   * forget it, when the NIC reports that it left. The NIC reports a packet
+   * once: a link-layer replay is not reported
+   * (TxArbiter::onWireDataFrameComplete).
+   *
+   * @param pkt      A packet that left the NIC.
+   * @param nicPort  The NIC port it left on, if any.
+   *
+   * @return         True if `pkt` was such a probe or echo, still recorded.
+   */
+  bool stampSentRttProbePacket(
+      const PacketPtr& pkt,
+      std::optional<uint16_t> nicPort);
+
+  /**
    * Count a RoCE packet that left this NIC carrying the ECN-CE (congestion
    * experienced) mark: always under the per-CoS stat of its type, and in its
    * sending socket's stats only while that socket is still registered under
@@ -639,6 +679,8 @@ class RoceTransportBase : public Transport {
   NicRxBuffer defaultQueueToMemory_;
 
   folly::F14FastMap<PacketPtr, RoceSocketBase*> packetTxCbSocket_;
+  // The RTT probes and echoes on their way out of the NIC, with their sockets.
+  folly::F14FastMap<PacketPtr, RoceSocketBase*> rttProbeTxSockets_;
   uint32_t nextDst_{0};
   uint32_t activeSends_{0};
   uint32_t maxActiveSends_{8};
