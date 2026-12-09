@@ -7,6 +7,8 @@
 
 #include "packsim/util/sim-fix.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <iterator>
 #include <numeric>
 #include <optional>
@@ -656,6 +658,89 @@ void validateNotifyQpsAreSeparate(
   }
 }
 
+// The number of NIC addresses `rank` has in w's rankToIdList, 0 if it has no
+// entry there.
+size_t getNumNicAddresses(const Workload& w, const uint32_t rank) {
+  const auto it = w.rankToIdList()->find(rank);
+  return it == w.rankToIdList()->end() ? 0 : it->second.size();
+}
+
+/**
+ * Check how a channel workload spreads its channel QPs over the NICs: QP q of
+ * a channel uses NIC q % M at both ranks, M being the number of NIC addresses
+ * each rank has in rankToIdList. Runs after buildQPNMap and fixRankToIdList.
+ *
+ * @param w  The workload to check.
+ *
+ * @throw std::invalid_argument  If the two ranks of a channel have different
+ *                               numbers of NIC addresses or none, or M does
+ *                               not divide numQPsPerChannel.
+ */
+void validateChannelNicCounts(const Workload& w) {
+  if (!w.channelSettings().has_value()) {
+    return;
+  }
+  const uint32_t numQPsPerChannel = *w.channelSettings()->numQPsPerChannel();
+  for (const auto& [srcRank, peers] : *w.qpnPairMap()) {
+    for (const auto& [dstRank, _] : peers) {
+      // qpnPairMap is unordered, so name the pair lower rank first.
+      const uint32_t lowRank = std::min(srcRank, dstRank);
+      const uint32_t highRank = std::max(srcRank, dstRank);
+      const size_t numNics = getNumNicAddresses(w, lowRank);
+      const size_t peerNumNics = getNumNicAddresses(w, highRank);
+      if (numNics != peerNumNics) {
+        throw std::invalid_argument(
+            fmt::format(
+                "Workload {}: ranks {} and {} have {} and {} NIC addresses in "
+                "rankToIdList, but QP q of a channel uses NIC q % M at both "
+                "ranks, so they need the same number M",
+                *w.name(),
+                lowRank,
+                highRank,
+                numNics,
+                peerNumNics));
+      }
+      if (numNics == 0) {
+        throw std::invalid_argument(
+            fmt::format(
+                "Workload {}: ranks {} and {} have no NIC address in "
+                "rankToIdList, but a channel needs at least one at each "
+                "rank",
+                *w.name(),
+                lowRank,
+                highRank));
+      }
+      if (numQPsPerChannel % numNics != 0) {
+        throw std::invalid_argument(
+            fmt::format(
+                "Workload {}: rank pair ({}, {}) has {} NIC addresses per rank "
+                "in rankToIdList, but numQPsPerChannel {} is not a multiple of "
+                "{}, so its channel QPs cannot be spread evenly over the NICs",
+                *w.name(),
+                lowRank,
+                highRank,
+                numNics,
+                numQPsPerChannel,
+                numNics));
+      }
+    }
+  }
+}
+
+/**
+ * Check, for every workload, how its channels spread over the NICs; see
+ * validateChannelNicCounts.
+ *
+ * @param workloads  The workloads, after buildQPNMap and fixRankToIdList.
+ *
+ * @throw std::invalid_argument  As validateChannelNicCounts does.
+ */
+void fixChannelNics(const std::vector<Workload>& workloads) {
+  for (const auto& w : workloads) {
+    validateChannelNicCounts(w);
+  }
+}
+
 } // namespace
 
 // Separate function to fix a single workload function so we can call it
@@ -915,6 +1000,7 @@ void fixupSimCfg(packsim::thrift::Simulation& simCfg, Random& random) {
   buildNicQPNMap(*simCfg.newWorkloadSchedule()->workloads(), nextQpn);
   validateNotifyQpsAreSeparate(*simCfg.newWorkloadSchedule()->workloads());
   fixRankToIdList(simCfg);
+  fixChannelNics(*simCfg.newWorkloadSchedule()->workloads());
   // @oss-disable
       // @oss-disable
   // @oss-disable
