@@ -95,6 +95,73 @@ struct GoBackNLrConfig {
 
 struct DcqcnCcConfig {}
 
+// ZTR-RTT (zero-touch RoCE, round-trip-time based) congestion control. Each
+// queue pair probes the round trip of its path and paces its sends at a rate
+// r, a fraction of the bandwidth BW_G. Each RTT sample sets r to the window
+// r * D * BW_G, D being the delay of the last update, over the new RTT: scaled
+// down by maxDecFxp16 first when the sample is above the target delay, added to
+// otherwise (transport/ztr-rtt-rate.h has the exact rules). So a sample that
+// took longer than the last can lower r either way.
+// Fields 1 to 11 default to the algorithm's public defaults, in their integer
+// encodings: fxp16 and fxp20 are fractions in 16 and 20 bits (65536 in fxp16
+// is 1.0), AI and HAI are bytes per 100 Gbps of BW_G. probeTimeoutNs and the
+// two rate-limiter fields are the simulator's own choices. Every field is
+// checked against its range when the simulation is built.
+struct ZtrRttCcConfig {
+  // How far the target delay rises above congestionDelayThresholdNs as r
+  // falls: target = threshold * (1 + alpha * (1 / sqrt(r) - 1)). fxp16 in
+  // [0, 65536]; 6553 is 0.1.
+  1: uint32 alphaFxp16 = 6553;
+  // The smallest factor an update multiplies r by while the delay is at most
+  // maxDelayNs. fxp16 in [1, 65536]; 63570 is 0.97.
+  2: uint32 maxDecFxp16 = 63570;
+  // The largest factor an update multiplies r by, except a queue pair's first
+  // delay above maxDelayNs when an RTT sample finds it, which sets r to
+  // rateOnFirstCongestionFxp20 (a send turn only lowers r to it). fxp16 in
+  // [65536, 2^20]; 69468 is 1.06.
+  3: uint32 maxIncFxp16 = 69468;
+  // Additive increase of the window per RTT sample, in bytes per 100 Gbps of
+  // BW_G, in [1, 5000]: 9 adds 72 bytes at 800 Gbps.
+  4: uint32 aiBytesPer100Gbps = 9;
+  // Hyper additive increase, which replaces it once haiPeriodNs has passed
+  // without a decrease, in bytes per 100 Gbps of BW_G, in [1, 5000].
+  5: uint32 haiBytesPer100Gbps = 300;
+  // At least 1.
+  6: uint32 haiPeriodNs = 7000000;
+  // The target delay at r = 1, and the delay at or below which an RTT sample
+  // only adds to the window. At least 1.
+  7: uint32 congestionDelayThresholdNs = 15000;
+  // The delay above which a sample reacts more aggressively: the first time on
+  // a queue pair it sets r to rateOnFirstCongestionFxp20, after that to
+  // maxDecFxp16 times the window over the delay, with no maxDecFxp16 floor.
+  // In [1, 2^20].
+  8: uint32 maxDelayNs = 250000;
+  // The rate a queue pair's first delay above maxDelayNs sets: an RTT sample
+  // sets r to it, a send turn lowers r to it. fxp20 in [1, 2^20]; 65536 is
+  // 0.0625.
+  9: uint32 rateOnFirstCongestionFxp20 = 65536;
+  // Whether the end of a send turn may decrease r while a probe has waited
+  // longer than the target delay for its echo, once per probe.
+  10: bool txDecEnabled = true;
+  // BW_G, in Gbps: 0 takes NicConfig.speed; otherwise in [100, 800] and at most
+  // NicConfig.speed.
+  11: uint32 bandwidthGbps = 0;
+  // How long a probe may wait to leave after the queue pair asks for it, and
+  // then for its echo, before the queue pair gives up on it and asks for
+  // another. At least 1.
+  12: uint32 probeTimeoutNs = 1000000;
+  // The size of the token bucket that paces sends at r * BW_G. It must hold at
+  // least a 64 KiB send turn of 16 packets with their headers, 67168 bytes with
+  // 102-byte headers: a socket sends, and is woken, only once the bucket holds a
+  // full turn. RTT probes and their echoes take no tokens.
+  13: uint32 rateLimiterBucketSizeBytes = 67168;
+  // How often the bucket gains the tokens r * BW_G earns, in ns. A full turn
+  // fills the default bucket, so the refresh that fills it loses what overflows:
+  // at 100 ns and 800 Gbps, 2832 of the 10000 bytes the seventh refresh adds,
+  // which paces at 96% of BW_G. At 1 ns the loss is under 0.2%.
+  14: uint32 rateLimiterRefreshPeriodNs = 1;
+}
+
 struct DummyRoceV2StrategyConfig {}
 
 // Select `dummy` to disable congestion control; an unset union is invalid.
