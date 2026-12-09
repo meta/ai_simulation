@@ -35,12 +35,8 @@ TEST(PacketTest, MakeAPacket) {
   EXPECT_EQ(udpPkt.getSize(), 70);
   // PHY frame size adds the 8-byte preamble before the MAC frame → 78.
   EXPECT_EQ(udpPkt.getPhyFrameSize(), 78);
-  // FIXME: should be 12 (standard Ethernet IFG), but is
-  // forced to 0 to work around a multi-threaded PDES race in switch
-  // buffer accounting. See EthernetPacket::getInterFrameGapSize() in
-  // packet/base.h for the full explanation. When the race is fixed,
-  // restore the expectation to 12.
-  EXPECT_EQ(udpPkt.getInterFrameGapSize(), 0);
+  // The 12-byte IEEE 802.3 inter-frame gap follows the frame.
+  EXPECT_EQ(udpPkt.getInterFrameGapSize(), 12);
 }
 
 TEST(PacketTest, SetDscpFromCosMapsCosToDscpValue) {
@@ -148,17 +144,11 @@ TEST(PacketTest, AnLlrCtlosFrameGetsNoPreambleOrGap) {
   EXPECT_EQ(0u, ctlos.getInterFrameGapSize());
 }
 
-// FIXME: the IFG is forced to 0 for every Ethernet frame to work
-// around a multi-threaded PDES race in switch buffer accounting; see
-// EthernetPacket::getInterFrameGapSize() in packet/base.h. Pinned here so the
-// workaround is visible and a change to it is deliberate.
-//
-// Once the race is fixed the gap becomes kIfgSize and this test fails, which
-// is exactly when it should.
-TEST(PacketTest, EveryEthernetFrameCurrentlyReportsNoInterFrameGap) {
+// Every Ethernet frame is followed by the standard inter-frame gap.
+TEST(PacketTest, AnEthernetFrameIsFollowedByTheStandardInterFrameGap) {
   EthernetPacket ordinary(100);
 
-  EXPECT_EQ(ordinary.getInterFrameGapSize(), 0u);
+  EXPECT_EQ(ordinary.getInterFrameGapSize(), EthernetPacket::kIfgSize);
 }
 
 // ── Recycling ────────────────────────────────────────────────────────────────

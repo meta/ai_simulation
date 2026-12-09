@@ -93,12 +93,12 @@ void LinkLayerScheduler::signalCtlosAvailable() noexcept {
 }
 
 namespace {
-// Wire-serialization time for `pkt` (preamble + frame + IFG). An exactly-zero
-// result (a zero-byte frame) becomes 1 ns so no frame takes zero wire time;
-// nonzero sub-ns times, e.g. an 8 B CtlOS at 200 Gbps (320 ps), are kept.
+// Wire-serialization time for `pkt` (preamble + frame; the IFG follows it). An
+// exactly-zero result (a zero-byte frame) becomes 1 ns so no frame takes zero
+// wire time; nonzero sub-ns times, e.g. an 8 B CtlOS at 200 Gbps (320 ps), are
+// kept.
 Time computeTxCompleteTime(const PacketPtr& pkt, const DataRate& linkRate) {
-  Time t = linkRate.bytesToTime(pkt->getPhyFrameSize()) +
-      linkRate.bytesToTime(pkt->getInterFrameGapSize());
+  Time t = linkRate.bytesToTime(pkt->getPhyFrameSize());
   if (t.isZero()) {
     t = Time::fromNs(1);
   }
@@ -144,6 +144,7 @@ coro::SimScopedTask LinkLayerScheduler::txDriver() {
       co_await coro::simScopedDelay(ctx_, tx.txComplete);
       endTx(ctlos->frame, tx.propDelay, TxKind::CTLOS);
       arbiter_->onFrameTransmitted(*ctlos);
+      co_await idleForInterFrameGap(tx);
       continue;
     }
 
@@ -156,17 +157,19 @@ coro::SimScopedTask LinkLayerScheduler::txDriver() {
             ctx_->nowFs(),
             folly::to_underlying(frame->kind));
       }
+      TxTiming tx;
       if (hasCtlosSource) {
-        co_await sendDataFrame(frame->frame);
+        tx = co_await sendDataFrame(frame->frame);
       } else {
         // No CtlOS producer, so nothing can splice into this frame. Completes
         // at the time `sendDataFrame`'s wire stopwatch would reach, with the
         // same trace events.
-        const TxTiming tx = beginTx(frame->frame, TxKind::DATA);
+        tx = beginTx(frame->frame, TxKind::DATA);
         co_await coro::simScopedDelay(ctx_, tx.txComplete);
         endTx(frame->frame, tx.propDelay, TxKind::DATA);
       }
       arbiter_->onFrameTransmitted(*frame);
+      co_await idleForInterFrameGap(tx);
       continue;
     }
 
@@ -223,6 +226,7 @@ LinkLayerScheduler::TxTiming LinkLayerScheduler::beginTx(
   // `scheduleRemoteReceive`.
   return TxTiming{
       .txComplete = txCompleteTime,
+      .interFrameGap = linkRate_.bytesToTime(frame.pkt->getInterFrameGapSize()),
       .propDelay = channel_->startSerialize(frame, port_)};
 }
 
@@ -256,8 +260,15 @@ const char* LinkLayerScheduler::traceLabel(const TxKind kind) noexcept {
   return "PRE";
 }
 
-coro::SimResultTask<void> LinkLayerScheduler::sendDataFrame(
-    const EthernetFrame& frame) {
+coro::SimResultTask<void> LinkLayerScheduler::idleForInterFrameGap(
+    const TxTiming& tx) {
+  if (!tx.interFrameGap.isZero()) {
+    co_await coro::simScopedDelay(ctx_, tx.interFrameGap);
+  }
+}
+
+coro::SimResultTask<LinkLayerScheduler::TxTiming>
+LinkLayerScheduler::sendDataFrame(const EthernetFrame& frame) {
   // Preemptible transmit (PFC or data). The wire-time stopwatch counts
   // down the local serialization budget. When CtlOS arrives mid-frame,
   // `pause()` the stopwatch, drain every queued CtlOS frame via
@@ -307,7 +318,7 @@ coro::SimResultTask<void> LinkLayerScheduler::sendDataFrame(
       // Stopwatch expired — wire serialization fully consumed. Commit
       // the remote-receive event for the data frame.
       endTx(frame, tx.propDelay, TxKind::DATA);
-      co_return;
+      co_return tx;
     }
 
     // CtlOS wake. Pause the wire stopwatch (preserves elapsed), drain

@@ -281,6 +281,12 @@ on `main` has the detail.
   in a 12,000-byte TSO frame (9 at a 1,428-byte MSS), so its bursts at low
   per-connection rates match the kernel's; other algorithms keep the
   sysctl floor.
+- An Ethernet frame is now followed by the IEEE 802.3 inter-frame gap of 12
+  bytes, so a port sends about 0.8% fewer full-size frames per second and
+  results from the same config change slightly. A frame still reaches the next
+  hop, and its sender still sees it sent, once its last bit leaves; the gap
+  only delays the port's next frame. `EthernetPacket::getInterFrameGapSize()`
+  returns 12 instead of 0.
 
 ### Deprecated
 

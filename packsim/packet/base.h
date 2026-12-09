@@ -175,14 +175,14 @@ struct Packet {
   /**
    * PHY-layer post-frame gap in bytes: the inter-frame gap the sender
    * must wait after this frame before beginning the next. The receiver
-   * does not observe this — it is a purely sender-side cycle constraint.
-   * `txCompleteTime = bytesToTime(getPhyFrameSize() +
-   * getInterFrameGapSize())`.
+   * does not observe this — it is a purely sender-side cycle constraint:
+   * the frame is delivered and reported sent after
+   * `bytesToTime(getPhyFrameSize())`, and the next frame may start
+   * `bytesToTime(getInterFrameGapSize())` later.
    *
-   * Default = 0 (no gap). `EthernetPacket` is documented as the standard
-   * 12-byte IFG for full Ethernet frames; see the override for the
-   * current PDES-race workaround (returns 0). A `CtlosFrame` is an inline
-   * ordered set and carries no IFG of its own.
+   * Default = 0 (no gap). `EthernetPacket` returns the standard 12-byte
+   * IFG. A `CtlosFrame` is an inline ordered set and carries no IFG of its
+   * own.
    *
    * @return Inter-frame gap size in bytes.
    */
@@ -283,36 +283,15 @@ struct EthernetPacket : Packet {
   }
 
   /**
-   * Returns 0 rather than the standard 12-byte gap, to avoid a PDES race
-   * described in the body.
+   * The gap delays only this port's next frame. The frame is reported sent
+   * when its last bit leaves and reaches the peer one link delay later, so
+   * the sender's `onPacketSent` and the receiver's first use of the packet
+   * are always at least one PDES lookahead apart.
    *
-   * @return Inter-frame gap in bytes.
+   * @return The IEEE 802.3 inter-frame gap, 12 bytes.
    */
   uint32_t getInterFrameGapSize() const override {
-    // FIXME: this should return `kIfgSize`, but the spec-correct 12-byte gap
-    // exposes a pre-existing race in the multi-threaded PDES switch buffer
-    // accounting:
-    //
-    //   - txCompleteTime in eth-port.cpp = bytesToTime(phyFrame) +
-    //     bytesToTime(IFG). Shifting completion later by ~1ns at 100Gbps.
-    //   - That tiny shift pushes FbSwitch::onPacketSent into the same
-    //     PDES lookahead window (1000ns) as the next hop's
-    //     routeSwitchPacket on a different worker thread.
-    //   - routeSwitchPacket writes pkt->tag.{port,pg}; onPacketSent reads
-    //     them. Concurrent read/write yields wrong queue identity →
-    //     QueueTracker::removePacket throws "Don't have enough used
-    //     cells" because the actual cells live on a different queue.
-    //
-    // Returning 0 keeps the two events far enough apart to avoid the race.
-    //
-    // The proper fix is to schedule FbSwitch::onPacketSent and the next hop's
-    // FbSwitch::routeSwitchPacket into different PDES lookahead windows so
-    // they never run concurrently, most likely by enforcing a minimum gap
-    // larger than the lookahead between transmit completion and the
-    // receiver's routing event. Snapshotting the metadata would paper over
-    // the race rather than fix it. Once that lands, this method can return
-    // kIfgSize.
-    return 0;
+    return kIfgSize;
   }
 
   void reset() override {
