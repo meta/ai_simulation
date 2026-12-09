@@ -18,6 +18,7 @@
 #include "packsim/kernel/data-rate.h"
 #include "packsim/kernel/device-id.h"
 #include "packsim/kernel/duration.h"
+#include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/ticker.h"
 #include "packsim/kernel/time.h"
@@ -352,6 +353,13 @@ class DcqcnCongestionControl final : public CongestionControl {
 
   void startRateReduceMonitorTimer();
   void stopRateReduceMonitorTimer();
+  // rpCutAtPeriodEnd: count a CNP in the open cut window, or open one.
+  void noteCnpForCutWindow();
+  void openCutWindow();
+  // The open window's end: schedule finishCutWindow() for this instant.
+  void endCutWindow();
+  // Cut the rate if the window saw a CNP; open the next window if a CNP came.
+  void finishCutWindow();
   // Register TARGET_RATE / CURRENT_RATE tracer snapshots on simCtx_.
   void registerTracerSnapshots();
 
@@ -377,8 +385,8 @@ class DcqcnCongestionControl final : public CongestionControl {
   // rpAlphaFromFirstCnp are both set: that CNP starts the alpha timer.
   bool isAlphaTickerAwaitingFirstCnp_{false};
   // Runs rateIncreaseTimer every rpTimerReset; built when the controller is
-  // built (dcqcnEnable without rpAlphaFromFirstCnp) or at the first CNP,
-  // restarted by every CNP rate cut, stopped by cancelRateTimers().
+  // built (dcqcnEnable without rpAlphaFromFirstCnp) or at the first rate cut,
+  // restarted by every rate cut, stopped by cancelRateTimers().
   std::optional<Ticker> rateIncreaseTicker_;
   uint32_t numTimeBasedRateIncrEvents_{0};
   RpStageType rpStage_{RpStageType::FAST_RECOVERY};
@@ -391,6 +399,8 @@ class DcqcnCongestionControl final : public CongestionControl {
   double gd_;
   // 1 - rpMinDecFac / 100: the least share of the rate a cut keeps.
   double minDecFactor_;
+  // rpCutAtPeriodEnd
+  bool cutAtPeriodEnd_;
   // rpTimerReset, truncated to whole microseconds
   Duration rateIncreaseTimerPeriod_;
   // rpMinRate in bps
@@ -411,6 +421,13 @@ class DcqcnCongestionControl final : public CongestionControl {
   // When this queue pair last sent a CNP, with per-queue-pair pacing.
   std::optional<Time> lastCnpTime_;
   bool rateReduceMonitorTimerRunning_{false};
+  // rpCutAtPeriodEnd: the open cut window's end, or the cut it scheduled for
+  // that instant; inactive while no window is open.
+  Scheduler::EventHandle cutWindowEvent_;
+  // Whether a CNP arrived in the open window before its end.
+  bool cnpInCutWindow_{false};
+  // Whether a CNP arrived at its end, which falls in the next window.
+  bool cnpAtCutWindowEnd_{false};
 };
 
 } // namespace packsim

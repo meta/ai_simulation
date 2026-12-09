@@ -152,6 +152,7 @@ DcqcnCongestionControl::DcqcnCongestionControl(
   g_ = cfg.rpDceTcpG().value() / kDceTcpGScale;
   gd_ = std::exp2(*cfg.rpGd() - kGdLog2Scale);
   minDecFactor_ = 1 - (*cfg.rpMinDecFac() / kPercent);
+  cutAtPeriodEnd_ = *cfg.rpCutAtPeriodEnd();
   rateIncreaseTimerPeriod_ =
       Duration::fromUs(cfg.rpTimerReset().value(), Rounding::TruncateToUnit{});
   clampTgtRate_ = cfg.rpClampTgtRate().value();
@@ -249,6 +250,10 @@ void DcqcnCongestionControl::onCongestionSignal() {
     startAlphaTicker();
   }
   cnpAlphaUpdate();
+  if (cutAtPeriodEnd_) {
+    noteCnpForCutWindow();
+    return;
+  }
   if (!rateReduceMonitorTimerRunning_) {
     startRateReduceMonitorTimer();
     cnpRateUpdate();
@@ -272,6 +277,11 @@ void DcqcnCongestionControl::cancelRateTimers() {
     rateIncreaseTicker_->stop();
   }
   pacer_->cancelRefresh();
+  // A pending cut-window event holds `this`, and its cut would restart the
+  // rate-increase timer of an idle QP.
+  cutWindowEvent_.cancel();
+  cnpInCutWindow_ = false;
+  cnpAtCutWindowEnd_ = false;
 }
 
 void DcqcnCongestionControl::restartRateIncreaseTicker() {
@@ -296,6 +306,48 @@ void DcqcnCongestionControl::startRateReduceMonitorTimer() {
 
 void DcqcnCongestionControl::stopRateReduceMonitorTimer() {
   rateReduceMonitorTimerRunning_ = false;
+}
+
+// [M] (modelling choice) The public text does not say when a monitor period
+// starts. Here a window [start, start + rpRateReduceMonitorPeriod) starts at
+// a CNP that finds none open, or right after a cut.
+void DcqcnCongestionControl::noteCnpForCutWindow() {
+  if (!cutWindowEvent_.isActive()) {
+    openCutWindow();
+    cnpInCutWindow_ = true;
+  } else if (simCtx_->nowFs() < cutWindowEvent_.getEventTimeFs()) {
+    cnpInCutWindow_ = true;
+  } else {
+    cnpAtCutWindowEnd_ = true;
+  }
+}
+
+void DcqcnCongestionControl::openCutWindow() {
+  cutWindowEvent_ = simCtx_->schedule(
+      rateReduceMonitorPeriod_, &DcqcnCongestionControl::endCutWindow, this);
+}
+
+// [M] An alpha update due at the window's end runs before the cut: its tick
+// was scheduled before this event ran, so it runs before a cut scheduled now.
+// Not so for a first tick armed before the run, as events scheduled then sort
+// after same-instant ones; it cannot tie with a window end unless the window
+// is shorter than rpDceTcpRtt.
+void DcqcnCongestionControl::endCutWindow() {
+  cutWindowEvent_ =
+      simCtx_->scheduleNow(&DcqcnCongestionControl::finishCutWindow, this);
+}
+
+void DcqcnCongestionControl::finishCutWindow() {
+  const bool sawCnp = cnpInCutWindow_;
+  const bool openNext = sawCnp || cnpAtCutWindowEnd_;
+  cnpInCutWindow_ = cnpAtCutWindowEnd_;
+  cnpAtCutWindowEnd_ = false;
+  if (sawCnp) {
+    cnpRateUpdate();
+  }
+  if (openNext) {
+    openCutWindow();
+  }
 }
 
 /*This function is scheduled every alpha timer. If cnp was received during that

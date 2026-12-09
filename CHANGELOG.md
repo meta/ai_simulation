@@ -30,6 +30,10 @@ on `main` has the detail.
 - DCQCN reads `DcqcnConfig.rpMinDecFac`: a cut takes at most `rpMinDecFac`
   percent, 0 to 100, off the rate. The default, 50, gives the same rates as
   before.
+- `DcqcnConfig.rpCutAtPeriodEnd`: with true, a DCQCN sender cuts its rate when
+  a `rpRateReduceMonitorPeriod` window that saw a CNP ends, once per window
+  while CNPs keep arriving, instead of at the first CNP. False, the default,
+  keeps the cut at the first CNP.
 - `RoceV2TransportConfig.maxUnackedPktsPerQp`: the most data packets a RoCEv2
   queue pair keeps unacknowledged. Beyond it, new data waits for a coalesced
   ACK (`NicConfig.ackCoalescingFactor`, which a limit needs, at most the limit)

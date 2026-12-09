@@ -77,12 +77,10 @@ struct DcqcnConfig {
   // alpha-update and rate-increase timers when the QP is created, unless
   // rpAlphaFromFirstCnp defers them to the QP's first CNP. They stop
   // when an ACK or a receive completion leaves the QP with no send or receive
-  // outstanding, and later work does not restart them; a CNP that cuts the
-  // rate (the QP's first CNP, or one arriving at least
-  // rpRateReduceMonitorPeriod after the previous cut) restarts the
-  // rate-increase timer. With false neither starts: the rate-increase timer
-  // starts at the QP's first CNP, and the alpha-update timer never runs, so
-  // alpha keeps its initial value.
+  // outstanding, and later work does not restart them; every rate cut (see
+  // rpCutAtPeriodEnd) restarts the rate-increase timer. With false neither
+  // starts: the rate-increase timer starts at the QP's first rate cut, and the
+  // alpha-update timer never runs, so alpha keeps its initial value.
   16: bool dcqcnEnable = false;
   // Not read by the simulator.
   17: bool byteCntEnable = false;
@@ -115,6 +113,12 @@ struct DcqcnConfig {
   // rate cut, as without dcqcnEnable. False, the default, starts both timers
   // when the QP is created. No effect without dcqcnEnable.
   24: bool rpAlphaFromFirstCnp = false;
+  // False: a QP's first CNP, and every CNP at least rpRateReduceMonitorPeriod
+  // after the previous cut, cuts the rate at once. True, as NVIDIA describes
+  // RATE_REDUCE_MONITOR_PERIOD: a CNP opens a window of that length; a window
+  // that saw a CNP ends with one cut and opens the next, and one that saw none
+  // ends without a cut. A CNP at a window's end falls in the next window.
+  25: bool rpCutAtPeriodEnd = false;
   // true paces CNPs per queue pair, each timed from its own last CNP, instead
   // of per port. Default false.
   27: bool npCnpPacingPerQp = false;
