@@ -117,8 +117,7 @@ DcqcnCongestionControl::DcqcnCongestionControl(
           .refreshPeriodNs = *cfg.rateLimiterRefreshPeriodNs(),
           .rate = currRate_,
           .wakeupBytes = smtu,
-          .encapBytes = encapBytes,
-          .enable = *cfg.dcqcnEnable()},
+          .encapBytes = encapBytes},
       // Replenished rate-limiter tokens wake the socket to try sending again.
       [this] { socket_->wakeupForSend(); });
 

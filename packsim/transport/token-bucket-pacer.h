@@ -57,8 +57,6 @@ class TokenBucketPacer {
     uint32_t wakeupBytes{0};
     // Encapsulation bytes each packet costs beyond its payload.
     uint32_t encapBytes{0};
-    // The token bucket's `enable` argument, which it does not read.
-    bool enable{true};
   };
 
   // Called when the bucket refills to its wakeup level, so that the socket
@@ -78,7 +76,8 @@ class TokenBucketPacer {
       const Options& options,
       OnBytesAvailableCallback onBytesAvailable);
 
-  ~TokenBucketPacer() = default;
+  // Withdraws the pending wakeup.
+  ~TokenBucketPacer();
 
   // The bucket's callback refers to this pacer.
   TokenBucketPacer(const TokenBucketPacer&) = delete;
@@ -109,8 +108,19 @@ class TokenBucketPacer {
   // read are credited at `rate` too, as DCQCN has always run.
   void setRate(const DataRate& rate);
 
+  /**
+   * Pace at `rate` from now on, after crediting at the current rate the tokens
+   * earned since the bucket was last read.
+   *
+   * @param rate  The new rate.
+   */
+  void changeRate(const DataRate& rate);
+
   // The rate the bucket refills at.
   DataRate rate() const;
+
+  // Whether the bucket holds its wakeup level of tokens.
+  bool hasWakeupBytes() const;
 
   /**
    * Withdraw the pending wakeup, so that the simulation can finish. The bucket
@@ -119,19 +129,28 @@ class TokenBucketPacer {
    */
   void cancelRefresh();
 
+  /**
+   * Make sure the bucket wakes the socket once it holds its wakeup level of
+   * tokens: re-arm a wakeup cancelRefresh() withdrew, or one that came a
+   * rounding error early. Nothing changes while a wakeup is pending.
+   */
+  void armWakeup();
+
  private:
   // Tell the subscriber that the bucket reached its wakeup level.
   void onBytesAvailable();
 
   // The tokens a send of `bytes` payload bytes takes, with its headers' share.
-  uint32_t sendSizeToTokens(uint32_t bytes) const;
+  uint32_t sendSizeToTokens(uint32_t bytes) const noexcept;
   // The payload bytes `tokens` pay for, each packet with its headers.
-  uint64_t byteQuotaFromTokens(uint64_t tokens) const;
+  uint64_t byteQuotaFromTokens(uint64_t tokens) const noexcept;
 
   // Holds the tokens and refills them at the pacing rate.
   const std::unique_ptr<TokenBucketRateLimiter> tokenBucket_;
   // Called when the bucket refills to its wakeup level.
   const OnBytesAvailableCallback onBytesAvailable_;
+  // The tokens, in bytes, at which the bucket wakes the socket.
+  const uint32_t wakeupBytes_;
   // Encapsulation bytes each packet costs beyond its payload.
   const uint32_t encapBytes_;
 };

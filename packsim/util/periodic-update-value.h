@@ -142,11 +142,26 @@ class TokenBucketWithCb : public PeriodicUpdateValue<double> {
 
   void onBytesAvailable() {
     XCHECK(onBytesAvailable_) << "no bytes-available subscriber registered";
+    // The notification running now is no longer pending: forget it first, so
+    // that a subscriber that still finds the balance short can schedule the
+    // next one (ensureNotify()).
+    notifyEvent_ = Scheduler::EventHandle();
     onBytesAvailable_(id_);
   }
 
   void cancelNotify() {
     notifyEvent_.cancel();
+  }
+
+  // Schedule the bytes-available notification unless one is pending, even for
+  // the time of one cancelNotify() withdrew, or right after one that found the
+  // balance a rounding error short of the trigger level.
+  void ensureNotify() {
+    if (notifyEvent_.isActive()) {
+      return;
+    }
+    nextCbTime_ = Time();
+    rescheduleNotify();
   }
 
   // Don't need to update callback time here, since it already accounted for

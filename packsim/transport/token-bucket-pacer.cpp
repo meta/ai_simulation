@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <utility>
 
+#include <folly/logging/xlog.h>
+
 #include "packsim/transport/roce-constants.h"
 
 namespace packsim {
@@ -25,13 +27,18 @@ TokenBucketPacer::TokenBucketPacer(
               options.bucketSizeBytes,
               options.rate,
               options.refreshPeriodNs,
-              options.enable,
+              /*en=*/true,
               dst)),
       onBytesAvailable_(std::move(onBytesAvailable)),
+      wakeupBytes_(options.wakeupBytes),
       encapBytes_(options.encapBytes) {
   tokenBucket_->setNumBytesAvailable(options.wakeupBytes);
   tokenBucket_->setOnBytesAvailableCallback(
       [this](const FlexDeviceId&) { this->onBytesAvailable(); });
+}
+
+TokenBucketPacer::~TokenBucketPacer() {
+  tokenBucket_->cancelRefreshEvent();
 }
 
 size_t TokenBucketPacer::adjustQuota(const size_t requestedQuota) const {
@@ -49,25 +56,42 @@ void TokenBucketPacer::setRate(const DataRate& rate) {
   tokenBucket_->setRateParam(rate);
 }
 
+void TokenBucketPacer::changeRate(const DataRate& rate) {
+  // A read brings the bucket up to now at the rate it has earned at.
+  (void)tokenBucket_->getMaxBytesAllowed();
+  tokenBucket_->setRateParam(rate);
+}
+
 DataRate TokenBucketPacer::rate() const {
   return tokenBucket_->getRateParam();
+}
+
+bool TokenBucketPacer::hasWakeupBytes() const {
+  return tokenBucket_->getMaxBytesAllowed() >= wakeupBytes_;
 }
 
 void TokenBucketPacer::cancelRefresh() {
   tokenBucket_->cancelRefreshEvent();
 }
 
+void TokenBucketPacer::armWakeup() {
+  tokenBucket_->ensureRefreshEvent();
+}
+
 void TokenBucketPacer::onBytesAvailable() {
+  XCHECK(onBytesAvailable_) << "no bytes-available subscriber";
   onBytesAvailable_();
 }
 
-uint32_t TokenBucketPacer::sendSizeToTokens(const uint32_t bytes) const {
+uint32_t TokenBucketPacer::sendSizeToTokens(
+    const uint32_t bytes) const noexcept {
   const auto numPkts = static_cast<double>(bytes) / kMaxRdmaPayload;
   const auto hdrBytes = numPkts * encapBytes_;
   return bytes + hdrBytes;
 }
 
-uint64_t TokenBucketPacer::byteQuotaFromTokens(const uint64_t tokens) const {
+uint64_t TokenBucketPacer::byteQuotaFromTokens(
+    const uint64_t tokens) const noexcept {
   const uint64_t fullSizePktTokens = kMaxRdmaPayload + encapBytes_;
   const uint64_t maxFullPkts = tokens / fullSizePktTokens;
   uint64_t byteQuota = maxFullPkts * kMaxRdmaPayload;

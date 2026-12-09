@@ -76,6 +76,8 @@ class TokenBucketRateLimiter : public RateLimiter {
   void setOnBytesAvailableCallback(const OnBytesAvailableCallback& cb);
   void setNumBytesAvailable(uint32_t numBytes);
   void cancelRefreshEvent();
+  // Schedule the bytes-available notification unless one is pending.
+  void ensureRefreshEvent();
 
  private:
   TokenBucketWithCb tb_;

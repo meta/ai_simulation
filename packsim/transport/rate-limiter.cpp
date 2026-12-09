@@ -78,4 +78,8 @@ void TokenBucketRateLimiter::cancelRefreshEvent() {
   tb_.cancelNotify();
 }
 
+void TokenBucketRateLimiter::ensureRefreshEvent() {
+  tb_.ensureNotify();
+}
+
 } // namespace packsim

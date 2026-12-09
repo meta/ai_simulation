@@ -27,6 +27,14 @@ class TokenBucketPacerTest : public ::testing::Test {
   static constexpr uint32_t kPayloadBytes = kMaxRdmaPayload;
   static constexpr uint32_t kEncapBytes = 102;
   static constexpr uint32_t kPacketTokens = kPayloadBytes + kEncapBytes;
+  // A full send turn: 16 packets, and their tokens.
+  static constexpr uint32_t kTurnPayloadBytes = kSendTurnBytes;
+  static constexpr uint32_t kTurnTokens =
+      kTurnPayloadBytes / kPayloadBytes * kPacketTokens;
+  // When makeEmptiedTurnPacer() sends its turn, and when the bucket holds a
+  // turn again: 67168 tokens at 6.25 bytes per ns take 10747 refreshes.
+  static constexpr uint64_t kTurnSentAtNs = 20'000;
+  static constexpr uint64_t kTurnRefilledAtNs = kTurnSentAtNs + 10'747;
 
   // A pacer whose bucket holds at most `bucketSizeBytes` and wakes the socket
   // at `wakeupBytes`; it starts empty.
@@ -42,7 +50,35 @@ class TokenBucketPacerTest : public ::testing::Test {
             .rate = DataRate("400Gbps"),
             .wakeupBytes = wakeupBytes,
             .encapBytes = kEncapBytes},
-        [this] { ++wakeups_; });
+        [this] { onWakeup(); });
+  }
+
+  // A pacer as ZTR-RTT runs one at r = 1/16 of 800 Gbps: its bucket holds, and
+  // wakes the socket at, one full send turn, refreshed every ns. Filled up, it
+  // is emptied by a turn at kTurnSentAtNs and holds a turn again at
+  // kTurnRefilledAtNs.
+  void makeEmptiedTurnPacer() {
+    pacer_.emplace(
+        simCtx_,
+        FlexDeviceId{{1, 0, 0, 2}},
+        TokenBucketPacer::Options{
+            .bucketSizeBytes = kTurnTokens,
+            .refreshPeriodNs = 1,
+            .rate = DataRate("50Gbps"),
+            .wakeupBytes = kTurnTokens,
+            .encapBytes = kEncapBytes},
+        [this] { onWakeup(); });
+    scheduler_.runUntil(Time::fromNs(kTurnSentAtNs));
+    ASSERT_TRUE(pacer_->hasWakeupBytes());
+    pacer_->onBytesSent(kTurnPayloadBytes);
+    ASSERT_FALSE(pacer_->hasWakeupBytes());
+    wakeups_ = 0;
+    wakeupTimes_.clear();
+  }
+
+  void onWakeup() {
+    ++wakeups_;
+    wakeupTimes_.emplace_back(simCtx_.now());
   }
 
   // A pacer whose bucket holds at most `bucketSizeBytes`, filled up.
@@ -55,8 +91,9 @@ class TokenBucketPacerTest : public ::testing::Test {
   Scheduler scheduler_;
   SimContext simCtx_{&scheduler_, 0};
   std::optional<TokenBucketPacer> pacer_;
-  // How often the pacer woke the socket.
+  // How often, and when, the pacer woke the socket.
   int wakeups_{0};
+  std::vector<Time> wakeupTimes_;
 };
 
 TEST_F(TokenBucketPacerTest, TheBucketStartsEmpty) {
@@ -85,6 +122,76 @@ TEST_F(TokenBucketPacerTest, ACancelledRefreshWakesNoOne) {
   scheduler_.runUntil(Time::fromUs(10));
 
   EXPECT_EQ(0, wakeups_);
+}
+
+TEST_F(TokenBucketPacerTest, ADestroyedPacerLeavesNoWakeupBehind) {
+  makePacer(2 * kPacketTokens);
+
+  pacer_.reset();
+  scheduler_.runUntil(Time::fromUs(10));
+
+  EXPECT_EQ(0, wakeups_);
+}
+
+TEST_F(TokenBucketPacerTest, WithoutACancelTheSocketIsWokenOnceItsTurnRefills) {
+  makeEmptiedTurnPacer();
+
+  scheduler_.runUntil(Time::fromUs(40));
+
+  EXPECT_EQ(std::vector<Time>{Time::fromNs(kTurnRefilledAtNs)}, wakeupTimes_);
+}
+
+TEST_F(TokenBucketPacerTest, ACancelWithdrawsTheWakeupThoughTheBucketRefills) {
+  makeEmptiedTurnPacer();
+  pacer_->cancelRefresh();
+
+  scheduler_.runUntil(Time::fromUs(40));
+
+  EXPECT_EQ(0, wakeups_);
+  EXPECT_TRUE(pacer_->hasWakeupBytes());
+}
+
+TEST_F(TokenBucketPacerTest, AfterACancelAnUnchangedRateArmsNoWakeup) {
+  makeEmptiedTurnPacer();
+  pacer_->cancelRefresh();
+  scheduler_.runUntil(Time::fromNs(20'001));
+
+  // The wakeup the bucket computes is due when the withdrawn one was.
+  pacer_->changeRate(DataRate("50Gbps"));
+  scheduler_.runUntil(Time::fromUs(40));
+
+  EXPECT_EQ(0, wakeups_);
+}
+
+TEST_F(TokenBucketPacerTest, AfterACancelAChangedRateArmsTheWakeup) {
+  makeEmptiedTurnPacer();
+  pacer_->cancelRefresh();
+  scheduler_.runUntil(Time::fromNs(20'001));
+
+  pacer_->changeRate(DataRate("49Gbps"));
+  scheduler_.runUntil(Time::fromUs(40));
+
+  EXPECT_EQ(1, wakeups_);
+}
+
+TEST_F(TokenBucketPacerTest, ArmWakeupRestoresTheWakeupACancelWithdrew) {
+  makeEmptiedTurnPacer();
+  pacer_->cancelRefresh();
+  scheduler_.runUntil(Time::fromUs(25));
+
+  pacer_->armWakeup();
+  scheduler_.runUntil(Time::fromUs(40));
+
+  EXPECT_EQ(std::vector<Time>{Time::fromNs(kTurnRefilledAtNs)}, wakeupTimes_);
+}
+
+TEST_F(TokenBucketPacerTest, ArmWakeupWhileAWakeupIsPendingAddsNone) {
+  makeEmptiedTurnPacer();
+
+  pacer_->armWakeup();
+  scheduler_.runUntil(Time::fromUs(40));
+
+  EXPECT_EQ(std::vector<Time>{Time::fromNs(kTurnRefilledAtNs)}, wakeupTimes_);
 }
 
 TEST_F(TokenBucketPacerTest, TokensThatOnlyPayTheHeadersBuyNoShorterPacket) {
@@ -134,6 +241,30 @@ TEST_F(TokenBucketPacerTest, ASendTakesItsPayloadAndItsHeaders) {
   pacer_->onBytesSent(kPayloadBytes);
 
   EXPECT_EQ(kPayloadBytes, pacer_->adjustQuota(1 << 20));
+}
+
+TEST_F(TokenBucketPacerTest, ItHasItsWakeupBytesUntilASendTakesThem) {
+  makeFullPacer(2 * kPacketTokens);
+  ASSERT_TRUE(pacer_->hasWakeupBytes());
+  ASSERT_EQ(2 * kPayloadBytes, pacer_->adjustQuota(1 << 20));
+
+  pacer_->onBytesSent(2 * kPayloadBytes);
+
+  EXPECT_FALSE(pacer_->hasWakeupBytes());
+}
+
+TEST_F(TokenBucketPacerTest, ChangeRateCreditsTheTokensSoFarAtTheOldRate) {
+  makePacer(100 * kPacketTokens);
+  // Unread until 1 us: refreshes from 200 ns on, every 100 ns, at 400 Gbps
+  // earn 9 * 5000 bytes.
+  scheduler_.runUntil(Time::fromUs(1));
+  pacer_->changeRate(DataRate("100Gbps"));
+
+  // Ten more refreshes at 100 Gbps earn 10 * 1250: 57500 tokens pay 13 full
+  // packets and a last one of 57500 - 13 * 4198 - 102 bytes.
+  scheduler_.runUntil(Time::fromUs(2));
+
+  EXPECT_EQ(13 * kPayloadBytes + 2824, pacer_->adjustQuota(1 << 20));
 }
 
 TEST_F(TokenBucketPacerTest, SetRateChangesTheRate) {

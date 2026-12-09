@@ -201,7 +201,8 @@ class DcqcnCongestionControl final : public CongestionControl {
    * @param src         The sending host, for traces.
    * @param dst         The receiving host, for traces.
    * @param nicSpeed    The line rate: the initial, and highest, rate.
-   * @param smtu        The initial token-bucket allowance, in bytes.
+   * @param smtu        The tokens, in bytes, at which the token bucket wakes
+   *                    the socket.
    * @param encapBytes  Per-packet encapsulation bytes the pacing charges.
    *
    * @throw std::runtime_error or std::invalid_argument if `validateConfig`

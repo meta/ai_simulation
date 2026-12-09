@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -20,6 +21,11 @@
 
 namespace packsim {
 namespace {
+
+// The level at which TokenBucketWithCbNotifyTest's buckets notify.
+constexpr double kTriggerLevel = 250.0;
+// When they first notify: ceil(250 / 100) periods of 1000 ns.
+constexpr uint64_t kFirstNotifyNs = 3000;
 
 // Minimal concrete PeriodicUpdateValue for exercising the base refill loop:
 // each update bumps the value by one.
@@ -231,6 +237,109 @@ TEST_F(TokenBucketWithCbTest, SetRateChangesRefillRate) {
   ASSERT_TRUE(ran);
   // 3 periods * 50 tokens/period.
   EXPECT_DOUBLE_EQ(observed, 150.0);
+}
+
+// Buckets that start empty and notify at 250 tokens, 3000 ns in.
+class TokenBucketWithCbNotifyTest : public TokenBucketWithCbTest {
+ protected:
+  TokenBucketWithCb makeEmptyBucket() {
+    return makeBucket(
+        /*initialValue=*/0.0, /*maxValue=*/1e9, /*allowNegativeTokens=*/false);
+  }
+
+  // Notify at kTriggerLevel, recording when.
+  void subscribe(TokenBucketWithCb& bucket) {
+    bucket.setTriggerLevel(kTriggerLevel);
+    bucket.setOnBytesAvailableCallback(
+        [this](const FlexDeviceId&) { firedAt_.emplace_back(simCtx_.now()); });
+  }
+
+  std::vector<Time> firedAt_;
+};
+
+TEST_F(
+    TokenBucketWithCbNotifyTest,
+    ACancelledNotificationIsNotRescheduledForTheSameTime) {
+  auto bucket = makeEmptyBucket();
+  subscribe(bucket);
+  bucket.cancelNotify();
+
+  // The trigger time is the one the cancelled notification had.
+  bucket.setTriggerLevel(kTriggerLevel);
+  sched_.run();
+
+  EXPECT_TRUE(firedAt_.empty());
+}
+
+TEST_F(
+    TokenBucketWithCbNotifyTest,
+    EnsureNotifySchedulesTheNotificationCancelNotifyWithdrew) {
+  auto bucket = makeEmptyBucket();
+  subscribe(bucket);
+  bucket.cancelNotify();
+
+  bucket.ensureNotify();
+  sched_.run();
+
+  EXPECT_EQ(std::vector<Time>{Time::fromNs(kFirstNotifyNs)}, firedAt_);
+}
+
+TEST_F(
+    TokenBucketWithCbNotifyTest,
+    EnsureNotifyLeavesAPendingNotificationAlone) {
+  auto bucket = makeEmptyBucket();
+  subscribe(bucket);
+
+  bucket.ensureNotify();
+  sched_.run();
+
+  EXPECT_EQ(std::vector<Time>{Time::fromNs(kFirstNotifyNs)}, firedAt_);
+}
+
+TEST_F(
+    TokenBucketWithCbNotifyTest,
+    EnsureNotifyFromALaterEventSchedulesAnotherAfterOneThatFoundTheBalanceShort) {
+  auto bucket = makeEmptyBucket();
+  subscribe(bucket);
+  // After the notification, the balance is just short of the trigger level,
+  // as a rounding error would leave it.
+  sched_.scheduleAfter(&simCtx_, Time::fromNs(3500), [&]() {
+    (void)bucket();
+    bucket.setValue(kTriggerLevel - 10);
+    bucket.ensureNotify();
+  });
+
+  sched_.run();
+
+  // One more period of 100 tokens covers the 10 missing.
+  const std::vector<Time> expected{
+      Time::fromNs(kFirstNotifyNs), Time::fromNs(4000)};
+  EXPECT_EQ(expected, firedAt_);
+}
+
+TEST_F(
+    TokenBucketWithCbNotifyTest,
+    EnsureNotifyFromInsideTheNotificationSchedulesAnother) {
+  auto bucket = makeEmptyBucket();
+  bucket.setTriggerLevel(kTriggerLevel);
+  // The notification finds the balance just short of the trigger level, as a
+  // rounding error would leave it, and re-arms from inside itself, as the
+  // transport does when the socket it wakes is held back.
+  bucket.setOnBytesAvailableCallback([&](const FlexDeviceId&) {
+    firedAt_.emplace_back(simCtx_.now());
+    if (firedAt_.size() == 1) {
+      (void)bucket();
+      bucket.setValue(kTriggerLevel - 10);
+      bucket.ensureNotify();
+    }
+  });
+
+  sched_.run();
+
+  // One more period of 100 tokens covers the 10 missing.
+  const std::vector<Time> expected{
+      Time::fromNs(kFirstNotifyNs), Time::fromNs(4000)};
+  EXPECT_EQ(expected, firedAt_);
 }
 
 TEST_F(TokenBucketWithCbTest, FiresCallbackWhenRefillReachesTriggerLevel) {
