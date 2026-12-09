@@ -9,21 +9,31 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <source_location>
+#include <stdexcept>
+#include <string>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <folly/container/F14Map.h>
+#include <folly/lang/Assume.h>
+#include <folly/lang/Hint.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 
 #include "packsim/if/gen-cpp2/config_types.h"
+#include "packsim/if/gen-cpp2/switch_config_types.h"
 #include "packsim/if/gen-cpp2/switches_types.h"
 #include "packsim/kernel/ceil-divide.h"
+#include "packsim/kernel/scheduler.h"
+#include "packsim/kernel/sim-context.h"
 #include "packsim/packet/pfc.h"
 #include "packsim/switch/buffer-tracker.h"
 #include "packsim/switch/cell-divider.h"
@@ -1518,6 +1528,73 @@ TEST_F(SwitchBufferCapTest, ReservedCellsFillingTheBufferLeaveNoSharedCells) {
   auto& buf = build(cfg);
 
   EXPECT_EQ(0u, buf.bufferStats().availSharedCells);
+}
+
+// Port 0's PGs 0 and 1 share the buffer's shared pool dynamically with an
+// alpha of 8, so a PG's dynamic limit, floor(8 * F), can exceed the F cells
+// the pool has free.
+class SwitchBufferAlphaAboveOneTest : public SwitchBufferCapTest {
+ protected:
+  static packsim::thrift::SwitchBufferConfig makeTwoPgConfig(
+      const bool lossless) {
+    packsim::thrift::PriorityGroupBufferConfig pg;
+    pg.dynamicSharing() = true;
+    pg.alpha() = 8.0;
+    pg.maxSharedCells() = kUnlimitedCells;
+    pg.lossless() = lossless;
+    pg.maxHdrmCells() = lossless ? 20U : 0U;
+    // pfc = true would need a PFC-state subscriber on the buffer.
+    pg.pfc() = false;
+    auto cfg = makeConfig(pg);
+    cfg.ports()->at(0U).pgs()->emplace_back(pg);
+    cfg.ports()->at(0U).portMaxSharedCells() = kUnlimitedCells;
+    return cfg;
+  }
+};
+
+// PG 0 leaves 10 of the 100 shared cells free. PG 1 holds none, so its limit
+// is 80 cells, yet its 20-cell packet must not take more than those 10.
+TEST_F(
+    SwitchBufferAlphaAboveOneTest,
+    LossyPacketLargerThanTheFreeSharedCellsIsDropped) {
+  auto& buf = build(makeTwoPgConfig(/*lossless=*/false));
+  ASSERT_TRUE(buf.admitPacket(0, 0, 9000));
+  ASSERT_EQ(10u, buf.bufferStats().availSharedCells);
+
+  EXPECT_FALSE(buf.admitPacket(0, 1, 2000));
+  EXPECT_EQ(10u, buf.bufferStats().availSharedCells);
+}
+
+// The same overdraw on a lossless PG: the 20-cell headroom pool leaves 80
+// shared cells, PG 0's 70 leave 10 free, and the packet takes those 10 and the
+// other 10 from headroom.
+TEST_F(
+    SwitchBufferAlphaAboveOneTest,
+    LosslessPacketLargerThanTheFreeSharedCellsTakesTheRestFromHeadroom) {
+  auto cfg = makeTwoPgConfig(/*lossless=*/true);
+  cfg.headroomPoolCells() = 20U;
+  auto& buf = build(cfg);
+  ASSERT_TRUE(buf.admitPacket(0, 0, 7000));
+  ASSERT_EQ(10u, buf.bufferStats().availSharedCells);
+
+  ASSERT_TRUE(buf.admitPacket(0, 1, 2000));
+
+  EXPECT_EQ(0u, buf.bufferStats().availSharedCells);
+  EXPECT_EQ(10u, buf.queueStats(0, 1).usedHdrmCells);
+}
+
+// A 2^30-cell pool puts floor(8 * F) at 2^33, past what uint32_t holds, so the
+// limit must saturate rather than wrap to 0 and refuse the packet.
+TEST_F(
+    SwitchBufferAlphaAboveOneTest,
+    DynamicLimitPastTheLargestUint32Saturates) {
+  auto cfg = makeTwoPgConfig(/*lossless=*/false);
+  cfg.totalCells() = 1U << 30;
+  auto& buf = build(cfg);
+
+  ASSERT_TRUE(buf.admitPacket(0, 0, 100));
+
+  EXPECT_EQ(1u, buf.queueStats(0, 0).usedSharedCells);
 }
 
 } // namespace packsim

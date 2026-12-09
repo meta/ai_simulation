@@ -337,8 +337,7 @@ void QueueTracker::updatePfc() {
   // limit, with room for a cell, or once it holds no shared cells, which a
   // limit of 0 would otherwise never allow. Only a dynamically shared PG can
   // pause (see `initialize`).
-  const auto limit =
-      static_cast<uint32_t>(std::floor(alpha * bufferStats->availSharedCells));
+  const uint32_t limit = getDynamicSharedLimitCells();
   const uint32_t offsetCells = std::max(resumeOffsetCells.value_or(0), 1U);
   if (stats.usedSharedCells <= subtractFloorZero(limit, offsetCells)) {
     pfcState = PfcState::XON;

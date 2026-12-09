@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -190,6 +191,9 @@ struct QueueTracker {
   FOLLY_ALWAYS_INLINE uint32_t getAvailRsvdCells() const noexcept;
   FOLLY_ALWAYS_INLINE uint32_t getAvailSharedCells() const noexcept;
   FOLLY_ALWAYS_INLINE uint32_t getAvailHdrmCells() const noexcept;
+  // The dynamic shared limit floor(alpha * F) for the buffer's F free shared
+  // cells, saturated at the largest uint32_t.
+  FOLLY_ALWAYS_INLINE uint32_t getDynamicSharedLimitCells() const noexcept;
 
   SimContext* simCtx;
   SwitchStats* bufferStats{};
@@ -392,15 +396,27 @@ uint32_t QueueTracker::getAvailSharedCells() const noexcept {
   if (dynamicSharing) {
     // Limit is max # cells this queue can use right now, including already
     // buffered data
-    const uint32_t limit = std::floor(alpha * availSharedCells);
+    const uint32_t limit = getDynamicSharedLimitCells();
     availSharedCells =
         (limit >= stats.usedSharedCells) ? limit - stats.usedSharedCells : 0;
   }
 
-  // Apply queue and port limits on max shared cells
+  // Apply the pool, queue and port limits on max shared cells. Above an alpha
+  // of 1 the dynamic limit can exceed the cells the pool has free, and taking
+  // more than those would wrap the pool's free count.
+  availSharedCells = std::min(availSharedCells, bufferStats->availSharedCells);
   availSharedCells = std::min(availSharedCells, stats.availSharedCells);
   availSharedCells = std::min(availSharedCells, portStats->availSharedCells);
   return availSharedCells;
+}
+
+uint32_t QueueTracker::getDynamicSharedLimitCells() const noexcept {
+  // Past 2^32 / alpha free cells the product no longer fits, and converting it
+  // to uint32_t would be undefined.
+  return static_cast<uint32_t>(std::clamp(
+      std::floor(alpha * bufferStats->availSharedCells),
+      0.0,
+      static_cast<double>(std::numeric_limits<uint32_t>::max())));
 }
 
 uint32_t QueueTracker::getAvailHdrmCells() const noexcept {

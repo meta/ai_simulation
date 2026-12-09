@@ -393,6 +393,20 @@ on `main` has the detail.
 
 ### Fixed
 
+- A switch queue that shares its buffer dynamically with an `alpha` above 1
+  (`PriorityGroupBufferConfig` and `EgressQueueBufferConfig` in
+  `packsim/if/switch_config.thrift`) no longer takes more shared cells than
+  the buffer has free. Its dynamic limit, `floor(alpha * F)` for F free shared
+  cells, can exceed F, and a packet that took more than F wrapped the buffer's
+  count of free shared cells, so the dynamic limits of all its queues stopped
+  binding until the cells drained. Such a packet now takes the cells the pool
+  lacks from headroom where the packet may use it (a lossless PG, which on a
+  CBFC port takes only packets CBFC treats as lossless, or an egress queue
+  whose buffer has `headroomPoolCells`), and is dropped when they do not fit
+  there, which ends the run while `SwitchConfig.enableFatalOnDrop` is at its
+  default of true. The limit also saturates at the largest `uint32_t` instead
+  of overflowing when `alpha * F` exceeds it. Runs in which no packet took more
+  shared cells than were free give the same results.
 - A `Permutation` workload's receives (`packsim/if/workload.thrift`) now use
   the data queue pair count of the incoming rank pair, fixing runs that stalled
   when a rank's incoming and outgoing rank pairs had different numbers of data
