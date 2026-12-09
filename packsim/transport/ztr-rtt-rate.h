@@ -30,16 +30,45 @@ namespace packsim {
  *   2. d > maxDelay: r = maxDec * W / (d * BW_G), at most maxInc * r.
  *   3. d > targetRtt(r): r = maxDec * W / (d * BW_G).
  *   4. Otherwise r = (W + ai) / (d * BW_G), where ai becomes hai once
- *      haiPeriod has passed without a decrease.
+ *      haiPeriod has passed without a decrease (defined below).
  *
  * Rules 1 to 3 apply only while d is above congestionDelayThreshold, and rules
  * 3 and 4 keep r within [maxDec * r, maxInc * r]. Then r is kept within
  * [2^-20, 1] and D becomes d. The target grows as r falls:
  * targetRtt(r) = congestionDelayThreshold * (1 + alpha * (1 / sqrt(r) - 1)).
  *
+ * With TX_DEC (decrease on transmit), the end of a send turn decreases r once
+ * per probe when the probe has waited longer than targetRtt(r) for its echo: by
+ * maxDec while that wait is at most maxDelay; above it, to
+ * min(r, rateOnFirstCongestion) the first time on this queue pair, and
+ * otherwise by rule 2 with d = max(wait, D), which never raises r. D then
+ * becomes max(wait, D), or the wait when no update came before. Rule 4 is AI
+ * (additive increase), or HAI (hyper additive increase) once haiPeriod has
+ * passed without a decrease. A decrease is any run of rules 1 to 3 or of
+ * TX_DEC, even one that raises r; rule 4 is never one, even when it lowers r.
+ * Each decrease restarts the HAI period, and the first event that applies a
+ * rule also starts it.
+ *
  * A probe times out probeTimeout after it was requested if it has not left by
  * then, and probeTimeout after it left if its echo has not arrived: either way
  * the next send turn asks for a new one.
+ *
+ * Example usage:
+ *
+ *      ZtrRttRate rate(params);
+ *      // At the end of every send turn:
+ *      rate.onTxEvent(simCtx.now());
+ *      if (const auto request = rate.takeProbeRequest(simCtx.now())) {
+ *        // Arm a timer for request->timeoutAt and send the probe; once it is
+ *        // on the wire, re-arm the timer:
+ *        const auto timeoutAt =
+ *            rate.onProbeSent(request->probeId, simCtx.now());
+ *      }
+ *      // When its echo arrives:
+ *      rate.onRttSample(probeId, rtt, simCtx.now());
+ *      // Or, when its timer fires first:
+ *      rate.onProbeTimeout(probeId);
+ *      const double fractionOfBandwidth = rate.rate();
  */
 class ZtrRttRate {
  public:
@@ -76,6 +105,9 @@ class ZtrRttRate {
     Duration maxDelay;
     // The rate rule 1 sets, as a fraction of BW_G, e.g. 65536 / 2^20.
     double rateOnFirstCongestion{};
+    // Whether the end of a send turn may decrease the rate before the probe's
+    // echo arrives (TX_DEC).
+    bool isTxDecEnabled{};
     // How long a probe may wait to leave once requested, and then for its echo,
     // before it times out, e.g. 1 ms.
     Duration probeTimeout;
@@ -90,6 +122,9 @@ class ZtrRttRate {
     uint64_t dec{0};
     // Rule 2, from an RTT sample or a send turn.
     uint64_t hyperDec{0};
+    // Send turns that ran TX_DEC, whichever rule computed it, even ones that
+    // left the rate unchanged.
+    uint64_t txDec{0};
     // Rule 4 adding aiBytes.
     uint64_t ai{0};
     // Rule 4 adding haiBytes.
@@ -170,6 +205,19 @@ class ZtrRttRate {
    */
   bool onRttSample(uint32_t probeId, Duration rtt, Time now);
 
+  /**
+   * Apply TX_DEC at the end of a send turn.
+   *
+   * @param now  When the turn ended.
+   *
+   * @return     True when TX_DEC ran, as counters().txDec counts, even if the
+   *             rate stayed the same, e.g. when first congestion found it at
+   *             or below rateOnFirstCongestion.
+   *
+   * @throw std::runtime_error if `now` is before the outstanding probe left.
+   */
+  bool onTxEvent(Time now);
+
   // The rate as a fraction of BW_G, within [2^-20, 1].
   double rate() const noexcept {
     return rate_;
@@ -214,6 +262,9 @@ class ZtrRttRate {
   // Rules 1 to 4 for RTT sample `rtt`.
   void updateFromRttSample(Duration rtt, Time now);
 
+  // TX_DEC for a probe that has waited `age`, with delay `txDelay` for rule 2.
+  void decreaseOnTxEvent(Duration age, Duration txDelay) noexcept;
+
   // Rule 1: set `rate` once per queue pair.
   void applyFirstCongestion(double rate) noexcept;
 
@@ -228,14 +279,18 @@ class ZtrRttRate {
   double rate_{1.0};
   // D; nothing until the first event that applies a rule.
   std::optional<Duration> lastDelay_;
-  // When rules 1 to 3 last ran, which restarts the HAI period; the first event
-  // that applies a rule also sets it.
+  // When rules 1 to 3 or TX_DEC last ran, which restarts the HAI period; the
+  // first event that applies a rule also sets it.
   std::optional<Time> lastDecreaseAt_;
   // Whether rule 1 has run on this queue pair.
   bool isFirstCongestionDone_{false};
   ProbeState probeState_{ProbeState::IDLE};
   // The id of the probe last requested; ids count from 1.
   uint32_t probeId_{0};
+  // When that probe left the NIC, once it is outstanding.
+  Time probeSentAt_;
+  // Whether a send turn has decreased r for the outstanding probe.
+  bool isTxDecDoneForProbe_{false};
   Counters counters_;
 };
 

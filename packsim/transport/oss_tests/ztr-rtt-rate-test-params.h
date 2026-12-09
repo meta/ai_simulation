@@ -47,6 +47,7 @@ class ZtrRttRateTestParams {
         .congestionDelayThreshold = Duration::fromUs(15),
         .maxDelay = Duration::fromUs(250),
         .rateOnFirstCongestion = kRateOnFirstCongestion,
+        .isTxDecEnabled = true,
         .probeTimeout = Duration::fromMs(1),
         .bandwidthBytesPerFs = kBandwidthBytesPerFs,
     };

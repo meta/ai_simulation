@@ -50,6 +50,8 @@ std::optional<Time> ZtrRttRate::onProbeSent(
     return std::nullopt;
   }
   probeState_ = ProbeState::OUTSTANDING;
+  probeSentAt_ = sentAt;
+  isTxDecDoneForProbe_ = false;
   return sentAt + params_.probeTimeout;
 }
 
@@ -73,6 +75,27 @@ bool ZtrRttRate::onRttSample(
   updateFromRttSample(rtt, now);
   rate_ = clampToRange(rate_, ZtrRttRate::kMinRate, kMaxRate);
   lastDelay_ = rtt;
+  return true;
+}
+
+bool ZtrRttRate::onTxEvent(const Time now) {
+  if (!params_.isTxDecEnabled || probeState_ != ProbeState::OUTSTANDING ||
+      isTxDecDoneForProbe_) {
+    return false;
+  }
+  const Duration age = Duration::between(probeSentAt_, now);
+  if (toFs(age) <= targetRttFs(rate_) ||
+      age <= params_.congestionDelayThreshold) {
+    return false;
+  }
+  initializeOnFirstUpdate(age, now);
+  const Duration txDelay = std::max(age, *lastDelay_);
+  decreaseOnTxEvent(age, txDelay);
+  ++counters_.txDec;
+  isTxDecDoneForProbe_ = true;
+  lastDecreaseAt_ = now;
+  rate_ = clampToRange(rate_, ZtrRttRate::kMinRate, kMaxRate);
+  lastDelay_ = txDelay;
   return true;
 }
 
@@ -103,7 +126,8 @@ void ZtrRttRate::updateFromRttSample(const Duration rtt, const Time now) {
     // "ZTR-RTT CC Parameter and Counter Configuration" reads "At the first
     // time RTT passed MAX_DELAY, ZTR_RTTCC will set the rate to this value",
     // so a sample sets r to rateOnFirstCongestion outright, even from below
-    // it, as worded. Whether the NIC also raises r is not documented.
+    // it, while a send turn only lowers r to it (decreaseOnTxEvent()). Which
+    // one the NIC does is not documented.
     applyFirstCongestion(params_.rateOnFirstCongestion);
     lastDecreaseAt_ = now;
     return;
@@ -132,6 +156,23 @@ void ZtrRttRate::updateFromRttSample(const Duration rtt, const Time now) {
       (window + increaseBytes) / (toFs(rtt) * params_.bandwidthBytesPerFs),
       params_.maxDec * rate,
       params_.maxInc * rate);
+}
+
+void ZtrRttRate::decreaseOnTxEvent(
+    const Duration age,
+    const Duration txDelay) noexcept {
+  const double rate = rate_;
+  const double window = windowBytes();
+  if (age > params_.maxDelay && !isFirstCongestionDone_) {
+    applyFirstCongestion(std::min(rate, params_.rateOnFirstCongestion));
+    return;
+  }
+  if (age > params_.maxDelay) {
+    rate_ = std::min(rate, std::max(0.0, decreasedRate(window, txDelay)));
+    ++counters_.hyperDec;
+    return;
+  }
+  rate_ = params_.maxDec * rate;
 }
 
 void ZtrRttRate::applyFirstCongestion(const double rate) noexcept {

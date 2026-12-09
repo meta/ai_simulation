@@ -9,8 +9,10 @@
 
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "packsim/kernel/duration.h"
@@ -21,6 +23,8 @@ namespace packsim {
 
 namespace {
 
+using ::testing::HasSubstr;
+using ::testing::ThrowsMessage;
 using Defaults = ZtrRttRateTestParams;
 
 // Just above the target delay at full rate, the congestion threshold of 15 us.
@@ -409,6 +413,185 @@ TEST_F(ZtrRttRateTest, TheHyperDecreaseRestartsTheHaiPeriod) {
 
   EXPECT_EQ(0u, rate_.counters().hai);
   EXPECT_EQ(1u, rate_.counters().ai);
+}
+
+TEST_F(ZtrRttRateTest, TxDecDecreasesByMaxDecOnceTheProbeOutlivesTheTarget) {
+  sendProbe(Time::fromUs(0));
+
+  EXPECT_TRUE(rate_.onTxEvent(Time::fromUs(16)));
+
+  EXPECT_DOUBLE_EQ(Defaults::kMaxDec, rate_.rate());
+  EXPECT_EQ(ZtrRttRate::Counters{.txDec = 1}, rate_.counters());
+}
+
+TEST_F(ZtrRttRateTest, TxDecWaitsUntilTheProbeIsOlderThanTheTarget) {
+  sendProbe(Time::fromUs(0));
+
+  EXPECT_FALSE(rate_.onTxEvent(Time::fromUs(15)));
+
+  EXPECT_EQ(1.0, rate_.rate());
+}
+
+TEST_F(ZtrRttRateTest, TxDecDecreasesOncePerProbe) {
+  sendProbe(Time::fromUs(0));
+  ASSERT_TRUE(rate_.onTxEvent(Time::fromUs(16)));
+
+  EXPECT_FALSE(rate_.onTxEvent(Time::fromUs(40)));
+
+  EXPECT_EQ(1u, rate_.counters().txDec);
+}
+
+TEST_F(ZtrRttRateTest, TxDecRunsAgainForTheNextProbe) {
+  sendProbe(Time::fromUs(0));
+  ASSERT_TRUE(rate_.onTxEvent(Time::fromUs(16)));
+  rate_.onProbeTimeout(probeId_);
+  sendProbe(Time::fromMs(1));
+
+  EXPECT_TRUE(rate_.onTxEvent(Time::fromMs(1) + Duration::fromUs(40)));
+
+  EXPECT_EQ(
+      (ZtrRttRate::Counters{.txDec = 2, .probeTimeout = 1}), rate_.counters());
+}
+
+TEST_F(ZtrRttRateTest, TxDecDoesNothingWhenDisabled) {
+  ZtrRttRate::Params params = Defaults::defaults();
+  params.isTxDecEnabled = false;
+  rate_ = ZtrRttRate(params);
+  sendProbe(Time::fromUs(0));
+
+  EXPECT_FALSE(rate_.onTxEvent(Time::fromUs(100)));
+
+  EXPECT_EQ(1.0, rate_.rate());
+}
+
+TEST_F(ZtrRttRateTest, TxDecCanBeTheFirstUpdate) {
+  sendProbe(Time::fromUs(0));
+
+  ASSERT_TRUE(rate_.onTxEvent(Time::fromUs(16)));
+
+  EXPECT_EQ(std::optional{Duration::fromUs(16)}, rate_.lastDelay());
+}
+
+TEST_F(ZtrRttRateTest, TxDecMakesTheDelayTheProbeAgeWhenThatIsLonger) {
+  probe(Time::fromUs(0), Duration::fromUs(5));
+  sendProbe(Time::fromMs(1));
+
+  ASSERT_TRUE(rate_.onTxEvent(Time::fromMs(1) + Duration::fromUs(40)));
+
+  EXPECT_EQ(std::optional{Duration::fromUs(40)}, rate_.lastDelay());
+}
+
+TEST_F(ZtrRttRateTest, TxDecKeepsTheDelayWhenThatIsLonger) {
+  congestFirst();
+  sendProbe(Time::fromMs(1));
+
+  // With d = D = 300 us, rule 2 cuts r by maxDec; with the 260 us wait alone
+  // it would not cut r at all.
+  ASSERT_TRUE(rate_.onTxEvent(Time::fromMs(1) + Duration::fromUs(260)));
+
+  EXPECT_DOUBLE_EQ(
+      Defaults::kMaxDec * Defaults::kRateOnFirstCongestion, rate_.rate());
+  EXPECT_EQ(std::optional{Duration::fromUs(300)}, rate_.lastDelay());
+}
+
+TEST_F(ZtrRttRateTest, TheEchoAfterATxDecIsStillJudged) {
+  sendProbe(Time::fromUs(0));
+  ASSERT_TRUE(rate_.onTxEvent(Time::fromUs(16)));
+
+  receiveEcho(Duration::fromUs(20));
+
+  EXPECT_DOUBLE_EQ(Defaults::kMaxDec * Defaults::kMaxDec, rate_.rate());
+  EXPECT_EQ((ZtrRttRate::Counters{.dec = 1, .txDec = 1}), rate_.counters());
+}
+
+TEST_F(ZtrRttRateTest, TxDecOnASevereAgeAppliesFirstCongestion) {
+  sendProbe(Time::fromUs(0));
+
+  ASSERT_TRUE(rate_.onTxEvent(Time::fromUs(300)));
+
+  EXPECT_DOUBLE_EQ(Defaults::kRateOnFirstCongestion, rate_.rate());
+  EXPECT_EQ(
+      (ZtrRttRate::Counters{.txDec = 1, .firstCongestion = 1}),
+      rate_.counters());
+}
+
+TEST_F(ZtrRttRateTest, FirstCongestionOnATxEventOnlyLowersTheRate) {
+  ZtrRttRate::Params params = Defaults::defaults();
+  params.rateOnFirstCongestion = 0.99;
+  rate_ = ZtrRttRate(params);
+  probe(Time::fromUs(0), Duration::fromUs(20));
+  ASSERT_DOUBLE_EQ(Defaults::kMaxDec, rate_.rate());
+  sendProbe(Time::fromUs(100));
+
+  ASSERT_TRUE(rate_.onTxEvent(Time::fromUs(400)));
+
+  EXPECT_DOUBLE_EQ(Defaults::kMaxDec, rate_.rate());
+  EXPECT_EQ(
+      (ZtrRttRate::Counters{.dec = 1, .txDec = 1, .firstCongestion = 1}),
+      rate_.counters());
+}
+
+TEST_F(ZtrRttRateTest, TxDecOnASevereAgeAfterFirstCongestionIsAHyperDec) {
+  congestFirst();
+  sendProbe(Time::fromMs(1));
+
+  ASSERT_TRUE(rate_.onTxEvent(Time::fromMs(1) + Duration::fromUs(600)));
+
+  EXPECT_DOUBLE_EQ(
+      Defaults::kMaxDec * Defaults::kRateOnFirstCongestion * 300 / 600,
+      rate_.rate());
+  EXPECT_EQ(1u, rate_.counters().hyperDec);
+}
+
+TEST_F(ZtrRttRateTest, TxDecNeverTakesTheRateBelowTheMinimum) {
+  congestFirst();
+  probe(Time::fromMs(1), Duration::fromMs(300));
+  probe(Time::fromSec(1), Duration::fromSec(300));
+  ASSERT_DOUBLE_EQ(ZtrRttRate::kMinRate, rate_.rate());
+  sendProbe(Time::fromSec(400));
+
+  ASSERT_TRUE(rate_.onTxEvent(Time::fromSec(400) + Duration::fromMs(2)));
+
+  EXPECT_DOUBLE_EQ(ZtrRttRate::kMinRate, rate_.rate());
+}
+
+TEST_F(ZtrRttRateTest, TxDecRestartsTheHaiPeriod) {
+  probe(Time::fromUs(0), Duration::fromUs(5));
+  sendProbe(Time::fromMs(5));
+  ASSERT_TRUE(rate_.onTxEvent(Time::fromMs(5) + Duration::fromUs(40)));
+  rate_.onProbeTimeout(probeId_);
+
+  // 8 ms after the first sample, but under 7 ms after the TX_DEC.
+  probe(Time::fromMs(8), Duration::fromUs(5));
+
+  EXPECT_EQ(
+      (ZtrRttRate::Counters{.txDec = 1, .ai = 2, .probeTimeout = 1}),
+      rate_.counters());
+}
+
+TEST_F(ZtrRttRateTest, TxDecWaitsForTheProbeToLeave) {
+  ASSERT_TRUE(rate_.takeProbeRequest(Time::fromUs(0)).has_value());
+
+  EXPECT_FALSE(rate_.onTxEvent(Time::fromUs(100)));
+
+  EXPECT_EQ(1.0, rate_.rate());
+}
+
+TEST_F(ZtrRttRateTest, TxDecDoesNothingOnceTheEchoHasArrived) {
+  probe(Time::fromUs(0), Duration::fromUs(5));
+
+  EXPECT_FALSE(rate_.onTxEvent(Time::fromUs(100)));
+
+  EXPECT_EQ(ZtrRttRate::Counters{.ai = 1}, rate_.counters());
+}
+
+TEST_F(ZtrRttRateTest, TxDecBeforeTheProbeLeftThrows) {
+  sendProbe(Time::fromUs(10));
+
+  EXPECT_THAT(
+      [&] { rate_.onTxEvent(Time::fromUs(5)); },
+      ThrowsMessage<std::runtime_error>(
+          HasSubstr("Time difference is negative")));
 }
 
 TEST_F(ZtrRttRateTest, TheRateNeverFallsBelowTheMinimum) {
