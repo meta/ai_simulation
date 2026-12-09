@@ -217,7 +217,8 @@ class DcqcnCongestionControl final : public CongestionControl {
  public:
   /**
    * Builds the controller at the line rate and, when DCQCN is enabled, starts
-   * its alpha and rate-increase timers.
+   * its alpha and rate-increase timers, or with `rpAlphaFromFirstCnp` leaves
+   * them to the first CNP.
    *
    * @param socket      The socket the controller paces and wakes.
    * @param simCtx      The socket's simulation context.
@@ -341,6 +342,8 @@ class DcqcnCongestionControl final : public CongestionControl {
   void activeIncreaseTime();
   // Non-virtual so the destructor can reuse it.
   void cancelRateTimers();
+  // Start the alpha timer: its first tick is one alpha period from now.
+  void startAlphaTicker();
   // Make the next rate-increase tick one period from now, starting the timer
   // if it has never run.
   void restartRateIncreaseTicker();
@@ -362,12 +365,18 @@ class DcqcnCongestionControl final : public CongestionControl {
   // NIC speed
   DataRate maxRate_;
   double alpha_{1.0};
-  // Runs timerAlphaUpdate every rpDceTcpRtt; built only with dcqcnEnable,
-  // stopped by cancelRateTimers().
+  // Runs timerAlphaUpdate every alphaPeriod_; built only with dcqcnEnable,
+  // when the controller is built or, with rpAlphaFromFirstCnp, at the first
+  // CNP; stopped by cancelRateTimers().
   std::optional<Ticker> alphaTicker_;
-  // Runs rateIncreaseTimer every rpTimerReset; built with dcqcnEnable or at
-  // the first CNP, restarted by every CNP rate cut, stopped by
-  // cancelRateTimers().
+  // rpDceTcpRtt, truncated to whole microseconds; set only with dcqcnEnable.
+  Duration alphaPeriod_;
+  // True from construction until the first CNP when dcqcnEnable and
+  // rpAlphaFromFirstCnp are both set: that CNP starts the alpha timer.
+  bool isAlphaTickerAwaitingFirstCnp_{false};
+  // Runs rateIncreaseTimer every rpTimerReset; built when the controller is
+  // built (dcqcnEnable without rpAlphaFromFirstCnp) or at the first CNP,
+  // restarted by every CNP rate cut, stopped by cancelRateTimers().
   std::optional<Ticker> rateIncreaseTicker_;
   uint32_t numTimeBasedRateIncrEvents_{0};
   RpStageType rpStage_{RpStageType::FAST_RECOVERY};

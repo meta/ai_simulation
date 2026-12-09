@@ -23,6 +23,10 @@ on `main` has the detail.
   CE-marked packet, as before.
 - `DcqcnConfig.rpWholePackets` (default false): a DCQCN queue pair waits for a
   full packet's tokens instead of cutting a shorter packet mid-message.
+- `DcqcnConfig.rpAlphaFromFirstCnp`: with `dcqcnEnable`, true keeps a queue
+  pair's DCQCN alpha at its initial value until its first CNP and starts its
+  alpha-update and rate-increase timers then, instead of when the queue pair
+  is created. False, the default, keeps starting them at creation.
 - `RoceV2TransportConfig.maxUnackedPktsPerQp`: the most data packets a RoCEv2
   queue pair keeps unacknowledged. Beyond it, new data waits for a coalesced
   ACK (`NicConfig.ackCoalescingFactor`, which a limit needs, at most the limit)

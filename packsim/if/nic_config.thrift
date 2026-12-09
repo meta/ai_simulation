@@ -70,7 +70,8 @@ struct DcqcnConfig {
 
   //other related
   // With the `dcqcn` arm of RoceV2CongestionControlConfig, true starts a QP's
-  // alpha-update and rate-increase timers when the QP is created. They stop
+  // alpha-update and rate-increase timers when the QP is created, unless
+  // rpAlphaFromFirstCnp defers them to the QP's first CNP. They stop
   // when an ACK or a receive completion leaves the QP with no send or receive
   // outstanding, and later work does not restart them; a CNP that cuts the
   // rate (the QP's first CNP, or one arriving at least
@@ -100,6 +101,16 @@ struct DcqcnConfig {
   // bucket's wakeup (max(mtu, a full packet) tokens: up to that many tokens'
   // time late), an ACK or a send completion.
   23: bool rpWholePackets = false;
+  // With dcqcnEnable, true starts a QP's alpha-update timer at the QP's first
+  // CNP instead of when the QP is created, so alpha keeps its initial value,
+  // rpInitialAlpha / 2^(rpGd - 1), until that CNP, as NVIDIA's DCQCN parameter
+  // reference describes the initial alpha: "the initial value of alpha that
+  // should be used when receiving the first CNP for a flow". The first CNP
+  // starts the timer even when the QP has gone idle before it; the timer then
+  // stops as dcqcnEnable describes. The rate-increase timer starts at the first
+  // rate cut, as without dcqcnEnable. False, the default, starts both timers
+  // when the QP is created. No effect without dcqcnEnable.
+  24: bool rpAlphaFromFirstCnp = false;
   // true paces CNPs per queue pair, each timed from its own last CNP, instead
   // of per port. Default false.
   27: bool npCnpPacingPerQp = false;

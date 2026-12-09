@@ -149,15 +149,23 @@ DcqcnCongestionControl::DcqcnCongestionControl(
       [this] { socket_->wakeupForSend(); });
 
   if (*cfg.dcqcnEnable()) {
-    alphaTicker_.emplace(
-        *simCtx_,
-        Ticker::Options{
-            .period = Duration::fromUs(
-                cfg.rpDceTcpRtt().value(), Rounding::TruncateToUnit{}),
-            .onTick = [this] { timerAlphaUpdate(); }});
-    restartRateIncreaseTicker();
+    alphaPeriod_ =
+        Duration::fromUs(cfg.rpDceTcpRtt().value(), Rounding::TruncateToUnit{});
+    if (*cfg.rpAlphaFromFirstCnp()) {
+      isAlphaTickerAwaitingFirstCnp_ = true;
+    } else {
+      startAlphaTicker();
+      restartRateIncreaseTicker();
+    }
   }
   registerTracerSnapshots();
+}
+
+void DcqcnCongestionControl::startAlphaTicker() {
+  alphaTicker_.emplace(
+      *simCtx_, Ticker::Options{.period = alphaPeriod_, .onTick = [this] {
+                                  timerAlphaUpdate();
+                                }});
 }
 
 DcqcnCongestionControl::~DcqcnCongestionControl() {
@@ -206,6 +214,10 @@ void DcqcnCongestionControl::onBytesSent(const uint32_t dataBytes) {
 }
 
 void DcqcnCongestionControl::onCongestionSignal() {
+  if (isAlphaTickerAwaitingFirstCnp_) {
+    isAlphaTickerAwaitingFirstCnp_ = false;
+    startAlphaTicker();
+  }
   cnpAlphaUpdate();
   if (!rateReduceMonitorTimerRunning_) {
     startRateReduceMonitorTimer();
