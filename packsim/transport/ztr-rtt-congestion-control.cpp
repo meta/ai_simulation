@@ -9,11 +9,16 @@
 
 #include <cstdint>
 
+#include <folly/memory/not_null.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 
 #include "packsim/if/gen-cpp2/roce_v2_config_types.h"
 #include "packsim/kernel/data-rate.h"
 #include "packsim/kernel/duration.h"
+#include "packsim/kernel/sim-context.h"
+#include "packsim/transport/congestion-control.h"
+#include "packsim/transport/roce-constants.h"
+#include "packsim/transport/token-bucket-pacer.h"
 #include "packsim/transport/ztr-rtt-rate.h"
 
 namespace packsim {
@@ -30,6 +35,36 @@ constexpr double kBitsPerByte = 8;
 constexpr double kFsPerSecond = 1e15;
 
 } // namespace
+
+ZtrRttCongestionControl::ZtrRttCongestionControl(
+    CongestionControlSocket& socket,
+    SimContext& simCtx,
+    const Options& options)
+    : socket_(&socket),
+      simCtx_(&simCtx),
+      bandwidth_(resolveBandwidth(options.cfg, options.nicSpeed)),
+      pacer_(
+          simCtx,
+          options.dst,
+          TokenBucketPacer::Options{
+              .bucketSizeBytes = *options.cfg.rateLimiterBucketSizeBytes(),
+              .refreshPeriodNs = static_cast<double>(
+                  *options.cfg.rateLimiterRefreshPeriodNs()),
+              .rate = bandwidth_,
+              // The socket wakes, and may send, once the bucket pays for a
+              // whole send turn.
+              .wakeupBytes = fullTurnTokens(options.encapBytes),
+              .encapBytes = options.encapBytes},
+          [this] { socket_->wakeupForSend(); }) {}
+
+ZtrRttCongestionControl::~ZtrRttCongestionControl() {
+  pacer_.cancelRefresh();
+}
+
+uint32_t ZtrRttCongestionControl::fullTurnTokens(
+    const uint32_t encapBytes) noexcept {
+  return kSendTurnBytes / kMaxRdmaPayload * (kMaxRdmaPayload + encapBytes);
+}
 
 DataRate ZtrRttCongestionControl::resolveBandwidth(
     const packsim::thrift::ZtrRttCcConfig& cfg,
@@ -60,6 +95,18 @@ ZtrRttRate::Params ZtrRttCongestionControl::decodeParams(
       .bandwidthBytesPerFs =
           bandwidthGbps * kBpsPerGbps / kBitsPerByte / kFsPerSecond,
   };
+}
+
+size_t ZtrRttCongestionControl::adjustQuota(const size_t requestedQuota) const {
+  return pacer_.adjustQuota(requestedQuota);
+}
+
+void ZtrRttCongestionControl::onBytesSent(const uint32_t dataBytes) {
+  pacer_.onBytesSent(dataBytes);
+}
+
+bool ZtrRttCongestionControl::isSendBlocked() const noexcept {
+  return !pacer_.hasWakeupBytes();
 }
 
 } // namespace packsim

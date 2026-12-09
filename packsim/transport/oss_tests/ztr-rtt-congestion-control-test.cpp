@@ -8,13 +8,21 @@
 #include "packsim/transport/ztr-rtt-congestion-control.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
 
 #include <gtest/gtest.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 
 #include "packsim/if/gen-cpp2/roce_v2_config_types.h"
 #include "packsim/kernel/data-rate.h"
+#include "packsim/kernel/device-id.h"
+#include "packsim/kernel/duration.h"
+#include "packsim/kernel/scheduler.h"
+#include "packsim/kernel/sim-context.h"
+#include "packsim/kernel/time.h"
+#include "packsim/transport/congestion-control.h"
 #include "packsim/transport/oss_tests/ztr-rtt-rate-test-params.h"
 #include "packsim/transport/ztr-rtt-rate.h"
 
@@ -25,8 +33,57 @@ namespace {
 using Defaults = ZtrRttRateTestParams;
 
 constexpr uint32_t kEncapBytes = 102;
+const FlexDeviceId kSrc{{1, 0, 0, 1}};
+const FlexDeviceId kDst{{1, 0, 0, 2}};
+
+// Counts the CNPs and wakeups the controller asks its socket for.
+class RecordingSocket final : public CongestionControlSocket {
+ public:
+  void emitCongestionNotification() override {
+    ++cnps;
+  }
+  void wakeupForSend() override {
+    ++wakeups;
+  }
+
+  int cnps{0};
+  int wakeups{0};
+};
 
 } // namespace
+
+class ZtrRttCongestionControlTest : public ::testing::Test {
+ protected:
+  void makeController(const packsim::thrift::ZtrRttCcConfig& cfg = {}) {
+    cc_ = std::make_unique<ZtrRttCongestionControl>(
+        socket_,
+        simCtx_,
+        ZtrRttCongestionControl::Options{
+            .cfg = cfg,
+            .src = kSrc,
+            .dst = kDst,
+            .localQpn = 7,
+            .nicSpeed = DataRate("800Gbps"),
+            .encapBytes = kEncapBytes});
+  }
+
+  // Run `fn` when the clock reaches `when`, then stop there.
+  template <typename TFunc>
+  void runAt(const Time when, TFunc fn) {
+    simCtx_.schedule(Duration::between(simCtx_.now(), when), std::move(fn));
+    scheduler_.runUntil(when + Duration(1));
+  }
+
+  // Run every event before `when`.
+  void runUntil(const Time when) {
+    scheduler_.runUntil(when);
+  }
+
+  Scheduler scheduler_;
+  SimContext simCtx_{&scheduler_, 0};
+  RecordingSocket socket_;
+  std::unique_ptr<ZtrRttCongestionControl> cc_;
+};
 
 TEST(ZtrRttCcConfigTest, TheDefaultsAreThePublicIntegerEncodings) {
   const packsim::thrift::ZtrRttCcConfig cfg;
@@ -97,6 +154,46 @@ TEST(ZtrRttCcConfigTest, BandwidthIsTheConfiguredRateWhenSet) {
   EXPECT_EQ(
       DataRate("400Gbps"),
       ZtrRttCongestionControl::resolveBandwidth(cfg, DataRate("800Gbps")));
+}
+
+TEST_F(ZtrRttCongestionControlTest, ASocketWaitsForAFullTurnOfTokens) {
+  makeController();
+  EXPECT_TRUE(cc_->isSendBlocked());
+
+  // 800 Gbps fills the 67168-byte bucket in 672 ns.
+  runUntil(Time::fromNs(672));
+  EXPECT_TRUE(cc_->isSendBlocked());
+  runUntil(Time::fromNs(673));
+  ASSERT_FALSE(cc_->isSendBlocked());
+
+  runAt(Time::fromNs(700), [&] {
+    ASSERT_EQ(65536u, cc_->adjustQuota(65536));
+    cc_->onBytesSent(65536);
+  });
+  EXPECT_TRUE(cc_->isSendBlocked());
+}
+
+TEST_F(
+    ZtrRttCongestionControlTest,
+    TheSocketIsWokenOnceTheBucketHoldsAFullTurn) {
+  makeController();
+
+  runUntil(Time::fromNs(672));
+  EXPECT_EQ(0, socket_.wakeups);
+  runUntil(Time::fromNs(700));
+  EXPECT_EQ(1, socket_.wakeups);
+}
+
+TEST_F(ZtrRttCongestionControlTest, ALargerBucketLetsTheSocketSendAtAFullTurn) {
+  packsim::thrift::ZtrRttCcConfig cfg;
+  cfg.rateLimiterBucketSizeBytes() = 2 * 16 * (4096 + kEncapBytes);
+  makeController(cfg);
+
+  // Half the bucket, a full turn, at 672 ns at 800 Gbps.
+  runUntil(Time::fromNs(700));
+
+  EXPECT_FALSE(cc_->isSendBlocked());
+  EXPECT_EQ(1, socket_.wakeups);
 }
 
 } // namespace packsim
