@@ -140,11 +140,15 @@ on `main` has the detail.
   channels read and a config leaves empty. A rail-split collective keeps the
   entries of each rail, renumbered, and rejects one between ranks of two rails.
 - A warning when a workload's ranks have several NIC addresses in
-  `rankToIdList` but it sends on NIC 0 alone: no `channelSettings`, and every
-  queue pair that crosses the network on NIC pair (0, 0); and one when a
-  channel workload's ranks are on nodes with several NIC endpoints but have one
-  NIC address each in `rankToIdList`, which leaves their channels on NIC 0. The
-  simulation still runs.
+  `rankToIdList` but it sends on NIC 0 alone: it has no `channelSettings`, and
+  every queue pair it sends on across the network is on NIC pair (0, 0). An
+  `AllReduce`, `AllGather` or `ReduceScatter` sends only on the first NIC pair
+  of each rank pair, in (srcNicIdx, dstNicIdx) order, unless it is a RING with
+  `nicSelectionMode` `ALL_AVAILABLE_NICS`; every other workload counts all its
+  queue pairs. A second warning fires when a channel workload's ranks are on
+  nodes with several NIC endpoints but have one NIC address each in
+  `rankToIdList`, which leaves their channels on NIC 0. The simulation still
+  runs.
 - The `--packsim_profile` flags of the `packsim` binary, which write into
   `Simulation.profiler`: with the profiler on, the run writes a Kineto-format
   Chrome JSON trace (gzip by default) next to the result file, also when the

@@ -74,6 +74,37 @@ void setNumNics(packsim::workload::thrift::Workload& wkld, uint32_t numNics) {
   }
 }
 
+/**
+ * Queue pair templates, one each way between the two ranks of each of
+ * `rankPairs` on NIC pair (k, k) for each k in `nicIdxs`: e.g. rank pair
+ * (0, 1) and {0, 1} give ranks 0 and 1 queue pairs on NIC pairs (0, 0) and
+ * (1, 1).
+ *
+ * @param rankPairs  The rank pairs, each of which gets templates both ways.
+ * @param nicIdxs    The NIC indices k of the NIC pairs (k, k).
+ *
+ * @return           The templates.
+ */
+std::vector<packsim::thrift::QueuePairTemplate> makeQpTemplates(
+    const std::vector<packsim::thrift::RankPair>& rankPairs,
+    const std::vector<uint32_t>& nicIdxs) {
+  std::vector<packsim::thrift::QueuePairTemplate> qpTemplates;
+  qpTemplates.reserve(2 * rankPairs.size() * nicIdxs.size());
+  for (const auto& rankPair : rankPairs) {
+    const uint32_t srcRank = *rankPair.srcRank();
+    const uint32_t dstRank = *rankPair.dstRank();
+    for (const uint32_t nicIdx : nicIdxs) {
+      qpTemplates.emplace_back(
+          SimFixTestFixture::createQpTemplate(
+              srcRank, dstRank, nicIdx, nicIdx, {0}, {0}));
+      qpTemplates.emplace_back(
+          SimFixTestFixture::createQpTemplate(
+              dstRank, srcRank, nicIdx, nicIdx, {0}, {0}));
+    }
+  }
+  return qpTemplates;
+}
+
 // An all-to-all "a2a" between ranks 0 and 1, each with `numNics` NIC
 // addresses, and with one channel of `numQPsPerChannel` QPs if that is set.
 packsim::thrift::Simulation makeAllToAllSimCfg(
@@ -622,9 +653,9 @@ TEST_F(FixupSimCfgNicZeroWarningTest, WarnsOfAMultiNicWorkloadOnNicZeroAlone) {
       getNicZeroWarnings(),
       ElementsAre(
           "Workload a2a: its ranks have up to 2 NIC addresses in "
-          "rankToIdList, but it sends on NIC 0 alone: all its queue pairs "
-          "that cross the network are on NIC pair (0, 0) and it has no "
-          "channelSettings"));
+          "rankToIdList, but it sends on NIC 0 alone: the queue pairs it "
+          "sends on across the network are all on NIC pair (0, 0) and it has "
+          "no channelSettings"));
 }
 
 TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfAChannelWorkload) {
@@ -636,16 +667,15 @@ TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfAChannelWorkload) {
   EXPECT_THAT(getNicZeroWarnings(), IsEmpty());
 }
 
-TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfQpsOnAnotherNicPair) {
+// An AllToAll counts every NIC pair of a rank pair, whichever ones its chunks
+// use.
+TEST_F(
+    FixupSimCfgNicZeroWarningTest,
+    DoesNotWarnOfAnAllToAllWithQpsOnAnotherNicPair) {
   auto simCfg =
       makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/std::nullopt);
-  auto& qpTemplates = *getOnlyWorkload(simCfg).qpTemplates();
-  for (const uint32_t nicIdx : {0U, 1U}) {
-    qpTemplates.emplace_back(
-        SimFixTestFixture::createQpTemplate(0, 1, nicIdx, nicIdx, {0}, {0}));
-    qpTemplates.emplace_back(
-        SimFixTestFixture::createQpTemplate(1, 0, nicIdx, nicIdx, {0}, {0}));
-  }
+  getOnlyWorkload(simCfg).qpTemplates() =
+      makeQpTemplates({makeRankPair(0, 1)}, {0, 1});
   Random random(/* seed= */ 0);
 
   fixupSimCfg(simCfg, random);
@@ -669,6 +699,100 @@ TEST_F(FixupSimCfgNicZeroWarningTest, WarnsOfARingOverAllNicsOnNicZeroAlone) {
       getNicZeroWarnings(),
       ElementsAre(
           HasSubstr("Workload ag-rail0: "), HasSubstr("Workload ag-rail1: ")));
+}
+
+// A SINGLE_NIC RING sends on the first NIC pair of each rank pair alone, here
+// (0, 0), and never on the queue pairs of NIC pair (1, 1).
+TEST_F(
+    FixupSimCfgNicZeroWarningTest,
+    WarnsOfASingleNicRingWithQpsOnAnotherNicPair) {
+  auto simCfg = SimFixTestFixture::makeTwoRailAllGatherSimCfg(
+      makeQpTemplates({makeRankPair(0, 2), makeRankPair(1, 3)}, {0, 1}));
+  setNumNics(getOnlyWorkload(simCfg), /*numNics=*/2);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(
+      getNicZeroWarnings(),
+      ElementsAre(
+          HasSubstr("Workload ag-rail0: "), HasSubstr("Workload ag-rail1: ")));
+}
+
+TEST_F(
+    FixupSimCfgNicZeroWarningTest,
+    DoesNotWarnOfARingOverAllNicsWithQpsOnAnotherNicPair) {
+  auto simCfg = SimFixTestFixture::makeTwoRailAllGatherSimCfg(
+      makeQpTemplates({makeRankPair(0, 2), makeRankPair(1, 3)}, {0, 1}));
+  auto& wkld = getOnlyWorkload(simCfg);
+  wkld.config()->allGather()->nicSelectionMode() =
+      packsim::workload::thrift::RingNicSelectionMode::ALL_AVAILABLE_NICS;
+  setNumNics(wkld, /*numNics=*/2);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getNicZeroWarnings(), IsEmpty());
+}
+
+// A SINGLE_NIC RING whose rank pairs start at NIC pair (1, 1) sends on NIC 1.
+TEST_F(
+    FixupSimCfgNicZeroWarningTest,
+    DoesNotWarnOfASingleNicRingOnAnotherNicPair) {
+  auto simCfg = SimFixTestFixture::makeTwoRailAllGatherSimCfg(
+      makeQpTemplates({makeRankPair(0, 2), makeRankPair(1, 3)}, {1}));
+  setNumNics(getOnlyWorkload(simCfg), /*numNics=*/2);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getNicZeroWarnings(), IsEmpty());
+}
+
+// ReduceScatter has no nicSelectionMode, so a RING ReduceScatter sends on the
+// first NIC pair of each rank pair alone.
+TEST_F(
+    FixupSimCfgNicZeroWarningTest,
+    WarnsOfARingReduceScatterWithQpsOnAnotherNicPair) {
+  auto simCfg =
+      makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/std::nullopt);
+  auto& wkld = getOnlyWorkload(simCfg);
+  wkld.name() = "rs";
+  auto& reduceScatter = wkld.config()->reduceScatter().ensure();
+  reduceScatter.sizeBytes() = 1000000;
+  reduceScatter.numRails() = 1;
+  reduceScatter.algorithm() =
+      packsim::workload::thrift::AllReduceAlgorithm::RING;
+  wkld.qpTemplates() = makeQpTemplates({makeRankPair(0, 1)}, {0, 1});
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(
+      getNicZeroWarnings(), ElementsAre(HasSubstr("Workload rs-rail0: ")));
+}
+
+// A DOUBLE_BINARY_TREE AllReduce sends on the first NIC pair of each rank pair
+// alone too.
+TEST_F(
+    FixupSimCfgNicZeroWarningTest,
+    WarnsOfATreeAllReduceWithQpsOnAnotherNicPair) {
+  auto simCfg =
+      makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/std::nullopt);
+  auto& wkld = getOnlyWorkload(simCfg);
+  wkld.name() = "ar";
+  auto& allReduce = wkld.config()->allReduce().ensure();
+  allReduce.sizeBytes() = 1000000;
+  allReduce.numRails() = 1;
+  allReduce.algorithm() =
+      packsim::workload::thrift::AllReduceAlgorithm::DOUBLE_BINARY_TREE;
+  wkld.qpTemplates() = makeQpTemplates({makeRankPair(0, 1)}, {0, 1});
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(
+      getNicZeroWarnings(), ElementsAre(HasSubstr("Workload ar-rail0: ")));
 }
 
 TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfAOneNicWorkload) {

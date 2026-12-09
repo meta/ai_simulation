@@ -51,6 +51,7 @@
 #include "packsim/workloads/dataflow.h"
 
 using packsim::workload::thrift::AllReduceAlgorithm;
+using packsim::workload::thrift::RingNicSelectionMode;
 using packsim::workload::thrift::Workload;
 using packsim::workload::thrift::WorkloadSpecificConfig;
 
@@ -1093,16 +1094,63 @@ bool hasNetworkQps(const Workload& w) {
 }
 
 /**
- * Whether `w` has a queue pair whose data crosses the network on a NIC pair
- * other than (0, 0).
+ * Whether a collective config sets algorithm RING with nicSelectionMode
+ * ALL_AVAILABLE_NICS, so that its chunks take turns on one NIC pair per NIC of
+ * each ring edge (see RingRank::buildNicPaths).
+ *
+ * @param cfg  An AllReduce or AllGather config.
+ *
+ * @return     True if `cfg` is a RING over all available NICs.
+ */
+template <typename TCollectiveCfg>
+bool isRingOverAllNics(const TCollectiveCfg& cfg) {
+  return *cfg.algorithm() == AllReduceAlgorithm::RING &&
+      *cfg.nicSelectionMode() == RingNicSelectionMode::ALL_AVAILABLE_NICS;
+}
+
+/**
+ * Whether `w` sends on the first NIC pair of each rank pair alone, in
+ * (srcNicIdx, dstNicIdx) order: an AllReduce, AllGather or ReduceScatter
+ * sends with WorkloadRank::send, which takes that NIC pair's queue pairs,
+ * unless it is a RING over all available NICs (see isRingOverAllNics).
+ * ReduceScatter has no nicSelectionMode, so every ReduceScatter does. Every
+ * other workload counts as sending on every NIC pair, which can miss a workload
+ * on NIC 0 alone but never warns of one that is not: AllToAll, incast and
+ * permutation, for example, rotate their chunks over the data queue pairs of
+ * all NIC pairs (WorkloadRank::sendWithQPIndex), so they reach a later NIC pair
+ * only with more chunks than the data queue pairs before it.
+ *
+ * @param w  The workload.
+ *
+ * @return   True if `w` is an AllReduce, AllGather or ReduceScatter other
+ *           than a RING over all available NICs.
+ */
+bool sendsOnFirstNicPairAlone(const Workload& w) {
+  const auto& config = *w.config();
+  const auto type = config.getType();
+  if (type == WorkloadSpecificConfig::Type::allReduce) {
+    return !isRingOverAllNics(*config.allReduce());
+  }
+  if (type == WorkloadSpecificConfig::Type::allGather) {
+    return !isRingOverAllNics(*config.allGather());
+  }
+  return type == WorkloadSpecificConfig::Type::reduceScatter;
+}
+
+/**
+ * Whether `w` sends data that crosses the network on a NIC pair other than
+ * (0, 0). Only the NIC pairs `w` sends on count: the first one of each rank
+ * pair if it sends there alone (see sendsOnFirstNicPairAlone), every one
+ * otherwise.
  *
  * @param w  The workload, after buildNicQPNMap.
  *
  * @return   True if a rank pair that crosses the network (see
- *           isNetworkRankPair) has a queue pair on a NIC pair other than
- *           (0, 0) in nicQpnPairMap.
+ *           isNetworkRankPair) has, among the NIC pairs `w` sends on in
+ *           nicQpnPairMap, one other than (0, 0).
  */
-bool hasQpsOffFirstNics(const Workload& w) {
+bool sendsOffNicPairZero(const Workload& w) {
+  const bool usesFirstNicPairOnly = sendsOnFirstNicPairAlone(w);
   for (const auto& [rankPair, qpnsByNicPair] : *w.nicQpnPairMap()) {
     if (!isNetworkRankPair(w, rankPair)) {
       continue;
@@ -1110,6 +1158,9 @@ bool hasQpsOffFirstNics(const Workload& w) {
     for (const auto& [nicPair, qpnPairs] : qpnsByNicPair) {
       if (*nicPair.srcNicIdx() != 0 || *nicPair.dstNicIdx() != 0) {
         return true;
+      }
+      if (usesFirstNicPairOnly) {
+        break;
       }
     }
   }
@@ -1119,11 +1170,13 @@ bool hasQpsOffFirstNics(const Workload& w) {
 /**
  * Warn about each workload whose ranks have several NIC addresses in
  * rankToIdList but that sends on NIC 0 alone: it has queue pairs whose data
- * crosses the network (see hasNetworkQps), all of them on NIC pair (0, 0) in
- * nicQpnPairMap, and no channelSettings. A RING collective with
- * nicSelectionMode ALL_AVAILABLE_NICS is no exception: it takes its NIC paths
- * from nicQpnPairMap too. Such a workload may mean to use NIC 0 alone, so it
- * is not rejected.
+ * crosses the network (see hasNetworkQps), sends that data on NIC pair (0, 0)
+ * alone (see sendsOffNicPairZero), and has no channelSettings. So a
+ * SINGLE_NIC RING whose rank pairs start at NIC pair (0, 0) is warned of even
+ * with queue pairs on other NIC pairs, which it never sends on, and a RING
+ * with nicSelectionMode ALL_AVAILABLE_NICS is warned of when every NIC pair of
+ * its rank pairs that cross the network is (0, 0). Such a workload may mean to
+ * use NIC 0 alone, so it is not rejected.
  *
  * @param workloads  The workloads, after buildNicQPNMap and fixRankToIdList.
  */
@@ -1134,14 +1187,14 @@ void warnOfWorkloadsOnFirstNicAlone(const std::vector<Workload>& workloads) {
       maxNumNics = std::max(maxNumNics, nicIds.size());
     }
     if (maxNumNics < 2 || !hasNetworkQps(w) ||
-        w.channelSettings().has_value() || hasQpsOffFirstNics(w)) {
+        w.channelSettings().has_value() || sendsOffNicPairZero(w)) {
       continue;
     }
     XLOGF(
         WARN,
         "Workload {}: its ranks have up to {} NIC addresses in rankToIdList, "
-        "but it sends on NIC 0 alone: all its queue pairs that cross the "
-        "network are on NIC pair (0, 0) and it has no channelSettings",
+        "but it sends on NIC 0 alone: the queue pairs it sends on across the "
+        "network are all on NIC pair (0, 0) and it has no channelSettings",
         *w.name(),
         maxNumNics);
   }
