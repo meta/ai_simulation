@@ -9,7 +9,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <optional>
 
 #include <folly/memory/not_null.h>
@@ -22,7 +21,7 @@
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/ticker.h"
 #include "packsim/kernel/time.h"
-#include "packsim/transport/rate-limiter.h"
+#include "packsim/transport/token-bucket-pacer.h"
 
 namespace packsim {
 
@@ -291,7 +290,7 @@ class DcqcnCongestionControl final : public CongestionControl {
   // Rate currently programmed into the pacing token bucket. Tracks
   // currentRate() except while a stage transition is mid-flight.
   DataRate rateLimit() const {
-    return tokenBucketRl_->getRateParam();
+    return pacer_->rate();
   }
 
  private:
@@ -312,10 +311,6 @@ class DcqcnCongestionControl final : public CongestionControl {
   // if it has never run.
   void restartRateIncreaseTicker();
 
-  // ---- Socket-facing quota accounting ----
-  uint32_t sendSizeToTokens(uint32_t bytes) const;
-  uint64_t getByteQuotaFromTokens(uint64_t tokens) const;
-  double getAvailTokens() const;
   void startRateReduceMonitorTimer();
   void stopRateReduceMonitorTimer();
   // Register TARGET_RATE / CURRENT_RATE tracer snapshots on simCtx_.
@@ -323,7 +318,8 @@ class DcqcnCongestionControl final : public CongestionControl {
 
   folly::not_null<CongestionControlSocket*> socket_;
   folly::not_null<SimContext*> simCtx_;
-  std::unique_ptr<TokenBucketRateLimiter> tokenBucketRl_;
+  // Paces sends at currRate_; built in the constructor, before the timers.
+  std::optional<TokenBucketPacer> pacer_;
   FlexDeviceId srcHost_;
   FlexDeviceId dstHost_;
 
@@ -357,7 +353,6 @@ class DcqcnCongestionControl final : public CongestionControl {
   // rpClampTgtRate
   bool clampTgtRate_;
 
-  uint32_t encapBytes_;
   Time rateReduceMonitorPeriod_;
   bool rateReduceMonitorTimerRunning_{false};
 };

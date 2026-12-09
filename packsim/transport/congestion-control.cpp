@@ -25,8 +25,6 @@
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/ticker.h"
 #include "packsim/kernel/trace.h"
-#include "packsim/transport/rate-limiter.h"
-#include "packsim/transport/roce-constants.h"
 
 namespace packsim {
 
@@ -96,8 +94,7 @@ DcqcnCongestionControl::DcqcnCongestionControl(
       dstHost_(dst),
       targetRate_(nicSpeed),
       currRate_(nicSpeed),
-      maxRate_(nicSpeed),
-      encapBytes_(encapBytes) {
+      maxRate_(nicSpeed) {
   validateConfig(cfg, nicSpeed);
   g_ = cfg.rpDceTcpG().value() / kDceTcpGScale;
   rateIncreaseTimerPeriod_ =
@@ -112,17 +109,18 @@ DcqcnCongestionControl::DcqcnCongestionControl(
   alpha_ =
       cfg.rpInitialAlpha().value() / (std::pow(2, (cfg.rpGd().value() - 1)));
 
-  tokenBucketRl_ = std::make_unique<TokenBucketRateLimiter>(
-      &simCtx,
-      *cfg.rateLimiterBucketSize(),
-      currRate_,
-      *cfg.rateLimiterRefreshPeriodNs(),
-      *cfg.dcqcnEnable(),
-      dst);
-  tokenBucketRl_->setNumBytesAvailable(smtu);
-  // Replenished rate-limiter tokens wake the socket to try sending again.
-  tokenBucketRl_->setOnBytesAvailableCallback(
-      [this](const FlexDeviceId&) { socket_->wakeupForSend(); });
+  pacer_.emplace(
+      simCtx,
+      dst,
+      TokenBucketPacer::Options{
+          .bucketSizeBytes = *cfg.rateLimiterBucketSize(),
+          .refreshPeriodNs = *cfg.rateLimiterRefreshPeriodNs(),
+          .rate = currRate_,
+          .wakeupBytes = smtu,
+          .encapBytes = encapBytes,
+          .enable = *cfg.dcqcnEnable()},
+      // Replenished rate-limiter tokens wake the socket to try sending again.
+      [this] { socket_->wakeupForSend(); });
 
   if (*cfg.dcqcnEnable()) {
     alphaTicker_.emplace(
@@ -159,34 +157,12 @@ void DcqcnCongestionControl::registerTracerSnapshots() {
       [this]() { return currRate_.getBps(); });
 }
 
-uint32_t DcqcnCongestionControl::sendSizeToTokens(const uint32_t bytes) const {
-  const auto numPkts = static_cast<double>(bytes) / kMaxRdmaPayload;
-  const auto hdrBytes = numPkts * encapBytes_;
-  return bytes + hdrBytes;
-}
-
-double DcqcnCongestionControl::getAvailTokens() const {
-  return tokenBucketRl_->getMaxBytesAllowed();
-}
-
-uint64_t DcqcnCongestionControl::getByteQuotaFromTokens(
-    const uint64_t tokens) const {
-  const uint64_t fullSizePktTokens = kMaxRdmaPayload + encapBytes_;
-  const uint64_t maxFullPkts = tokens / fullSizePktTokens;
-  uint64_t byteQuota = maxFullPkts * kMaxRdmaPayload;
-  const uint64_t remTokens = tokens - maxFullPkts * fullSizePktTokens;
-  if (remTokens > encapBytes_) {
-    byteQuota += (remTokens - encapBytes_);
-  }
-  return byteQuota;
-}
-
 size_t DcqcnCongestionControl::adjustQuota(const size_t requestedQuota) const {
-  return std::min(requestedQuota, getByteQuotaFromTokens(getAvailTokens()));
+  return pacer_->adjustQuota(requestedQuota);
 }
 
 void DcqcnCongestionControl::onBytesSent(const uint32_t dataBytes) {
-  tokenBucketRl_->consumeTokens(sendSizeToTokens(dataBytes));
+  pacer_->onBytesSent(dataBytes);
 }
 
 void DcqcnCongestionControl::onCongestionSignal() {
@@ -209,7 +185,7 @@ void DcqcnCongestionControl::cancelRateTimers() {
   if (rateIncreaseTicker_) {
     rateIncreaseTicker_->stop();
   }
-  tokenBucketRl_->cancelRefreshEvent();
+  pacer_->cancelRefresh();
 }
 
 void DcqcnCongestionControl::restartRateIncreaseTicker() {
@@ -306,7 +282,7 @@ void DcqcnCongestionControl::cnpRateUpdate() {
   restartRateIncreaseTicker();
   // enter fast recovery phase
   rpStage_ = RpStageType::FAST_RECOVERY;
-  tokenBucketRl_->setRateParam(currRate_);
+  pacer_->setRate(currRate_);
   XLOGF(
       DBG,
       "{},{},{},Reason=CNP Received,{},{},{}",
@@ -344,7 +320,7 @@ void DcqcnCongestionControl::fastRecoveryTime() {
       numTimeBasedRateIncrEvents_,
       currRate_.getBps(),
       targetRate_.getBps());
-  tokenBucketRl_->setRateParam(currRate_);
+  pacer_->setRate(currRate_);
   currRate_ = DataRate(currRate_.getBps() / 2 + targetRate_.getBps() / 2);
   if (numTimeBasedRateIncrEvents_ >= rpThreshold_) {
     rpStage_ = RpStageType::AI;
@@ -358,7 +334,7 @@ void DcqcnCongestionControl::fastRecoveryTime() {
       numTimeBasedRateIncrEvents_,
       currRate_.getBps(),
       targetRate_.getBps());
-  tokenBucketRl_->setRateParam(currRate_);
+  pacer_->setRate(currRate_);
   XLOGF(
       DBG,
       "{},{},{},Reason=FR Rate Increase,{},{},{}",
@@ -396,7 +372,7 @@ void DcqcnCongestionControl::activeIncreaseTime() {
       numTimeBasedRateIncrEvents_,
       currRate_.getBps(),
       targetRate_.getBps());
-  tokenBucketRl_->setRateParam(currRate_);
+  pacer_->setRate(currRate_);
   XLOGF(
       DBG,
       "{},{},{},Reason=AI Rate Increase,{},{},{}",
