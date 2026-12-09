@@ -159,6 +159,15 @@ void DcqcnCongestionControl::validateConfig(
   if (*cfg.byteCntEnable()) {
     validateByteCounter(cfg, nicSpeed);
   }
+  // Only active increase raises the target, so without it an idle QP below
+  // the line rate would keep its timers running for good.
+  if (*cfg.rpTimersRunWhileLimited() &&
+      !(cfg.rpAiRate().value() * kMbpsToBps >= 1)) {
+    throw std::invalid_argument(
+        fmt::format(
+            "DcqcnConfig.rpAiRate {} Mbps must be at least 0.000001 Mbps (1 bps) with rpTimersRunWhileLimited: the timers of an idle QP stop only once active increase has brought it back to the line rate",
+            cfg.rpAiRate().value()));
+  }
 }
 
 DcqcnCongestionControl::DcqcnCongestionControl(
@@ -185,6 +194,7 @@ DcqcnCongestionControl::DcqcnCongestionControl(
   rateIncreaseTimerPeriod_ =
       Duration::fromUs(cfg.rpTimerReset().value(), Rounding::TruncateToUnit{});
   clampTgtRate_ = cfg.rpClampTgtRate().value();
+  timersRunWhileLimited_ = *cfg.rpTimersRunWhileLimited();
   minRate_ =
       DataRate(static_cast<uint64_t>(cfg.rpMinRate().value() * kMbpsToBps));
   rpThreshold_ = *cfg.rpThreshold();
@@ -276,6 +286,7 @@ size_t DcqcnCongestionControl::adjustQuota(const size_t requestedQuota) const {
 }
 
 void DcqcnCongestionControl::onBytesSent(const uint32_t dataBytes) {
+  isIdle_ = false;
   pacer_->onBytesSent(dataBytes);
   if (!byteCounterEnabled_) {
     return;
@@ -291,6 +302,14 @@ void DcqcnCongestionControl::onCongestionSignal() {
   if (isAlphaTickerAwaitingFirstCnp_) {
     isAlphaTickerAwaitingFirstCnp_ = false;
     startAlphaTicker();
+  }
+  // Timers stopped at the line rate start again. Alpha goes on from where it
+  // stopped rather than from rpInitialAlpha: this is not the "first CNP for a
+  // flow" (NVIDIA DOCA DCQCN parameters page) [M]. The rate-increase timer
+  // starts too, as it stops them again even when this CNP does not cut.
+  if (timersRunWhileLimited_ && alphaTicker_ && !alphaTicker_->isRunning()) {
+    alphaTicker_->restart();
+    restartRateIncreaseTicker();
   }
   cnpAlphaUpdate();
   if (cutAtPeriodEnd_) {
@@ -308,7 +327,20 @@ void DcqcnCongestionControl::onSendBlocked() {
 }
 
 void DcqcnCongestionControl::cancelTimers() {
+  isIdle_ = timersRunWhileLimited_;
+  if (isIdle_ && !isAtLineRate()) {
+    // "The timer ensures that the flow can recover quickly even when its rate
+    // has dropped to a low value." (DCQCN paper, SIGCOMM 2015); the
+    // rate-increase timer stops both once the rate is back at the line rate.
+    pacer_->cancelRefresh();
+    return;
+  }
   cancelRateTimers();
+}
+
+bool DcqcnCongestionControl::isAtLineRate() const noexcept {
+  return targetRate_ == maxRate_ &&
+      currRate_.getBps() / 2 + maxRate_.getBps() / 2 <= currRate_.getBps();
 }
 
 void DcqcnCongestionControl::cancelRateTimers() {
@@ -496,6 +528,9 @@ void DcqcnCongestionControl::rateIncreaseTimer() {
     fastRecoveryTime();
   } else {
     activeIncreaseTime();
+  }
+  if (isIdle_ && isAtLineRate()) {
+    cancelRateTimers();
   }
 }
 

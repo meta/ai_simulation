@@ -268,9 +268,10 @@ class DcqcnCongestionControl final : public CongestionControl {
    *        [1, `Duration::getUsUpperBound()`) us, if `dcqcnEnable` is set
    *        and `rpDceTcpRtt` is outside that range, if `rpGd` is not 10 or
    *        11, if `rpInitialAlpha` is outside [0, 1024], if `rpMinDecFac`
-   *        is outside [0, 100], or if `byteCntEnable` is set and
+   *        is outside [0, 100], if `byteCntEnable` is set and
    *        `rpByteReset` is outside [1, 2^32) or `rpHaiRate` is outside
-   *        [0, `nicSpeed`].
+   *        [0, `nicSpeed`], or if `rpTimersRunWhileLimited` is set and
+   *        `rpAiRate` is below 1 bps.
    */
   static void validateConfig(
       const packsim::thrift::DcqcnConfig& cfg,
@@ -311,7 +312,11 @@ class DcqcnCongestionControl final : public CongestionControl {
   // Re-arm the bucket's wakeup, at least a full packet's tokens.
   void onSendBlocked() override;
 
-  // Cancel all recurring DCQCN timers so the simulation can finish.
+  /**
+   * The socket has nothing outstanding: stop the DCQCN timers. With
+   * `rpTimersRunWhileLimited`, a QP below the line rate keeps them running
+   * until it is back at it, unless it sends first (see the field's comment).
+   */
   void cancelTimers() override;
 
   // ---- Diagnostics (read-only accessors) ----
@@ -363,6 +368,10 @@ class DcqcnCongestionControl final : public CongestionControl {
   void cancelRateTimers();
   // Start the alpha timer: its first tick is one alpha period from now.
   void startAlphaTicker();
+  // Whether the target is the line rate and another average toward it would
+  // not raise the current rate: averaging in whole bits per second settles 1
+  // bps short of an even line rate, and 1 or 2 bps short of an odd one.
+  bool isAtLineRate() const noexcept;
   // Make the next rate-increase tick one period from now, starting the timer
   // if it has never run.
   void restartRateIncreaseTicker();
@@ -394,6 +403,7 @@ class DcqcnCongestionControl final : public CongestionControl {
   // Runs timerAlphaUpdate every alphaPeriod_; built only with dcqcnEnable,
   // when the controller is built or, with rpAlphaFromFirstCnp, at the first
   // CNP; stopped by cancelRateTimers().
+  // With rpTimersRunWhileLimited, a CNP restarts both timers once they stop.
   std::optional<Ticker> alphaTicker_;
   // rpDceTcpRtt, truncated to whole microseconds; set only with dcqcnEnable.
   Duration alphaPeriod_;
@@ -438,6 +448,12 @@ class DcqcnCongestionControl final : public CongestionControl {
   bool clampTgtRate_;
   // rpWholePackets
   bool isPacedInWholePackets_;
+  // rpTimersRunWhileLimited
+  bool timersRunWhileLimited_;
+  // With rpTimersRunWhileLimited: the socket has reported no outstanding work
+  // and has not sent since, so the rate-increase timer stops the timers once
+  // the rate is back at the line rate.
+  bool isIdle_{false};
 
   Time rateReduceMonitorPeriod_;
   // DcqcnConfig.npMinTimeBetweenCnpsUs and npCnpPacingPerQp.

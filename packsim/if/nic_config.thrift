@@ -80,7 +80,8 @@ struct DcqcnConfig {
   // alpha-update and rate-increase timers when the QP is created, unless
   // rpAlphaFromFirstCnp defers them to the QP's first CNP. They stop
   // when an ACK or a receive completion leaves the QP with no send or receive
-  // outstanding, and later work does not restart them; every rate cut (see
+  // outstanding (with rpTimersRunWhileLimited, once the QP is also back at the
+  // line rate), and later work does not restart them; every rate cut (see
   // rpCutAtPeriodEnd) restarts the rate-increase timer. With false neither
   // starts: the rate-increase timer starts at the QP's first rate cut, and the
   // alpha-update timer never runs, so alpha keeps its initial value.
@@ -128,6 +129,13 @@ struct DcqcnConfig {
   // that saw a CNP ends with one cut and opens the next, and one that saw none
   // ends without a cut. A CNP at a window's end falls in the next window.
   25: bool rpCutAtPeriodEnd = false;
+  // True keeps the DCQCN timers of a QP idle below the line rate running, so
+  // alpha and the rate keep recovering, until the target is the line rate and
+  // the rate within 1 bps of it (2 for an odd line rate). A QP that sends keeps
+  // them as with false; with dcqcnEnable, a CNP after the stop restarts them,
+  // alpha unchanged. Needs rpAiRate of at least 0.000001 Mbps (1 bps). False
+  // stops them once the QP is idle (see dcqcnEnable).
+  26: bool rpTimersRunWhileLimited = false;
   // true paces CNPs per queue pair, each timed from its own last CNP, instead
   // of per port. Default false.
   27: bool npCnpPacingPerQp = false;

@@ -573,7 +573,8 @@ LLR timers, and the port byte trace that
 running. With the `dcqcn` congestion-control arm, so do a QP's two DCQCN timers,
 alpha update and rate increase, until an ACK or a receive completion leaves that
 QP with nothing outstanding; after that, only a rate cut restarts one, the
-rate-increase timer. Both start at QP creation when
+rate-increase timer (`DcqcnConfig.rpTimersRunWhileLimited` changes
+both rules, the second only with `dcqcnEnable`). Both start at QP creation when
 `DcqcnConfig.dcqcnEnable` is set; otherwise the rate-increase timer starts at
 its first cut (`rpCutAtPeriodEnd`). Packets are dropped by a switch buffer that
 cannot admit them (on a lossy priority group, or on a lossless one whose

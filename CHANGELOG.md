@@ -38,6 +38,10 @@ on `main` has the detail.
   `rpByteReset` x 64 payload bytes sent as well as on the rate-increase timer,
   and adds hyper increase (`rpHaiRate`) once both counts since the last rate
   cut reach `rpThreshold`. The default, false, keeps the timer alone.
+- `DcqcnConfig.rpTimersRunWhileLimited`: true keeps the DCQCN timers of a
+  RoCEv2 queue pair that goes idle below the line rate running until it is back
+  at the line rate, so that alpha and the rate keep recovering between messages.
+  It needs `rpAiRate` of at least 1 bps. False, the default, stops them at once.
 - `RoceV2TransportConfig.maxUnackedPktsPerQp`: the most data packets a RoCEv2
   queue pair keeps unacknowledged. Beyond it, new data waits for a coalesced
   ACK (`NicConfig.ackCoalescingFactor`, which a limit needs, at most the limit)
