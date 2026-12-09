@@ -54,6 +54,12 @@ on `main` has the detail.
   default they schedule the callback at the delay of the synchronous form, so
   a datapath that does not override them gives the same events in the same
   order.
+- The `tcp-loss` conditional-trace category for TCP sockets:
+  `<qp>_rtos`, `<qp>_loss_probes`, `<qp>_fast_recoveries` and
+  `<qp>_lost_retransmissions`, the cumulative loss-recovery counts
+  `TcpSocket::getTcpStats()` returns, sampled per socket as time series.
+  The end-of-run socket summary also prints `tlps=` and `fastRecoveries=`
+  next to `rtos=`.
 - The `--packsim_profile` flags of the `packsim` binary, which write into
   `Simulation.profiler`: with the profiler on, the run writes a Kineto-format
   Chrome JSON trace (gzip by default) next to the result file, also when the
