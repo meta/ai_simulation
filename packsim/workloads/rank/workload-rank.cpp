@@ -24,12 +24,6 @@ namespace packsim {
 using packsim::workload::thrift::NicPairToQPNList;
 using packsim::workload::thrift::QPNPair;
 
-namespace {
-// NIC of every channel QP: channels take their QPs from qpnPairMap, whose QPs
-// all live on NIC 0.
-constexpr uint32_t kChannelQpNicIdx = 0;
-} // namespace
-
 WorkloadRank::WorkloadRank(const WorkloadRankParams& params)
     : onRankComplete_(params.rccb),
       sendMessageFn_(params.smcb),
@@ -195,7 +189,6 @@ std::unique_ptr<Message> WorkloadRank::send(
         toRank,
         size,
         chunkId,
-        kChannelQpNicIdx,
         sendDelayNs,
         writeImm,
         write,
@@ -233,8 +226,7 @@ std::unique_ptr<Message> WorkloadRank::recv(
   }
 
   if (channelManager_) {
-    return channelManager_->recv(
-        fromRank, rank_, size, chunkId, kChannelQpNicIdx);
+    return channelManager_->recv(fromRank, rank_, size, chunkId);
   }
 
   const auto& qpnPair = getDataQPNs(fromRank);

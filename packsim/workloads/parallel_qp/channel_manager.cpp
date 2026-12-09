@@ -83,7 +83,6 @@ Message ChannelManager::enqueue(
     const uint32_t toRank,
     const uint32_t sizeBytes,
     const uint32_t chunkId,
-    const uint32_t endpointId,
     const uint64_t sendDelayNs,
     const bool writeImm,
     const bool write,
@@ -94,7 +93,6 @@ Message ChannelManager::enqueue(
   msg.dstRank = toRank;
   msg.sizeBytes = sizeBytes;
   msg.connectionMessageId = chunkId;
-  msg.endpointId = endpointId;
   msg.sendDelayNs = sendDelayNs;
   msg.isWriteImm = writeImm;
   msg.isWrite = write;
@@ -114,7 +112,6 @@ std::unique_ptr<Message> ChannelManager::send(
     const uint32_t toRank,
     const uint32_t sizeBytes,
     const uint32_t chunkId,
-    const uint32_t endpointId,
     const uint64_t sendDelayNs,
     const bool writeImm,
     const bool write,
@@ -124,7 +121,6 @@ std::unique_ptr<Message> ChannelManager::send(
       toRank,
       sizeBytes,
       chunkId,
-      endpointId,
       sendDelayNs,
       writeImm,
       write,
@@ -140,7 +136,6 @@ std::unique_ptr<Message> ChannelManager::send(
         front.dstRank,
         front.sizeBytes,
         front.connectionMessageId,
-        front.endpointId,
         front.sendDelayNs,
         front.isWriteImm,
         front.isWrite,
@@ -154,7 +149,6 @@ void ChannelManager::sendToChannels(
     const uint32_t toRank,
     const uint32_t sizeBytes,
     const uint32_t chunkId,
-    const uint32_t endpointId,
     const uint64_t sendDelayNs,
     const bool writeImm,
     const bool write,
@@ -174,7 +168,6 @@ void ChannelManager::sendToChannels(
         chunkSize,
         chunkId,
         i,
-        endpointId,
         sendDelayNs,
         writeImm,
         write,
@@ -188,14 +181,12 @@ std::unique_ptr<Message> ChannelManager::recv(
     const uint32_t toRank,
     const uint32_t sizeBytes,
     const uint32_t chunkId,
-    const uint32_t endpointId,
     const uint64_t sendDelayNs) {
   auto msg = enqueue(
       fromRank,
       toRank,
       sizeBytes,
       chunkId,
-      endpointId,
       sendDelayNs,
       /*writeImm=*/false,
       /*write=*/false,
@@ -211,7 +202,6 @@ std::unique_ptr<Message> ChannelManager::recv(
         front.dstRank,
         front.sizeBytes,
         front.connectionMessageId,
-        front.endpointId,
         front.sendDelayNs);
   }
 
@@ -223,7 +213,6 @@ void ChannelManager::recvOnChannels(
     const uint32_t toRank,
     const uint32_t sizeBytes,
     const uint32_t chunkId,
-    const uint32_t endpointId,
     const uint64_t sendDelayNs) {
   for (uint32_t i = 0; i < numChannels_; i++) {
     auto chunkSize = sizeBytes / numChannels_;
@@ -236,7 +225,7 @@ void ChannelManager::recvOnChannels(
     }
 
     rankChannelMap_.at(fromRank).at(i)->recv(
-        fromRank, toRank, chunkSize, chunkId, i, endpointId, sendDelayNs);
+        fromRank, toRank, chunkSize, chunkId, i, sendDelayNs);
   }
 
   rankRecvMessageSizeMap_[std::make_pair(fromRank, toRank)] = sizeBytes;
@@ -265,7 +254,6 @@ void ChannelManager::requestAcked(Message* msg) {
         front.dstRank,
         front.sizeBytes,
         front.connectionMessageId,
-        front.endpointId,
         front.sendDelayNs,
         front.isWriteImm,
         front.isWrite,
@@ -297,7 +285,6 @@ void ChannelManager::requestReceived(Message* msg) {
         front.dstRank,
         front.sizeBytes,
         front.connectionMessageId,
-        front.endpointId,
         front.sendDelayNs);
   }
 

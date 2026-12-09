@@ -48,7 +48,6 @@ TEST(ChannelManagerIterationTest, SendHandleCarriesWorkloadAndIteration) {
       /* toRank= */ 1,
       /* sizeBytes= */ 1024,
       /* chunkId= */ 0,
-      /* endpointId= */ 0,
       /* sendDelayNs= */ 0,
       /* writeImm= */ false,
       /* write= */ false,

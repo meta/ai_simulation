@@ -7,11 +7,14 @@
 
 #include "packsim/workloads/parallel_qp/channel.h"
 
+#include <algorithm>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <utility>
 
 #include <fmt/format.h>
+#include <folly/Conv.h>
 #include <folly/logging/xlog.h>
 
 namespace packsim {
@@ -33,17 +36,14 @@ void Channel::send(
     const uint32_t sizeBytes,
     const uint32_t chunkId,
     const uint32_t channelId,
-    const uint32_t endpointId,
     const uint64_t sendDelayNs,
     const bool writeImm,
     const bool write,
     const uint32_t writeImmData) {
   setSendCompleted(false);
 
-  numSendsExpected_ = sizeBytes / messageSizeBytes_;
-  if (sizeBytes % messageSizeBytes_ != 0) {
-    numSendsExpected_++;
-  }
+  const auto plan = planTransfer(sizeBytes);
+  numSendsExpected_ = folly::to<uint32_t>(plan.pieces.size());
   numChunksSent_ = 0;
 
   // Nothing is dispatched, so no ack will ever arrive to raise the flag.
@@ -52,28 +52,22 @@ void Channel::send(
     return;
   }
 
-  for (uint32_t i = 0; i < numSendsExpected_; i++) {
-    const auto qpNum = i % numQPsPerChannel_;
-    const auto qpnPair = qpList_.at(qpNum);
-    auto messageSize = messageSizeBytes_;
-    if (numSendsExpected_ - 1 ==
-        i) { // last chunk might be smaller than messageSizeBytes
-      messageSize = sizeBytes - ((numSendsExpected_ - 1) * messageSizeBytes_);
-    }
-
+  for (const auto& piece : plan.pieces) {
+    const auto& qpnPair = qpList_.at(piece.qpNum);
     qpSendMessageQueue_[std::make_pair(*qpnPair.local(), *qpnPair.remote())]
-        .emplace_back(messageSize);
+        .emplace_back(piece.sizeBytes);
   }
 
   for (auto& i : qpSendMessageQueue_) {
     if (!i.second.empty()) {
+      const uint32_t nicIdx = getQpNum(i.first) % plan.numNics;
       auto msg = buildMessage(
           fromRank,
           toRank,
           chunkId,
           channelId,
-          endpointId,
-          endpointId,
+          /*endpointId=*/nicIdx,
+          /*dstEndpointId=*/nicIdx,
           sendDelayNs,
           writeImm,
           write,
@@ -90,6 +84,29 @@ void Channel::send(
       sendMsgs_[qp].emplace_back(std::move(msg));
     }
   }
+}
+
+Channel::TransferPlan Channel::planTransfer(const uint32_t sizeBytes) const {
+  // Channel QPs come from qpnPairMap, whose QPs all live on NIC 0.
+  TransferPlan plan{.numNics = 1, .pieces = {}};
+  plan.pieces.reserve((sizeBytes + messageSizeBytes_ - 1) / messageSizeBytes_);
+  uint32_t pieceIdx = 0;
+  for (uint64_t start = 0; start < sizeBytes;
+       start += messageSizeBytes_, ++pieceIdx) {
+    plan.pieces.emplace_back(
+        pieceIdx % numQPsPerChannel_,
+        folly::to<uint32_t>(
+            std::min<uint64_t>(messageSizeBytes_, sizeBytes - start)));
+  }
+  return plan;
+}
+
+uint32_t Channel::getQpNum(const std::pair<uint32_t, uint32_t>& qpnPair) const {
+  const auto it =
+      std::find_if(qpList_.begin(), qpList_.end(), [&](const auto& qp) {
+        return *qp.local() == qpnPair.first && *qp.remote() == qpnPair.second;
+      });
+  return folly::to<uint32_t>(std::distance(qpList_.begin(), it));
 }
 
 void Channel::requestAcked(Message* msg) {
@@ -240,15 +257,12 @@ void Channel::recv(
     const uint32_t sizeBytes,
     const uint32_t chunkId,
     const uint32_t channelId,
-    const uint32_t endpointId,
     const uint64_t sendDelayNs) {
   setRecvCompleted(false);
 
   numChunksReceived_ = 0;
-  numReceivesExpected_ = sizeBytes / messageSizeBytes_;
-  if (sizeBytes % messageSizeBytes_ != 0) {
-    numReceivesExpected_++;
-  }
+  const auto plan = planTransfer(sizeBytes);
+  numReceivesExpected_ = folly::to<uint32_t>(plan.pieces.size());
 
   // Nothing is posted, so no completion will ever arrive to raise the flag.
   if (numReceivesExpected_ == 0) {
@@ -256,28 +270,22 @@ void Channel::recv(
     return;
   }
 
-  for (uint32_t i = 0; i < numReceivesExpected_; i++) {
-    const auto qpNum = i % numQPsPerChannel_;
-    const auto qpnPair = qpList_.at(qpNum);
-    auto messageSize = messageSizeBytes_;
-    if (numReceivesExpected_ - 1 ==
-        i) { // last chunk might be smaller than messageSizeBytes
-      messageSize =
-          sizeBytes - ((numReceivesExpected_ - 1) * messageSizeBytes_);
-    }
+  for (const auto& piece : plan.pieces) {
+    const auto& qpnPair = qpList_.at(piece.qpNum);
+    const uint32_t nicIdx = piece.qpNum % plan.numNics;
     auto msg = buildMessage(
         fromRank,
         toRank,
         chunkId,
         channelId,
-        endpointId,
-        endpointId,
+        /*endpointId=*/nicIdx,
+        /*dstEndpointId=*/nicIdx,
         sendDelayNs,
         /*writeImm=*/false,
         /*write=*/false,
         0,
         /*isSend=*/false,
-        messageSize,
+        piece.sizeBytes,
         *qpnPair.local(),
         *qpnPair.remote());
 

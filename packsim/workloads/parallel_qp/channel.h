@@ -51,8 +51,43 @@ class Channel {
   const ChannelParams::SubmitMessageFn& smcb_;
   const ChannelParams::SubmitMessageFn& rmcb_;
 
+  // A message a transfer is cut into: the index in qpList_ of the QP it takes,
+  // whose NIC carries it, and its size.
+  struct Piece {
+    uint32_t qpNum;
+    uint32_t sizeBytes;
+  };
+
+  // How a transfer is cut: the number of NICs it uses, so that QP q
+  // uses NIC q % numNics, and the pieces in the order they are queued.
+  struct TransferPlan {
+    uint32_t numNics;
+    std::vector<Piece> pieces;
+  };
+
   void setSendCompleted(bool isCompleted);
   void setRecvCompleted(bool isCompleted);
+
+  /**
+   * Cut a transfer between two ranks into pieces of messageSizeBytes_, the
+   * last piece taking what is left. Piece i takes QP i % numQPsPerChannel_.
+   *
+   * @param sizeBytes  The size of the transfer.
+   *
+   * @return           The plan, the same at both ranks.
+   */
+  TransferPlan planTransfer(uint32_t sizeBytes) const;
+
+  /**
+   * The index in qpList_ of the QP with these local and remote QPNs.
+   *
+   * @param qpnPair  The local and remote QPN of a QP of qpList_; every caller
+   *                 takes it from qpList_.
+   *
+   * @return         Its index in qpList_.
+   */
+  uint32_t getQpNum(const std::pair<uint32_t, uint32_t>& qpnPair) const;
+
   std::unique_ptr<Message> buildMessage(
       uint32_t fromRank,
       uint32_t toRank,
@@ -91,25 +126,49 @@ class Channel {
     iteration_ = iter;
   }
 
+  /**
+   * Send a transfer to toRank as the pieces planTransfer cuts it into. Each QP
+   * sends its first piece at once and the next one when the previous is
+   * acknowledged, on the NIC the QP uses at both ranks.
+   *
+   * @param fromRank      The rank of this channel.
+   * @param toRank        The peer rank.
+   * @param sizeBytes     The size of the transfer.
+   * @param chunkId       The connection message id of every piece.
+   * @param channelId     The index of this channel.
+   * @param sendDelayNs   The send delay of every piece.
+   * @param writeImm      Whether the pieces are RDMA WRITEs with immediate.
+   * @param write         Whether the pieces are RDMA WRITEs.
+   * @param writeImmData  The immediate data of every piece.
+   */
   void send(
       uint32_t fromRank,
       uint32_t toRank,
       uint32_t sizeBytes,
       uint32_t chunkId,
       uint32_t channelId,
-      uint32_t endpointId,
       uint64_t sendDelayNs,
       bool writeImm,
       bool write,
       uint32_t writeImmData);
 
+  /**
+   * Post a receive for each piece of a transfer from fromRank, cut as the
+   * sender cuts it (see planTransfer), all at once.
+   *
+   * @param fromRank     The peer rank.
+   * @param toRank       The rank of this channel.
+   * @param sizeBytes    The size of the transfer.
+   * @param chunkId      The connection message id of every piece.
+   * @param channelId    The index of this channel.
+   * @param sendDelayNs  The send delay of every receive.
+   */
   void recv(
       uint32_t fromRank,
       uint32_t toRank,
       uint32_t sizeBytes,
       uint32_t chunkId,
       uint32_t channelId,
-      uint32_t endpointId = 0,
       uint64_t sendDelayNs = 0);
 
   void sendWithQPN(Message* msg);

@@ -65,7 +65,6 @@ class ChannelManager {
       uint32_t toRank,
       uint32_t sizeBytes,
       uint32_t chunkId,
-      uint32_t endpointId,
       uint64_t sendDelayNs,
       bool writeImm,
       bool write,
@@ -77,7 +76,6 @@ class ChannelManager {
       uint32_t toRank,
       uint32_t sizeBytes,
       uint32_t chunkId,
-      uint32_t endpointId,
       uint64_t sendDelayNs,
       bool writeImm,
       bool write,
@@ -88,7 +86,6 @@ class ChannelManager {
       uint32_t toRank,
       uint32_t sizeBytes,
       uint32_t chunkId,
-      uint32_t endpointId,
       uint64_t sendDelayNs);
 
  public:
@@ -112,7 +109,6 @@ class ChannelManager {
       uint32_t toRank,
       uint32_t sizeBytes,
       uint32_t chunkId,
-      uint32_t endpointId,
       uint64_t sendDelayNs,
       bool writeImm,
       bool write,
@@ -123,7 +119,6 @@ class ChannelManager {
       uint32_t toRank,
       uint32_t sizeBytes,
       uint32_t chunkId,
-      uint32_t endpointId = 0,
       uint64_t sendDelayNs = 0);
 
   void requestAcked(Message* msg);

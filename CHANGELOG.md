@@ -266,6 +266,10 @@ on `main` has the detail.
   are now dynamically shared, with the alpha of their generator's other
   switches.
 
+- `Channel::send()`, `Channel::recv()`, `ChannelManager::send()` and
+  `ChannelManager::recv()` no longer take an `endpointId`: each message goes
+  on the NIC of its QP. A call that still passes one can compile with each
+  later argument landing in the parameter after its own, so remove it.
 - `WorkloadRank::send()` and `recv()` no longer take an `endpointId`: the
   queue pair they use decides the NICs. A call that still passes one can
   compile with each later argument landing in the parameter after its own, so

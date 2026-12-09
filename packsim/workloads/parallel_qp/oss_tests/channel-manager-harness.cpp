@@ -165,7 +165,6 @@ void ChannelManagerHarness::sendCompleted(Message* msg) {
         msg->sizeBytes,
         msgSent,
         0,
-        0,
         /*writeImm=*/false,
         /*write=*/false,
         false));
@@ -190,7 +189,7 @@ void ChannelManagerHarness::receiveCompleted(Message* msg) {
 
   if (msgReceived < numMessages_) {
     recvQ.emplace_back(channelManagerRank1->recv(
-        msg->srcRank, msg->dstRank, msg->sizeBytes, msgReceived, 0));
+        msg->srcRank, msg->dstRank, msg->sizeBytes, msgReceived));
   }
 }
 
@@ -234,12 +233,11 @@ void ChannelManagerHarness::validateStats() {
 void ChannelManagerHarness::run(uint32_t msgSizeBytes) {
   expectedBytes = msgSizeBytes * numMessages_;
   simCtx_.scheduleNow([this, msgSizeBytes] {
-    recvQ.emplace_back(channelManagerRank1->recv(0, 1, msgSizeBytes, 0, 0));
+    recvQ.emplace_back(channelManagerRank1->recv(0, 1, msgSizeBytes, 0));
     sendQ.emplace_back(channelManagerRank0->send(
         0,
         1,
         msgSizeBytes,
-        0,
         0,
         0,
         /*writeImm=*/false,

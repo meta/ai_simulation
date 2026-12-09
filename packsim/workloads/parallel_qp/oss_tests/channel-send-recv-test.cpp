@@ -86,7 +86,6 @@ class ChannelSendRecvTest : public ::testing::Test {
         sizeBytes,
         /*chunkId=*/0,
         /*channelId=*/0,
-        /*endpointId=*/0,
         /*sendDelayNs=*/0,
         /*writeImm=*/false,
         /*write=*/false,
@@ -104,7 +103,6 @@ class ChannelSendRecvTest : public ::testing::Test {
           /*sizeBytes=*/1000,
           chunkId,
           /*channelId=*/0,
-          /*endpointId=*/0,
           /*sendDelayNs=*/0,
           /*writeImm=*/false,
           /*write=*/false,
@@ -301,35 +299,6 @@ TEST_F(ChannelSendRecvTest, SendResolvesEndpointDeviceIdsFromTheRankMap) {
   EXPECT_EQ(msg.workloadId, kWorkloadId);
 }
 
-TEST_F(ChannelSendRecvTest, FollowUpChunksKeepTheDestinationEndpoint) {
-  // Arrange: two endpoints per rank, and one QP so that 2500 bytes dispatch
-  // their first chunk at once and the other two on the acks.
-  rankToIdList_[0] = {{10}, {11}};
-  rankToIdList_[1] = {{20}, {21}};
-  Channel& channel = makeChannel(/*numQPsPerChannel=*/1);
-
-  // Act
-  channel.send(
-      /*fromRank=*/0,
-      /*toRank=*/1,
-      /*sizeBytes=*/2500,
-      /*chunkId=*/0,
-      /*channelId=*/0,
-      /*endpointId=*/1,
-      /*sendDelayNs=*/0,
-      /*writeImm=*/false,
-      /*write=*/false,
-      /*writeImmData=*/0);
-  ackAllSends(channel);
-
-  // Assert: every chunk, including the two follow-ups, goes to endpoint 1.
-  ASSERT_EQ(sentMsgs_.size(), 3);
-  for (const Message& msg : sentMsgs_) {
-    EXPECT_EQ(msg.dstEndpointId, 1);
-    EXPECT_EQ(msg.dstIdx, FlexDeviceId(std::vector<uint32_t>{21}));
-  }
-}
-
 TEST_F(
     ChannelSendRecvTest,
     SecondSendDrainsLeftoverChunksFromTheFirstTransfer) {
@@ -346,7 +315,6 @@ TEST_F(
       /*sizeBytes=*/700,
       /*chunkId=*/9,
       /*channelId=*/0,
-      /*endpointId=*/0,
       /*sendDelayNs=*/0,
       /*writeImm=*/false,
       /*write=*/false,
@@ -500,7 +468,6 @@ TEST_F(ChannelSendRecvTest, RecvBuiltMessageIsMarkedReceiveWithNoWriteFlags) {
       /*sizeBytes=*/1000,
       /*chunkId=*/5,
       /*channelId=*/2,
-      /*endpointId=*/0,
       /*sendDelayNs=*/11);
 
   // Assert
