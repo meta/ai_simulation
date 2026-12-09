@@ -8,6 +8,7 @@
 #include "packsim/util/sim-fix.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -1205,6 +1206,135 @@ void warnOfChannelRanksWithOneNicAddress(
   }
 }
 
+// A QP end: a device index (forEachQpEnd numbers each rankToId), NIC, QPN.
+using QpEnd = std::array<uint32_t, 3>;
+
+// Call `fn(end, qpn)` on both ends of each QP pair `w` runs, at the NIC it runs
+// on; `fn` may renumber `qpn` in place. A channel workload runs its qpnPairMap:
+// channel c takes entries [c * Q, (c + 1) * Q) (ChannelManager::createChannels)
+// and sends and receives on its QP q from NIC q % M at both ranks, M being the
+// rank's NIC addresses in rankToIdList (Channel::send, Channel::recv and
+// Channel::buildMessage); later entries run on NIC 0, the last as the notify QP
+// (WorkloadRank::getNotifyQPNs). Any other workload runs its nicQpnPairMap.
+template <typename TFn>
+void forEachQpEnd(
+    Workload& w,
+    std::map<std::vector<uint32_t>, uint32_t>& devices,
+    const TFn& fn) {
+  const auto visit = [&](const auto rank, const auto nic, uint32_t& qpn) {
+    if (const auto it = w.rankToId()->find(rank); it != w.rankToId()->end()) {
+      const auto index = static_cast<uint32_t>(devices.size());
+      const auto device = devices.try_emplace(it->second, index).first->second;
+      fn(QpEnd{device, nic, qpn}, qpn);
+    }
+  };
+  if (!w.channelSettings().has_value()) {
+    for (auto& [ranks, qpnsByNicPair] : *w.nicQpnPairMap()) {
+      for (auto& [nics, qpnPairs] : qpnsByNicPair) {
+        for (auto& qpnPair : qpnPairs) {
+          visit(*ranks.srcRank(), *nics.srcNicIdx(), *qpnPair.local());
+          visit(*ranks.dstRank(), *nics.dstNicIdx(), *qpnPair.remote());
+        }
+      }
+    }
+    return;
+  }
+  const uint32_t numQps = *w.channelSettings()->numQPsPerChannel();
+  const uint32_t numDataQps = *w.channelSettings()->numChannels() * numQps;
+  const auto getNic = [&](const uint32_t rank, const uint32_t entry) {
+    const auto it = w.rankToIdList()->find(rank);
+    const auto numNics = it == w.rankToIdList()->end()
+        ? 1U
+        : std::max(1U, static_cast<uint32_t>(it->second.size()));
+    return entry < numDataQps ? entry % numQps % numNics : 0U;
+  };
+  for (auto& [srcRank, peers] : *w.qpnPairMap()) {
+    for (auto& [dstRank, qpnPairs] : peers) {
+      for (uint32_t entry = 0; entry < qpnPairs.size(); ++entry) {
+        visit(srcRank, getNic(srcRank, entry), *qpnPairs[entry].local());
+        visit(dstRank, getNic(dstRank, entry), *qpnPairs[entry].remote());
+      }
+    }
+  }
+}
+
+// Per workload, whether renumberRepeatedQpns() keeps its QPNs: the config
+// supplies the QPNs it runs on, or they are shared QPs. Before buildQPNMap().
+std::vector<bool> findKeptWorkloads(const std::vector<Workload>& workloads) {
+  std::vector<bool> isKept;
+  isKept.reserve(workloads.size());
+  for (const auto& w : workloads) {
+    bool keepsQpns = !w.nicQpnPairMap()->empty() ||
+        (!w.qpnPairMap()->empty() && w.qpTemplates()->empty());
+    // @oss-disable
+    isKept.emplace_back(keepsQpns);
+  }
+  return isKept;
+}
+
+// Renumber each QPN a workload repeats on one NIC, as transports key sockets by
+// QPN and buildQPNMap() and qpTemplates both count from 1. Kept QPNs claim
+// first, then the others in schedule order; a repeat takes the next number
+// above every QPN, so a simulation without repeats keeps all its numbers.
+void renumberRepeatedQpns(
+    std::vector<Workload>& workloads,
+    const std::vector<bool>& isKept) {
+  std::map<std::vector<uint32_t>, uint32_t> devices;
+  std::map<QpEnd, size_t> owners;
+  uint32_t highestQpn = 0;
+  const auto claim = [&](const size_t i) {
+    forEachQpEnd(
+        workloads.at(i), devices, [&](const QpEnd& end, const uint32_t qpn) {
+          owners.try_emplace(end, i);
+          highestQpn = std::max(highestQpn, qpn);
+        });
+  };
+  std::vector<size_t> renumbered;
+  for (size_t i = 0; i < workloads.size(); ++i) {
+    if (isKept.at(i)) {
+      claim(i);
+    } else {
+      renumbered.emplace_back(i);
+    }
+  }
+  for (const size_t i : renumbered) {
+    claim(i);
+  }
+  for (const size_t i : renumbered) {
+    auto& w = workloads.at(i);
+    std::map<QpEnd, uint32_t> newQpnByEnd;
+    std::map<uint32_t, uint32_t> newQpnByOld;
+    forEachQpEnd(w, devices, [&](const QpEnd& end, uint32_t& qpn) {
+      if (owners.at(end) != i) {
+        const auto newQpn = newQpnByEnd.try_emplace(end, highestQpn + 1);
+        highestQpn = std::max(highestQpn, newQpn.first->second);
+        newQpnByOld.try_emplace(qpn, newQpn.first->second);
+        qpn = newQpn.first->second;
+      }
+    });
+    if (newQpnByEnd.empty()) {
+      continue;
+    }
+    auto& portConfigs = *w.qpnPortConfigs();
+    for (const auto& [oldQpn, newQpn] : newQpnByOld) {
+      if (const auto it = portConfigs.find(oldQpn); it != portConfigs.end()) {
+        auto portConfig = std::move(it->second);
+        portConfigs.erase(it);
+        portConfigs.emplace(newQpn, std::move(portConfig));
+      }
+    }
+    // A channel workload's nicQpnPairMap is a copy of its qpnPairMap.
+    if (w.channelSettings().has_value()) {
+      buildNicQPNMapFromLegacy(w);
+    }
+    XLOGF(
+        WARN,
+        "Workload {}: {} QPN(s) another workload uses on the same NIC renumbered",
+        *w.name(),
+        newQpnByEnd.size());
+  }
+}
+
 } // namespace
 
 // Separate function to fix a single workload function so we can call it
@@ -1458,6 +1588,8 @@ void fixupSimCfg(packsim::thrift::Simulation& simCfg, Random& random) {
   validateAndFixWorkloads(simCfg, random);
   validateChannelQpSources(simCfg);
   // @oss-disable
+  const auto isKept =
+      findKeptWorkloads(*simCfg.newWorkloadSchedule()->workloads());
   buildQPNMap(*simCfg.newWorkloadSchedule()->workloads());
   uint32_t nextQpn = 0;
   // @oss-disable
@@ -1465,6 +1597,7 @@ void fixupSimCfg(packsim::thrift::Simulation& simCfg, Random& random) {
   // @oss-disable
       // @oss-disable
   buildNicQPNMap(*simCfg.newWorkloadSchedule()->workloads(), nextQpn);
+  renumberRepeatedQpns(*simCfg.newWorkloadSchedule()->workloads(), isKept);
   validateNotifyQpsAreSeparate(*simCfg.newWorkloadSchedule()->workloads());
   fixRankToIdList(simCfg);
   fixChannelNics(*simCfg.newWorkloadSchedule()->workloads());

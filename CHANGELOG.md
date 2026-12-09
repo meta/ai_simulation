@@ -393,6 +393,8 @@ on `main` has the detail.
 
 ### Fixed
 
+- Runs where workloads with and without `qpTemplates` share a NIC no longer
+  abort: `fixupSimCfg` renumbers the generated queue pair numbers they repeat.
 - A switch queue that shares its buffer dynamically with an `alpha` above 1
   (`PriorityGroupBufferConfig` and `EgressQueueBufferConfig` in
   `packsim/if/switch_config.thrift`) no longer takes more shared cells than

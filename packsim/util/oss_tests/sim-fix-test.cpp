@@ -25,6 +25,7 @@
 #include "packsim/util/sim-fix.h"
 
 using ::testing::AllOf;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::Key;
 using ::testing::ThrowsMessage;
@@ -71,6 +72,90 @@ packsim::thrift::Simulation makeChannelSimCfgWithSuppliedNicQpnPairMap() {
   }
   return simCfg;
 }
+
+// An all-to-all named `name` between rank 0 on device {0} and rank 1 on device
+// {1}; with `withTemplates`, one qpTemplate each way on NIC pair (0, 0).
+packsim::workload::thrift::Workload& addPairA2a(
+    packsim::thrift::Simulation& simCfg,
+    const std::string& name,
+    const bool withTemplates) {
+  auto& wkld = simCfg.newWorkloadSchedule()->workloads()->emplace_back();
+  wkld.name() = name;
+  wkld.config()->allToAll() = packsim::workload::thrift::AllToAll{};
+  wkld.numEndpoints() = 2;
+  wkld.rankToId() = {{0, {0}}, {1, {1}}};
+  if (withTemplates) {
+    for (const auto& [src, dst] : {std::pair{0U, 1U}, std::pair{1U, 0U}}) {
+      wkld.qpTemplates()->emplace_back(
+          SimFixTestFixture::createQpTemplate(src, dst, 0, 0, {0}, {0}));
+    }
+  }
+  return wkld;
+}
+
+// (srcRank, dstRank) -> the (local, remote) QPNs on NIC pair (0, 0).
+using PairQpns = std::map<
+    std::pair<uint32_t, uint32_t>,
+    std::vector<std::pair<uint32_t, uint32_t>>>;
+
+PairQpns getNicQpns(const packsim::workload::thrift::Workload& w) {
+  PairQpns qpns;
+  for (const auto& [ranks, qpnsByNicPair] : *w.nicQpnPairMap()) {
+    for (const auto& qpnPair : qpnsByNicPair.at(makeNicPair(0, 0))) {
+      qpns[{*ranks.srcRank(), *ranks.dstRank()}].emplace_back(
+          *qpnPair.local(), *qpnPair.remote());
+    }
+  }
+  return qpns;
+}
+
+// (srcRank, dstRank) -> the (local, remote) QPNs in qpnPairMap.
+PairQpns getLegacyQpns(const packsim::workload::thrift::Workload& w) {
+  PairQpns qpns;
+  for (const auto& [src, peers] : *w.qpnPairMap()) {
+    for (const auto& [dst, qpnPairs] : peers) {
+      for (const auto& qpnPair : qpnPairs) {
+        qpns[{src, dst}].emplace_back(*qpnPair.local(), *qpnPair.remote());
+      }
+    }
+  }
+  return qpns;
+}
+
+// Ranks with NIC addresses {r} and {100 + r}: a templated all-to-all with a
+// qpTemplate each way on NIC pairs (0, 0) and (1, 1), NIC 1's first if
+// `nic1First`, then an all-to-all of one channel of two QPs, QP 1 on NIC 1.
+packsim::thrift::Simulation makeTwoNicSimCfg(const bool nic1First) {
+  packsim::thrift::Simulation simCfg;
+  addPairA2a(simCfg, "templates", /*withTemplates=*/false);
+  addPairA2a(simCfg, "channels", /*withTemplates=*/false)
+      .channelSettings()
+      .emplace()
+      .numQPsPerChannel() = 2;
+  auto& workloads = *simCfg.newWorkloadSchedule()->workloads();
+  for (auto& w : workloads) {
+    w.rankToIdList() = {{0, {{0}, {100}}}, {1, {{1}, {101}}}};
+  }
+  for (const auto& [src, dst] : {std::pair{0U, 1U}, std::pair{1U, 0U}}) {
+    for (const uint32_t nic : {nic1First ? 1U : 0U, nic1First ? 0U : 1U}) {
+      workloads.at(0).qpTemplates()->emplace_back(
+          SimFixTestFixture::createQpTemplate(src, dst, nic, nic, {0}, {0}));
+    }
+  }
+  return simCfg;
+}
+
+// The first workload's template QPNs, and the second's legacy QPNs once its
+// two that repeat them (QPN 3 on device 1, QPN 4 on device 0) take 5 and 6.
+const PairQpns kTemplateQpns{
+    {{0, 1}, {{1, 2}, {4, 3}}},
+    {{1, 0}, {{2, 1}, {3, 4}}}};
+const PairQpns kRenumberedLegacyQpns{
+    {{0, 1}, {{3, 5}, {6, 4}}},
+    {{1, 0}, {{5, 3}, {4, 6}}}};
+const PairQpns kFirstDefaultQpns{
+    {{0, 1}, {{1, 1}, {2, 2}}},
+    {{1, 0}, {{1, 1}, {2, 2}}}};
 
 } // namespace
 
@@ -1179,6 +1264,107 @@ TEST(FixupSimCfg, BuildsPortConfigsForEveryRailOfASplitWorkload) {
     EXPECT_FALSE(railW.qpnPortConfigs()->empty()) << *railW.name();
     EXPECT_FALSE(railW.nicQpnPairMap()->empty()) << *railW.name();
   }
+}
+
+TEST(FixupSimCfg, RenumbersTheQpnsALaterWorkloadRepeatsOnANic) {
+  packsim::thrift::Simulation simCfg;
+  Random random(/* seed= */ 0);
+  addPairA2a(simCfg, "templates", /*withTemplates=*/true);
+  addPairA2a(simCfg, "legacy", /*withTemplates=*/false);
+
+  fixupSimCfg(simCfg, random);
+
+  const auto& workloads = *simCfg.newWorkloadSchedule()->workloads();
+  EXPECT_EQ(getNicQpns(workloads.at(0)), kTemplateQpns);
+  EXPECT_EQ(getNicQpns(workloads.at(1)), kRenumberedLegacyQpns);
+}
+
+// The channel's QP 1 runs on NIC 1, where rank 1 has the templates' QPN 4.
+TEST(FixupSimCfg, RenumbersAChannelQpnRepeatedOnTheNicItRunsOn) {
+  auto simCfg = makeTwoNicSimCfg(/*nic1First=*/false);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  const auto& channels = simCfg.newWorkloadSchedule()->workloads()->at(1);
+  const PairQpns renumbered{
+      {{0, 1}, {{3, 3}, {4, 9}, {5, 10}}}, {{1, 0}, {{3, 3}, {9, 4}, {10, 5}}}};
+  EXPECT_EQ(getLegacyQpns(channels), renumbered);
+  EXPECT_EQ(getNicQpns(channels), renumbered);
+}
+
+// The channel's QP 1 runs on NIC 1, so the templates' QPN 4 on NIC 0 of rank 1
+// is no repeat; only QPN 3 on NIC 0 of rank 0 is.
+TEST(FixupSimCfg, KeepsAChannelQpnRepeatedOnlyOnAnotherNic) {
+  auto simCfg = makeTwoNicSimCfg(/*nic1First=*/true);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  const auto& channels = simCfg.newWorkloadSchedule()->workloads()->at(1);
+  const PairQpns renumbered{
+      {{0, 1}, {{9, 3}, {4, 4}, {5, 5}}}, {{1, 0}, {{3, 9}, {4, 4}, {5, 5}}}};
+  EXPECT_EQ(getLegacyQpns(channels), renumbered);
+}
+
+TEST(FixupSimCfg, KeepsTheQpnsOfWorkloadsThatRepeatNone) {
+  packsim::thrift::Simulation simCfg;
+  Random random(/* seed= */ 0);
+  addPairA2a(simCfg, "first", /*withTemplates=*/false);
+  addPairA2a(simCfg, "second", /*withTemplates=*/false);
+
+  fixupSimCfg(simCfg, random);
+
+  const auto& workloads = *simCfg.newWorkloadSchedule()->workloads();
+  const PairQpns second{{{0, 1}, {{3, 3}, {4, 4}}}, {{1, 0}, {{3, 3}, {4, 4}}}};
+  EXPECT_EQ(getNicQpns(workloads.at(0)), kFirstDefaultQpns);
+  EXPECT_EQ(getNicQpns(workloads.at(1)), second);
+}
+
+// A supplied map stays; the generated workload that repeats it is renumbered.
+TEST(FixupSimCfg, KeepsSuppliedQpnsAndRenumbersGeneratedOnes) {
+  packsim::thrift::Simulation simCfg;
+  Random random(/* seed= */ 0);
+  addPairA2a(simCfg, "generated", /*withTemplates=*/false);
+  auto& supplied = addPairA2a(simCfg, "supplied", /*withTemplates=*/false);
+  for (const auto& [ranks, qpns] : kFirstDefaultQpns) {
+    for (const auto& [local, remote] : qpns) {
+      auto& qpnPair = (*supplied.nicQpnPairMap())[makeRankPair(
+          ranks.first, ranks.second)][makeNicPair(0, 0)]
+                          .emplace_back();
+      qpnPair.local() = local;
+      qpnPair.remote() = remote;
+    }
+  }
+
+  fixupSimCfg(simCfg, random);
+
+  const auto& workloads = *simCfg.newWorkloadSchedule()->workloads();
+  const PairQpns generated{
+      {{0, 1}, {{3, 4}, {5, 6}}}, {{1, 0}, {{4, 3}, {6, 5}}}};
+  EXPECT_EQ(getNicQpns(workloads.at(0)), generated);
+  EXPECT_EQ(getNicQpns(workloads.at(1)), kFirstDefaultQpns);
+}
+
+TEST(FixupSimCfg, RenumbersATemplatedWorkloadWithAQpnPairMapAndItsPortConfigs) {
+  packsim::thrift::Simulation simCfg;
+  Random random(/* seed= */ 0);
+  addPairA2a(simCfg, "legacy", /*withTemplates=*/false);
+  auto& tmpl = addPairA2a(simCfg, "templates", /*withTemplates=*/true);
+  *tmpl.qpTemplates()->at(0).ports()->srcPorts() = {7};
+  // It runs its qpTemplates, so this qpnPairMap does not keep its QPNs.
+  (*tmpl.qpnPairMap())[0][1].emplace_back();
+
+  fixupSimCfg(simCfg, random);
+
+  const auto& templates = simCfg.newWorkloadSchedule()->workloads()->at(1);
+  const PairQpns renumbered{
+      {{0, 1}, {{5, 6}, {4, 3}}}, {{1, 0}, {{6, 5}, {3, 4}}}};
+  EXPECT_EQ(getNicQpns(templates), renumbered);
+  EXPECT_THAT(
+      *templates.qpnPortConfigs(),
+      UnorderedElementsAre(Key(3), Key(4), Key(5), Key(6)));
+  EXPECT_THAT(*templates.qpnPortConfigs()->at(5).srcPorts(), ElementsAre(7));
 }
 
 } // namespace packsim

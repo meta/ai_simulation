@@ -897,4 +897,33 @@ TEST(PackSimSimulationTest, RunPastTheWallTimeLimitFailsNamingTheLimit) {
   EXPECT_LT(ticks, kMaxTicks) << "the limit, not the cap, ended the run";
 }
 
+// Two concurrent all-to-alls on the same accelerators, one numbered from
+// qpTemplates and one by default, both from 1.
+TEST(PackSimSimulationTest, ConcurrentWorkloadsOfBothQpNumberingsComplete) {
+  Random random;
+  auto simCfg = buildFourZoneClosWorkloadSim(
+      random, {.numAccel = 32, .sizeBytes = 65536, .numCopies = 2});
+  auto& workloads = *simCfg.newWorkloadSchedule()->workloads();
+  workloads.at(1).rankToId() = *workloads.at(0).rankToId();
+  const uint32_t numRanks = *workloads.at(0).numEndpoints();
+  for (uint32_t src = 0; src < numRanks; ++src) {
+    for (uint32_t dst = 0; dst < numRanks; ++dst) {
+      if (src != dst) {
+        auto& qpTemplate = workloads.at(0).qpTemplates()->emplace_back();
+        qpTemplate.ranks()->srcRank() = src;
+        qpTemplate.ranks()->dstRank() = dst;
+      }
+    }
+  }
+  PackSimSimulation sim(&simCfg);
+
+  sim.run();
+
+  const auto result = sim.getThriftResult();
+  ASSERT_EQ(result.workloads()->size(), 2u);
+  for (const auto& [name, workload] : *result.workloads()) {
+    EXPECT_EQ(workload.perRank()->size(), numRanks) << name;
+  }
+}
+
 } // namespace packsim
