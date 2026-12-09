@@ -617,6 +617,9 @@ struct RankPairNicWeights {
 
 struct ChannelSettings {
   1: uint32 numChannels = 1;
+  // QPs of each channel. QP q uses NIC q % M at both ranks of the pair, M
+  // being the number of NIC addresses each rank has in rankToIdList; both
+  // ranks need the same M, and with M above 1 this must be a multiple of M.
   2: uint32 numQPsPerChannel = 1;
   // 1 MB
   3: uint32 channelMessageSizeBytes = 1048576;

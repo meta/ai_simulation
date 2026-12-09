@@ -266,6 +266,12 @@ on `main` has the detail.
   are now dynamically shared, with the alpha of their generator's other
   switches.
 
+- A workload with `channelSettings` whose ranks have several NIC addresses in
+  `rankToIdList` spreads its channel QPs over them: QP q of a channel uses NIC
+  q % M at both ranks, M being each rank's number of addresses. Every channel
+  QP used to be on NIC 0. A channel whose ranks have different numbers of
+  addresses throws when it sends or receives. With one address per rank,
+  results do not change.
 - `Channel::send()`, `Channel::recv()`, `ChannelManager::send()` and
   `ChannelManager::recv()` no longer take an `endpointId`: each message goes
   on the NIC of its QP. A call that still passes one can compile with each

@@ -58,7 +58,7 @@ class Channel {
     uint32_t sizeBytes;
   };
 
-  // How a transfer is cut: the number of NICs it uses, so that QP q
+  // How a transfer is cut: the number of NICs each rank has, so that QP q
   // uses NIC q % numNics, and the pieces in the order they are queued.
   struct TransferPlan {
     uint32_t numNics;
@@ -72,11 +72,27 @@ class Channel {
    * Cut a transfer between two ranks into pieces of messageSizeBytes_, the
    * last piece taking what is left. Piece i takes QP i % numQPsPerChannel_.
    *
+   * @param fromRank   The rank that sends the data.
+   * @param toRank     The rank that receives it.
    * @param sizeBytes  The size of the transfer.
    *
    * @return           The plan, the same at both ranks.
+   * @throw            std::invalid_argument as getNumNics does.
    */
-  TransferPlan planTransfer(uint32_t sizeBytes) const;
+  TransferPlan
+  planTransfer(uint32_t fromRank, uint32_t toRank, uint32_t sizeBytes) const;
+
+  /**
+   * The number of NIC addresses each of two ranks has in rankToIdList.
+   *
+   * @param fromRank  One rank of a channel.
+   * @param toRank    The other.
+   *
+   * @return          Their common number of NIC addresses.
+   * @throw           std::invalid_argument if the ranks have different
+   *                  numbers of NIC addresses, or none.
+   */
+  uint32_t getNumNics(uint32_t fromRank, uint32_t toRank) const;
 
   /**
    * The index in qpList_ of the QP with these local and remote QPNs.
@@ -140,6 +156,8 @@ class Channel {
    * @param writeImm      Whether the pieces are RDMA WRITEs with immediate.
    * @param write         Whether the pieces are RDMA WRITEs.
    * @param writeImmData  The immediate data of every piece.
+   *
+   * @throw               std::invalid_argument as planTransfer does.
    */
   void send(
       uint32_t fromRank,
@@ -162,6 +180,8 @@ class Channel {
    * @param chunkId      The connection message id of every piece.
    * @param channelId    The index of this channel.
    * @param sendDelayNs  The send delay of every receive.
+   *
+   * @throw              std::invalid_argument as planTransfer does.
    */
   void recv(
       uint32_t fromRank,

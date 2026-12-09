@@ -829,8 +829,10 @@ void buildNicQPNMapFromLegacy(packsim::workload::thrift::Workload& workload) {
   // Clear existing nicQpnPairMap
   workload.nicQpnPairMap()->clear();
 
-  // Convert legacy qpnPairMap to nicQpnPairMap
-  // All queue pairs are assumed to be on NIC 0 for both src and dst
+  // Convert legacy qpnPairMap to nicQpnPairMap, every queue pair on NIC 0
+  // for both src and dst. A channel workload's data QPs still run on NIC
+  // q % M at both ranks (see Channel); only its notify QP takes its NIC
+  // pair, (0, 0), from this map.
   constexpr uint32_t kDefaultNicIdx = 0;
 
   for (const auto& [srcRank, peerMap] : *workload.qpnPairMap()) {

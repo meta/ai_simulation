@@ -8,6 +8,7 @@
 #include "packsim/workloads/parallel_qp/channel.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <iterator>
 #include <memory>
 #include <stdexcept>
@@ -42,7 +43,7 @@ void Channel::send(
     const uint32_t writeImmData) {
   setSendCompleted(false);
 
-  const auto plan = planTransfer(sizeBytes);
+  const auto plan = planTransfer(fromRank, toRank, sizeBytes);
   numSendsExpected_ = folly::to<uint32_t>(plan.pieces.size());
   numChunksSent_ = 0;
 
@@ -86,9 +87,11 @@ void Channel::send(
   }
 }
 
-Channel::TransferPlan Channel::planTransfer(const uint32_t sizeBytes) const {
-  // Channel QPs come from qpnPairMap, whose QPs all live on NIC 0.
-  TransferPlan plan{.numNics = 1, .pieces = {}};
+Channel::TransferPlan Channel::planTransfer(
+    const uint32_t fromRank,
+    const uint32_t toRank,
+    const uint32_t sizeBytes) const {
+  TransferPlan plan{.numNics = getNumNics(fromRank, toRank), .pieces = {}};
   plan.pieces.reserve((sizeBytes + messageSizeBytes_ - 1) / messageSizeBytes_);
   uint32_t pieceIdx = 0;
   for (uint64_t start = 0; start < sizeBytes;
@@ -99,6 +102,30 @@ Channel::TransferPlan Channel::planTransfer(const uint32_t sizeBytes) const {
             std::min<uint64_t>(messageSizeBytes_, sizeBytes - start)));
   }
   return plan;
+}
+
+uint32_t Channel::getNumNics(const uint32_t fromRank, const uint32_t toRank)
+    const {
+  if (!rankToIdList_.contains(fromRank)) {
+    XLOGF(FATAL, "Rank {} not found in rankToIdList", fromRank);
+  } else if (!rankToIdList_.contains(toRank)) {
+    XLOGF(FATAL, "Rank {} not found in rankToIdList", toRank);
+  }
+  const size_t numNics = rankToIdList_.at(fromRank).size();
+  const size_t peerNumNics = rankToIdList_.at(toRank).size();
+  if (numNics != peerNumNics || numNics == 0) {
+    throw std::invalid_argument(
+        fmt::format(
+            "Workload {}: rank {} has {} NIC addresses in rankToIdList and "
+            "rank {} has {}, but a channel needs at least one, the same "
+            "number at both ranks",
+            workloadId_,
+            fromRank,
+            numNics,
+            toRank,
+            peerNumNics));
+  }
+  return folly::to<uint32_t>(numNics);
 }
 
 uint32_t Channel::getQpNum(const std::pair<uint32_t, uint32_t>& qpnPair) const {
@@ -261,7 +288,7 @@ void Channel::recv(
   setRecvCompleted(false);
 
   numChunksReceived_ = 0;
-  const auto plan = planTransfer(sizeBytes);
+  const auto plan = planTransfer(fromRank, toRank, sizeBytes);
   numReceivesExpected_ = folly::to<uint32_t>(plan.pieces.size());
 
   // Nothing is posted, so no completion will ever arrive to raise the flag.

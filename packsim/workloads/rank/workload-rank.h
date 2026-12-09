@@ -296,8 +296,8 @@ class WorkloadRank {
   const packsim::workload::thrift::QPNPair& getNotifyQPNs(uint32_t peer) const;
   // NIC pair owning the notify QP and the first data QP to `peer` (srcNicIdx
   // is this rank's NIC, dstNicIdx the peer's): the first NIC pair, as in
-  // getNotifyQPNs and getDataQPNs. Legacy qpnPairMap QPs live on NIC 0, so
-  // they report (0, 0).
+  // getNotifyQPNs and getDataQPNs. Legacy qpnPairMap QPs live on NIC 0 here,
+  // so they report (0, 0); only channels spread theirs over the NICs.
   packsim::thrift::NicPair getNotifyNicPair(uint32_t peer) const;
 
   // NIC-aware QPN accessors for multi-NIC configurations
