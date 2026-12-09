@@ -13,7 +13,16 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
+#include <fmt/format.h>
+#include <folly/container/F14Map.h>
+#include <folly/logging/LogCategory.h>
+#include <folly/logging/LogHandler.h>
+#include <folly/logging/LogHandlerConfig.h>
+#include <folly/logging/LogLevel.h>
+#include <folly/logging/LogMessage.h>
+#include <folly/logging/LoggerDB.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <thrift/lib/cpp2/FieldRef.h>
@@ -25,12 +34,14 @@
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
+#include "packsim/kernel/trace.h"
 #include "packsim/transport/congestion-control.h"
 #include "packsim/transport/oss_tests/ztr-rtt-rate-test-params.h"
 #include "packsim/transport/ztr-rtt-rate.h"
 
 namespace packsim {
 
+using ::testing::Contains;
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
 
@@ -56,11 +67,70 @@ class RecordingSocket final : public CongestionControlSocket {
   int wakeups{0};
 };
 
+// Records the text of every message logged at DBG1 or above while it lives,
+// such as the event log the controller writes at DBG1.
+class DebugLogCapture {
+ public:
+  DebugLogCapture()
+      : root_{*folly::LoggerDB::get().getCategory("")},
+        savedLevel_{root_.getLevel()},
+        savedHandlers_{root_.getHandlers()} {
+    root_.setLevel(folly::LogLevel::DBG1);
+    root_.addHandler(handler_);
+  }
+
+  ~DebugLogCapture() {
+    root_.replaceHandlers(savedHandlers_);
+    root_.setLevel(savedLevel_);
+  }
+
+  DebugLogCapture(const DebugLogCapture&) = delete;
+  DebugLogCapture& operator=(const DebugLogCapture&) = delete;
+  DebugLogCapture(DebugLogCapture&&) = delete;
+  DebugLogCapture& operator=(DebugLogCapture&&) = delete;
+
+  // The recorded messages, in order.
+  const std::vector<std::string>& messages() const noexcept {
+    return handler_->messages;
+  }
+
+ private:
+  // Keeps the text of every message it handles.
+  class Handler final : public folly::LogHandler {
+   public:
+    void handleMessage(
+        const folly::LogMessage& message,
+        const folly::LogCategory* /* handlerCategory */) override {
+      messages.emplace_back(message.getMessage());
+    }
+    void flush() override {}
+    folly::LogHandlerConfig getConfig() const override {
+      return folly::LogHandlerConfig{"recording"};
+    }
+
+    // The messages' text, in order.
+    std::vector<std::string> messages;
+  };
+
+  // The root log category.
+  folly::LogCategory& root_;
+  // Its level and handlers before the capture.
+  const folly::LogLevel savedLevel_;
+  const std::vector<std::shared_ptr<folly::LogHandler>> savedHandlers_;
+  // Records the messages.
+  const std::shared_ptr<Handler> handler_{std::make_shared<Handler>()};
+};
+
 } // namespace
 
 class ZtrRttCongestionControlTest : public ::testing::Test {
  protected:
-  void makeController(const packsim::thrift::ZtrRttCcConfig& cfg = {}) {
+  void makeController(
+      const packsim::thrift::ZtrRttCcConfig& cfg = {},
+      const bool isTracing = false) {
+    if (isTracing) {
+      conditionalMap_.emplace(ZtrRttCongestionControl::kTraceCategory, 1000);
+    }
     cc_ = std::make_unique<ZtrRttCongestionControl>(
         socket_,
         simCtx_,
@@ -103,8 +173,11 @@ class ZtrRttCongestionControlTest : public ::testing::Test {
     runAt(when, [&] { cc_->onRttSample(probeId, RttSample{.rtt = rtt}); });
   }
 
+  // The conditional-trace intervals, which the tests fill before building the
+  // controller.
+  folly::F14FastMap<std::string, uint64_t> conditionalMap_;
   Scheduler scheduler_;
-  SimContext simCtx_{&scheduler_, 0};
+  SimContext simCtx_{&scheduler_, "SimContext", 0, &conditionalMap_};
   RecordingSocket socket_;
   std::unique_ptr<ZtrRttCongestionControl> cc_;
 };
@@ -513,6 +586,118 @@ TEST_F(ZtrRttCongestionControlTest, ACeMarkedPacketIsAnsweredWithACnp) {
   cc_->onPacketReceived(/*ecnCe=*/true);
 
   EXPECT_EQ(1, socket_.cnps);
+}
+
+TEST_F(ZtrRttCongestionControlTest, EveryEventIsTracedWhenItsCategoryIsOn) {
+  makeController({}, /*isTracing=*/true);
+  const uint32_t probeId = sendProbe(Time::fromUs(1));
+
+  receiveEcho(Time::fromUs(21), probeId, Duration::fromUs(20));
+
+  const auto& traces = simCtx_.tracer.traces();
+  const auto rates = traces.find(
+      fmt::format("{}->{}:qp7_ZTR_RATE", kSrc.toString(), kDst.toString()));
+  ASSERT_NE(traces.end(), rates);
+  // The request, the departure and the sample.
+  ASSERT_EQ(3u, rates->second.size());
+  EXPECT_DOUBLE_EQ(Defaults::kMaxDec, rates->second.back().value);
+  EXPECT_EQ(21'000u, rates->second.back().timeNs);
+  const auto samples = traces.find(
+      fmt::format("{}->{}:qp7_ZTR_SAMPLES", kSrc.toString(), kDst.toString()));
+  ASSERT_NE(traces.end(), samples);
+  EXPECT_EQ(1.0, samples->second.back().value);
+}
+
+TEST_F(ZtrRttCongestionControlTest, ADecreaseBySeveralRulesCountsOnce) {
+  makeController();
+  sendProbe(Time::fromUs(1));
+
+  // A send turn after the probe has waited past MAX_DELAY applies first
+  // congestion, counted both as that rule and as a send-turn decrease.
+  runAt(Time::fromUs(300), [&] {
+    ASSERT_EQ(4096u, cc_->adjustQuota(4096));
+    cc_->onBytesSent(4096);
+  });
+
+  ASSERT_EQ(1u, cc_->counters().firstCongestion);
+  ASSERT_EQ(1u, cc_->counters().txDec);
+  EXPECT_EQ(1u, cc_->rateDecreases());
+}
+
+TEST_F(ZtrRttCongestionControlTest, NothingIsTracedWhenItsCategoryIsOff) {
+  makeController();
+  const uint32_t probeId = sendProbe(Time::fromUs(1));
+
+  receiveEcho(Time::fromUs(21), probeId, Duration::fromUs(20));
+
+  EXPECT_TRUE(simCtx_.tracer.traces().empty());
+}
+
+// With transport-ztr-rtt on, each event is logged at DBG1 with the state after
+// it: r, D in fs, then DEC, HYPER, TX_DEC, AI, HAI, R10 and TIMEOUT.
+TEST_F(ZtrRttCongestionControlTest, ASendTurnIsLoggedWithTheStateAfterIt) {
+  const DebugLogCapture log;
+  makeController({}, /*isTracing=*/true);
+  sendProbe(Time::fromUs(1));
+
+  // The probe has waited 299 us, past MAX_DELAY: the turn lowers r to
+  // RATE_ON_FIRST_CONGESTION, 0.0625, and D becomes that wait.
+  runAt(Time::fromUs(300), [&] {
+    ASSERT_EQ(4096u, cc_->adjustQuota(4096));
+    cc_->onBytesSent(4096);
+  });
+
+  EXPECT_THAT(
+      log.messages(),
+      Contains(
+          fmt::format(
+              "ztr-rtt {}->{}:qp7 tx 300000000000 => 1 | "
+              "0.0625 299000000000 0 0 1 0 0 1 0",
+              kSrc.toString(),
+              kDst.toString())));
+}
+
+TEST_F(ZtrRttCongestionControlTest, AProbeTimeoutIsLoggedWithTheStateAfterIt) {
+  const DebugLogCapture log;
+  makeController({}, /*isTracing=*/true);
+  const uint32_t probeId = sendProbe(Time::fromUs(1));
+
+  // One probe timeout, 1 ms, after the probe left.
+  runUntil(Time::fromUs(1) + Duration::fromMs(1) + Duration(1));
+
+  EXPECT_THAT(
+      log.messages(),
+      Contains(
+          fmt::format(
+              "ztr-rtt {}->{}:qp7 timeout {} | 1 - 0 0 0 0 0 0 1",
+              kSrc.toString(),
+              kDst.toString(),
+              probeId)));
+}
+
+TEST(
+    ZtrRttCongestionControlBuildTest,
+    AContextWithoutAConditionalTraceMapIsRejected) {
+  Scheduler scheduler;
+  SimContext simCtx{&scheduler, 0};
+  RecordingSocket socket;
+
+  EXPECT_THAT(
+      [&] {
+        const ZtrRttCongestionControl cc(
+            socket,
+            simCtx,
+            ZtrRttCongestionControl::Options{
+                .dst = kDst,
+                .nicSpeed = DataRate("800Gbps"),
+                .encapBytes = kEncapBytes});
+      },
+      ThrowsMessage<std::runtime_error>(HasSubstr(
+          "Asked whether category transport-ztr-rtt is traced but no "
+          "conditional map was provided")));
+  // The failed build must leave nothing scheduled.
+  scheduler.runUntil(Time::fromUs(1));
+  EXPECT_EQ(0, socket.wakeups);
 }
 
 } // namespace packsim

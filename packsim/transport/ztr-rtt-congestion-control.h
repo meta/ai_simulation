@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 
 #include <folly/memory/not_null.h>
 
@@ -43,6 +44,12 @@ namespace packsim {
  * receiver, the controller answers a packet marked ECN-CE with a CNP, as DCQCN
  * does.
  *
+ * With the `transport-ztr-rtt` conditional-trace category enabled, the
+ * controller traces r, D and its counters after every event, and logs every
+ * event at DBG1 in the grammar of the golden traces of
+ * transport/tests/ztr_rtt_reference, so that a run can be replayed through the
+ * reference model. Disabled, it does neither.
+ *
  * Example usage, as the RoCE transport builds it for each socket:
  *
  *      auto cc = std::make_unique<ZtrRttCongestionControl>(
@@ -58,6 +65,10 @@ namespace packsim {
  */
 class ZtrRttCongestionControl final : public CongestionControl {
  public:
+  // The conditional-trace category of the per-queue-pair traces and the event
+  // log.
+  static constexpr auto kTraceCategory = "transport-ztr-rtt";
+
   struct Options {
     // The parameters.
     packsim::thrift::ZtrRttCcConfig cfg;
@@ -78,7 +89,8 @@ class ZtrRttCongestionControl final : public CongestionControl {
    * @param simCtx   The socket's simulation context.
    * @param options  The parameters and the queue pair.
    *
-   * @throw std::invalid_argument if validateConfig() rejects the parameters.
+   * @throw std::invalid_argument if validateConfig() rejects the parameters;
+   *        std::runtime_error if `simCtx` has no conditional-trace map.
    */
   ZtrRttCongestionControl(
       CongestionControlSocket& socket,
@@ -190,6 +202,11 @@ class ZtrRttCongestionControl final : public CongestionControl {
     return rttSamples_;
   }
 
+  // The send turns and samples that lowered the rate.
+  uint64_t rateDecreases() const noexcept {
+    return rateDecreases_;
+  }
+
   // The rate the bucket refills at.
   DataRate pacingRate() const {
     return pacer_.rate();
@@ -198,12 +215,32 @@ class ZtrRttCongestionControl final : public CongestionControl {
  private:
   // Program the bucket for r * BW_G.
   void applyRate();
+  // Count the event just applied if it lowered the rate from `before`.
+  void countRateDecrease(double before) noexcept;
   // Time out probe `probeId` at `at`, replacing any earlier timeout.
   void armProbeTimeout(uint32_t probeId, Time at);
   void onProbeTimeout(uint32_t probeId);
+  // Trace the state and log `event` after it, when tracing is enabled.
+  void traceEvent(const std::string& event);
+
+  // The names of the queue pair's trace series.
+  struct TraceNames {
+    // e.g. "1:0:0:1::->1:0:0:2:::qp7_ZTR_RATE".
+    std::string rate;
+    std::string delayNs;
+    std::string rateDecreases;
+    std::string txDec;
+    std::string hai;
+    std::string samples;
+  };
 
   folly::not_null<CongestionControlSocket*> socket_;
   folly::not_null<SimContext*> simCtx_;
+  // Whether kTraceCategory is enabled, and the queue pair's name in traces,
+  // e.g. "1:0:0:1::->1:0:0:2:::qp7".
+  bool isTracing_;
+  std::string traceName_;
+  TraceNames traceNames_;
   // BW_G.
   DataRate bandwidth_;
   ZtrRttRate rate_;
@@ -214,6 +251,8 @@ class ZtrRttCongestionControl final : public CongestionControl {
   double minRate_{1.0};
   // The RTT samples that updated the rate.
   uint64_t rttSamples_{0};
+  // The send turns and samples that lowered the rate.
+  uint64_t rateDecreases_{0};
 };
 
 } // namespace packsim

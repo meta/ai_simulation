@@ -15,6 +15,7 @@
 #include <string>
 
 #include <fmt/format.h>
+#include <folly/logging/xlog.h>
 #include <folly/memory/not_null.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 
@@ -23,6 +24,7 @@
 #include "packsim/kernel/duration.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
+#include "packsim/kernel/trace.h"
 #include "packsim/transport/congestion-control.h"
 #include "packsim/transport/roce-constants.h"
 #include "packsim/transport/token-bucket-pacer.h"
@@ -44,6 +46,7 @@ constexpr uint64_t kMaxDelayRangeEndNs = 1 << 20;
 constexpr uint64_t kBpsPerGbps = 1'000'000'000;
 constexpr double kBitsPerByte = 8;
 constexpr double kFsPerSecond = 1e15;
+constexpr double kFsPerNs = 1e6;
 // BW_G, in Gbps, when the config sets it rather than taking the line rate.
 constexpr uint64_t kMinBandwidthGbps = 100;
 constexpr uint64_t kMaxBandwidthGbps = 800;
@@ -59,6 +62,24 @@ void checkRange(
         fmt::format(
             "ZtrRttCcConfig.{} is {}, outside [{}, {}]", field, value, lo, hi));
   }
+}
+
+// The state after an event, as the golden traces write it: the rate, D in fs
+// ("-" before the first update), then DEC, HYPER, TX_DEC, AI, HAI, R10 and
+// TIMEOUT.
+std::string describeState(const ZtrRttRate& rate) {
+  const auto& counters = rate.counters();
+  return fmt::format(
+      "{:.17g} {} {} {} {} {} {} {} {}",
+      rate.rate(),
+      rate.lastDelay() ? std::to_string(rate.lastDelay()->getFs()) : "-",
+      counters.dec,
+      counters.hyperDec,
+      counters.txDec,
+      counters.ai,
+      counters.hai,
+      counters.firstCongestion,
+      counters.probeTimeout);
 }
 
 // Validate `options` before the controller builds anything from them.
@@ -112,6 +133,10 @@ void checkBandwidth(
   }
 }
 
+std::string traceSeriesName(const std::string& traceName, const char* series) {
+  return fmt::format("{}_ZTR_{}", traceName, series);
+}
+
 } // namespace
 
 ZtrRttCongestionControl::ZtrRttCongestionControl(
@@ -120,6 +145,20 @@ ZtrRttCongestionControl::ZtrRttCongestionControl(
     const Options& options)
     : socket_(&socket),
       simCtx_(&simCtx),
+      isTracing_(simCtx.tracer.isConditionalTraceEnabled(kTraceCategory)),
+      traceName_(
+          fmt::format(
+              "{}->{}:qp{}",
+              options.src.toString(),
+              options.dst.toString(),
+              options.localQpn)),
+      traceNames_{
+          .rate = traceSeriesName(traceName_, "RATE"),
+          .delayNs = traceSeriesName(traceName_, "DELAY_NS"),
+          .rateDecreases = traceSeriesName(traceName_, "RATE_DECREASES"),
+          .txDec = traceSeriesName(traceName_, "TX_DEC"),
+          .hai = traceSeriesName(traceName_, "HAI"),
+          .samples = traceSeriesName(traceName_, "SAMPLES")},
       bandwidth_(
           resolveBandwidth(validateOptions(options).cfg, options.nicSpeed)),
       rate_(decodeParams(options.cfg, bandwidth_)),
@@ -222,7 +261,12 @@ void ZtrRttCongestionControl::onBytesSent(const uint32_t dataBytes) {
     return;
   }
   const Time now = simCtx_->now();
+  const double before = rate_.rate();
   const bool isDecreased = rate_.onTxEvent(now);
+  countRateDecrease(before);
+  if (isTracing_) {
+    traceEvent(fmt::format("tx {} => {}", now.getFs(), isDecreased ? 1 : 0));
+  }
   if (isDecreased) {
     applyRate();
   }
@@ -241,6 +285,15 @@ void ZtrRttCongestionControl::onPacketReceived(const bool ecnCe) {
 std::optional<uint32_t> ZtrRttCongestionControl::takeRttProbeRequest() {
   const Time now = simCtx_->now();
   const auto request = rate_.takeProbeRequest(now);
+  if (isTracing_) {
+    traceEvent(
+        request ? fmt::format(
+                      "take {} => {} {}",
+                      now.getFs(),
+                      request->probeId,
+                      request->timeoutAt.getFs())
+                : fmt::format("take {} => -", now.getFs()));
+  }
   if (!request) {
     return std::nullopt;
   }
@@ -252,6 +305,14 @@ void ZtrRttCongestionControl::onRttProbeSent(
     const uint32_t probeId,
     const Time sentAt) {
   const std::optional<Time> timeoutAt = rate_.onProbeSent(probeId, sentAt);
+  if (isTracing_) {
+    traceEvent(
+        fmt::format(
+            "sent {} {} => {}",
+            probeId,
+            sentAt.getFs(),
+            timeoutAt ? std::to_string(timeoutAt->getFs()) : "-"));
+  }
   if (timeoutAt) {
     armProbeTimeout(probeId, *timeoutAt);
   }
@@ -261,11 +322,24 @@ void ZtrRttCongestionControl::onRttSample(
     const uint32_t probeId,
     const RttSample& sample) {
   const Time now = simCtx_->now();
+  const double before = rate_.rate();
   const bool isUsed = rate_.onRttSample(probeId, sample.rtt, now);
+  countRateDecrease(before);
+  if (isUsed) {
+    ++rttSamples_;
+  }
+  if (isTracing_) {
+    traceEvent(
+        fmt::format(
+            "sample {} {} {} => {}",
+            probeId,
+            sample.rtt.getFs(),
+            now.getFs(),
+            isUsed ? 1 : 0));
+  }
   if (!isUsed) {
     return;
   }
-  ++rttSamples_;
   probeTimeout_.cancel();
   applyRate();
 }
@@ -289,6 +363,12 @@ void ZtrRttCongestionControl::applyRate() {
       static_cast<uint64_t>(rate * static_cast<double>(bandwidth_.getBps()))));
 }
 
+void ZtrRttCongestionControl::countRateDecrease(const double before) noexcept {
+  if (rate_.rate() < before) {
+    ++rateDecreases_;
+  }
+}
+
 void ZtrRttCongestionControl::armProbeTimeout(
     const uint32_t probeId,
     const Time at) {
@@ -300,6 +380,24 @@ void ZtrRttCongestionControl::armProbeTimeout(
 
 void ZtrRttCongestionControl::onProbeTimeout(const uint32_t probeId) {
   rate_.onProbeTimeout(probeId);
+  if (isTracing_) {
+    traceEvent(fmt::format("timeout {}", probeId));
+  }
+}
+
+void ZtrRttCongestionControl::traceEvent(const std::string& event) {
+  XLOGF(DBG1, "ztr-rtt {} {} | {}", traceName_, event, describeState(rate_));
+  auto& tracer = simCtx_->tracer;
+  const auto& counters = rate_.counters();
+  tracer.trace(traceNames_.rate, rate_.rate());
+  if (const auto delay = rate_.lastDelay()) {
+    tracer.trace(
+        traceNames_.delayNs, static_cast<double>(delay->getFs()) / kFsPerNs);
+  }
+  tracer.trace(traceNames_.rateDecreases, static_cast<double>(rateDecreases_));
+  tracer.trace(traceNames_.txDec, static_cast<double>(counters.txDec));
+  tracer.trace(traceNames_.hai, static_cast<double>(counters.hai));
+  tracer.trace(traceNames_.samples, static_cast<double>(rttSamples_));
 }
 
 } // namespace packsim
