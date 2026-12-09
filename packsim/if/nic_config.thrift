@@ -94,6 +94,12 @@ struct DcqcnConfig {
   // MIN_TIME_BETWEEN_CNPS, default 4: "Minimum time between sending CNPs
   // from the port, in μsecs." (DOCA 3.6, DCQCN CC Parameters). DCQCN only.
   22: uint32 npMinTimeBetweenCnpsUs = 0;
+  // True: a QP waits for a full packet's tokens (4096 payload bytes plus
+  // headers), which rateLimiterBucketSize must hold, instead of cutting a short
+  // packet mid-message. A message's last packet goes, as with false, at the
+  // bucket's wakeup (max(mtu, a full packet) tokens: up to that many tokens'
+  // time late), an ACK or a send completion.
+  23: bool rpWholePackets = false;
   // true paces CNPs per queue pair, each timed from its own last CNP, instead
   // of per port. Default false.
   27: bool npCnpPacingPerQp = false;

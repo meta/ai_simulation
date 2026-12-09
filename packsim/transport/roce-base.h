@@ -396,6 +396,16 @@ class RoceSocketBase : public Socket,
    */
   CreditGate takeSendCredit(const Message& msg) noexcept;
 
+  // Whether the congestion control has the socket send whole packets only.
+  bool isPacedInWholePackets() const noexcept;
+
+  // Whether `quotaBytes` pays for a chunk of the front queued message, which
+  // must exist: paced in whole packets, a full packet or the rest of it.
+  bool canSendChunkWithin(uint32_t quotaBytes) const noexcept;
+
+  // Paced in whole packets, have the bucket wake the socket for the next one.
+  void waitForWholePacket();
+
   // Whether credit-based flow control holds @p msg until the next ACK: a SEND
   // while the socket waits for one.
   bool isHeldForCredit(const Message& msg) const noexcept {

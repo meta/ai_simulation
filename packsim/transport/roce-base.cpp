@@ -510,12 +510,17 @@ std::tuple<bool, uint32_t> RoceSocketBase::sendBytes(uint32_t quota) {
     // adjustQuota() never grants more than the uint32_t quota it is given.
     quota = static_cast<uint32_t>(congestionControl_->adjustQuota(quota));
     if (quota == 0) {
+      waitForWholePacket();
       return std::make_tuple(false, quota);
     }
   }
 
   if (queuedMsgs_.empty()) {
     throw std::runtime_error("Tried to send from empty QP");
+  }
+  if (!canSendChunkWithin(quota)) {
+    waitForWholePacket();
+    return std::make_tuple(false, uint32_t{0});
   }
   bool moreToSend = quota > 0;
   uint32_t sentBytes = 0;
@@ -547,7 +552,9 @@ std::tuple<bool, uint32_t> RoceSocketBase::sendBytes(uint32_t quota) {
       msgBytesSent_ = 0;
       endOfMsg = true;
     } else {
-      sendSize = remainingQuota;
+      sendSize = isPacedInWholePackets()
+          ? remainingQuota / kMaxRdmaPayload * kMaxRdmaPayload
+          : remainingQuota;
       endOfMsg = false;
       msgBytesSent_ += sendSize;
     }
@@ -560,7 +567,8 @@ std::tuple<bool, uint32_t> RoceSocketBase::sendBytes(uint32_t quota) {
     moreToSend = sentBytes < quota && !queuedMsgs_.empty() &&
         (!roomPkts || *roomPkts > chunkPkts) &&
         gate != CreditGate::SEND_FIRST_PACKET &&
-        !isHeldForCredit(*queuedMsgs_.front());
+        !isHeldForCredit(*queuedMsgs_.front()) &&
+        canSendChunkWithin(quota - sentBytes);
     XLOGF(
         DBG,
         "Sending {}/{} bytes - ({} bytes remaining)",
@@ -1141,6 +1149,22 @@ bool RoceSocketBase::isRecvPosted(const uint32_t receiveSeqNum) const noexcept {
       [receiveSeqNum](const Message* msg) {
         return msg->sequenceNumber == receiveSeqNum;
       });
+}
+
+bool RoceSocketBase::isPacedInWholePackets() const noexcept {
+  return congestionControl_ && congestionControl_->isPacedInWholePackets();
+}
+
+bool RoceSocketBase::canSendChunkWithin(
+    const uint32_t quotaBytes) const noexcept {
+  return !isPacedInWholePackets() || quotaBytes >= kMaxRdmaPayload ||
+      queuedMsgs_.front()->sizeBytes - msgBytesSent_ <= quotaBytes;
+}
+
+void RoceSocketBase::waitForWholePacket() {
+  if (isPacedInWholePackets()) {
+    congestionControl_->onSendBlocked();
+  }
 }
 
 RoceSocketBase::CreditGate RoceSocketBase::takeSendCredit(

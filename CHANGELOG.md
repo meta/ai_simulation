@@ -21,6 +21,8 @@ on `main` has the detail.
   most one CNP every that many microseconds over all its queue pairs (per
   queue pair with `npCnpPacingPerQp`). 0, the default, answers every
   CE-marked packet, as before.
+- `DcqcnConfig.rpWholePackets` (default false): a DCQCN queue pair waits for a
+  full packet's tokens instead of cutting a shorter packet mid-message.
 - `RoceV2TransportConfig.maxUnackedPktsPerQp`: the most data packets a RoCEv2
   queue pair keeps unacknowledged. Beyond it, new data waits for a coalesced
   ACK (`NicConfig.ackCoalescingFactor`, which a limit needs, at most the limit)

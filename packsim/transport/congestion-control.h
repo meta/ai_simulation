@@ -174,9 +174,15 @@ class CongestionControl {
     return false;
   }
 
+  // Whether only a message's last packet may be shorter than a full one, so
+  // that a quota paying for no packet sends nothing. Default: false.
+  virtual bool isPacedInWholePackets() const noexcept {
+    return false;
+  }
+
   /**
-   * Called each time isSendBlocked() holds back a socket that has work, so
-   * that the strategy can make sure it will wake the socket. Default: nothing.
+   * Called each time isSendBlocked() or isPacedInWholePackets() holds back a
+   * socket that has work, so that the strategy wakes it later. Default: none.
    */
   virtual void onSendBlocked() {}
 
@@ -220,11 +226,12 @@ class DcqcnCongestionControl final : public CongestionControl {
    * @param dst         The receiving host, for traces.
    * @param nicSpeed    The line rate: the initial, and highest, rate.
    * @param smtu        The tokens, in bytes, at which the token bucket wakes
-   *                    the socket.
+   *                    the socket, at least a packet's with `rpWholePackets`.
    * @param encapBytes  Per-packet encapsulation bytes the pacing charges.
    *
    * @throw std::runtime_error or std::invalid_argument if `validateConfig`
-   *        rejects `cfg`.
+   *        rejects `cfg`; std::invalid_argument if `rpWholePackets` is set
+   *        and `rateLimiterBucketSize` cannot hold a full packet's tokens.
    */
   DcqcnCongestionControl(
       CongestionControlSocket& socket,
@@ -285,6 +292,14 @@ class DcqcnCongestionControl final : public CongestionControl {
   // Answer a packet that arrived marked ECN-CE on NIC port `nicPort` with a
   // CNP, paced per port or per queue pair (DcqcnConfig.npCnpPacingPerQp).
   void onPacketReceived(bool ecnCe, uint16_t nicPort) override;
+
+  // DcqcnConfig.rpWholePackets.
+  bool isPacedInWholePackets() const noexcept override {
+    return isPacedInWholePackets_;
+  }
+
+  // Re-arm the bucket's wakeup, at least a full packet's tokens.
+  void onSendBlocked() override;
 
   // Cancel all recurring DCQCN timers so the simulation can finish.
   void cancelTimers() override;
@@ -371,6 +386,8 @@ class DcqcnCongestionControl final : public CongestionControl {
   uint32_t rpThreshold_;
   // rpClampTgtRate
   bool clampTgtRate_;
+  // rpWholePackets
+  bool isPacedInWholePackets_;
 
   Time rateReduceMonitorPeriod_;
   // DcqcnConfig.npMinTimeBetweenCnpsUs and npCnpPacingPerQp.

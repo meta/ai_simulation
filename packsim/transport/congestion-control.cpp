@@ -28,6 +28,7 @@
 #include "packsim/kernel/ticker.h"
 #include "packsim/kernel/time.h"
 #include "packsim/kernel/trace.h"
+#include "packsim/transport/roce-constants.h"
 #include "packsim/transport/token-bucket-pacer.h"
 
 namespace packsim {
@@ -37,6 +38,25 @@ constexpr double kBitsPerGbps = 1'000'000'000.0;
 constexpr uint64_t kMbpsToBps = 1'000'000;
 // DcqcnConfig.rpDceTcpG is g in units of 1/1024.
 constexpr double kDceTcpGScale = 1024.0;
+
+// Wakeup tokens: `smtu`, and with rpWholePackets at least a full packet's.
+uint32_t getWakeupBytes(
+    const packsim::thrift::DcqcnConfig& cfg,
+    const uint32_t smtu,
+    const uint32_t encapBytes) {
+  if (!*cfg.rpWholePackets()) {
+    return smtu;
+  }
+  const uint32_t packetTokens = kMaxRdmaPayload + encapBytes;
+  if (*cfg.rateLimiterBucketSize() < packetTokens) {
+    throw std::invalid_argument(
+        fmt::format(
+            "DcqcnConfig.rateLimiterBucketSize {} bytes cannot hold the {} tokens of a full packet, which rpWholePackets waits for",
+            *cfg.rateLimiterBucketSize(),
+            packetTokens));
+  }
+  return std::max(smtu, packetTokens);
+}
 } // namespace
 
 void DcqcnCongestionControl::validateConfig(
@@ -111,6 +131,7 @@ DcqcnCongestionControl::DcqcnCongestionControl(
   rateReduceMonitorPeriod_ = Time::fromUs(*cfg.rpRateReduceMonitorPeriod());
   npMinTimeBetweenCnps_ = Duration::fromUs(*cfg.npMinTimeBetweenCnpsUs());
   isNpCnpPacingPerQp_ = *cfg.npCnpPacingPerQp();
+  isPacedInWholePackets_ = *cfg.rpWholePackets();
 
   alpha_ =
       cfg.rpInitialAlpha().value() / (std::pow(2, (cfg.rpGd().value() - 1)));
@@ -122,7 +143,7 @@ DcqcnCongestionControl::DcqcnCongestionControl(
           .bucketSizeBytes = *cfg.rateLimiterBucketSize(),
           .refreshPeriodNs = *cfg.rateLimiterRefreshPeriodNs(),
           .rate = currRate_,
-          .wakeupBytes = smtu,
+          .wakeupBytes = getWakeupBytes(cfg, smtu, encapBytes),
           .encapBytes = encapBytes},
       // Replenished rate-limiter tokens wake the socket to try sending again.
       [this] { socket_->wakeupForSend(); });
@@ -190,6 +211,10 @@ void DcqcnCongestionControl::onCongestionSignal() {
     startRateReduceMonitorTimer();
     cnpRateUpdate();
   }
+}
+
+void DcqcnCongestionControl::onSendBlocked() {
+  pacer_->armWakeup();
 }
 
 void DcqcnCongestionControl::cancelTimers() {

@@ -117,6 +117,7 @@ The socket delegates to its strategy components at key points:
 | `executeRetransmit()` | `getRetransmitBatch()` — picks the packets to resend | — |
 | `sendBytes()` | — | `adjustQuota()` — limits by available tokens |
 | `sendBytes()` (after) | — | `onBytesSent()` — consumes tokens |
+| `sendBytes()` (a chunk that does not end its message) | — | `isPacedInWholePackets()` — cuts it to whole packets; a turn that sends nothing calls `onSendBlocked()` |
 | `sendBytes()` (after a turn that sent data) | — | `takeRttProbeRequest()` — the RTT probe to send behind the turn, if any |
 | `onRttProbePacketSent()` (a probe's first departure, from `RoceTransportBase::onPacketSent()`) | — | `onRttProbeSent()` |
 | `rttProbePacketRcvd()` (an echo) | — | `onRttSample()` — the RTT and the ports the probe and its echo left on |
@@ -160,7 +161,9 @@ plus 4,095 B (69,631 B) so that a tail short of a packet is never lost. It
 drops the carry when `adjustQuota()`, credit flow control or the unacked window
 ended the turn sooner, keeps it while the socket waits for the ACK that releases
 its next message, and leaves it unchanged on a visit that sends nothing
-(`isSendBlocked()`, no tokens, a SEND held for credit) or retransmits.
+(`isSendBlocked()`, no tokens, a SEND held for credit) or retransmits. With
+`rpWholePackets` (bucket of 67,168 B or more), a turn that ends a message and cuts
+the next to whole packets drops that carry too, up to 8,190 B; not fixed yet.
 
 The round robin visits the sockets that have work in the order of their key in
 `activeRoceSockets_`, one turn per socket per round, and resumes after the last
@@ -496,7 +499,8 @@ counts only whole periods. DCQCN throttles
 through the quota alone: at a rate below the line, a refresh brings a block of
 tokens, and what is left of it after the whole packets goes out as one shorter
 packet. Its rate changes credit those tokens at the new rate
-(`TokenBucketPacer::setRate()`), as DCQCN has always run.
+(`TokenBucketPacer::setRate()`), as DCQCN has always run; `rpWholePackets` cuts no
+shorter packet mid-message and wakes the socket at a full packet at least.
 
 The default bucket holds exactly one turn, so the refresh that fills it loses
 what overflows. The refresh period is therefore 1 ns by default: at 100 ns and
