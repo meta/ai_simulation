@@ -9,21 +9,44 @@
 #include <initializer_list>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <thrift/lib/cpp2/protocol/Serializer.h>
 
 #include "packsim/if/gen-cpp2/config_types.h"
+#include "packsim/if/gen-cpp2/qp_pair_config_types.h"
 #include "packsim/if/gen-cpp2/workload_types.h"
 #include "packsim/kernel/random.h"
 #include "packsim/util/sim-fix.h"
 
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::ThrowsMessage;
 
 namespace packsim {
 namespace {
+
+packsim::thrift::RankPair makeRankPair(uint32_t srcRank, uint32_t dstRank) {
+  packsim::thrift::RankPair rankPair;
+  rankPair.srcRank() = srcRank;
+  rankPair.dstRank() = dstRank;
+  return rankPair;
+}
+
+// One nicWeightsPct entry: weightsPct for the data srcRank sends dstRank.
+packsim::workload::thrift::RankPairNicWeights makeNicWeights(
+    uint32_t srcRank,
+    uint32_t dstRank,
+    std::vector<int16_t> weightsPct) {
+  packsim::workload::thrift::RankPairNicWeights entry;
+  entry.ranks() = makeRankPair(srcRank, dstRank);
+  entry.weightsPct() = std::move(weightsPct);
+  return entry;
+}
 
 // Give each rank of `wkld`'s rankToId `numNics` NIC addresses: rank r's NIC k
 // is {r, k + 1}.
@@ -63,8 +86,23 @@ packsim::workload::thrift::Workload& getOnlyWorkload(
 } // namespace
 
 // ---------------------------------------------------------------------------
-// fixupSimCfg: channels spread over NICs
+// fixupSimCfg: channels spread over NICs, and Workload.nicWeightsPct
 // ---------------------------------------------------------------------------
+
+TEST(FixupSimCfgChannelNics, MapsWeightsOverTwoNicsByRankPair) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 1, {42, 58}));
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(1, 0, {50, 50}));
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  const packsim::workload::thrift::NicWeightsPctMapMap expected{
+      {0, {{1, {42, 58}}}}, {1, {{0, {50, 50}}}}};
+  EXPECT_EQ(*getOnlyWorkload(simCfg).nicWeightsPctMap(), expected);
+}
 
 TEST(FixupSimCfgChannelNics, RejectsNumQPsPerChannelNotAMultipleOfTheNics) {
   auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/3);
@@ -126,6 +164,166 @@ TEST(FixupSimCfgChannelNics, AcceptsDifferentNicCountsWithoutChannels) {
   Random random(/* seed= */ 0);
 
   EXPECT_NO_THROW(fixupSimCfg(simCfg, random));
+}
+
+TEST(FixupSimCfgChannelNics, RejectsWeightsOfARankPairWithoutQueuePairs) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 0, {50, 50}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload a2a: nicWeightsPct has rank pair (0, 0), but the workload "
+          "has no queue pairs from rank 0 to rank 0")));
+}
+
+TEST(FixupSimCfgChannelNics, RejectsWeightsOfARankOutsideTheWorkload) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 2, {50, 50}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload a2a: nicWeightsPct has rank pair (0, 2), but rank 2 is not "
+          "a rank of the workload: it has no entry in rankToId")));
+}
+
+TEST(FixupSimCfgChannelNics, RejectsARankPairListedTwice) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 1, {42, 58}));
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 1, {50, 50}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload a2a: nicWeightsPct lists rank pair (0, 1) twice, but a "
+          "rank pair can have only one entry")));
+}
+
+// nicWeightsPctMap is derived: what the input gives is replaced by what
+// nicWeightsPct says.
+TEST(FixupSimCfgChannelNics, ReplacesTheWeightsMapTheInputGives) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  auto& wkld = getOnlyWorkload(simCfg);
+  wkld.nicWeightsPct()->emplace_back(makeNicWeights(0, 1, {42, 58}));
+  wkld.nicWeightsPctMap() = {{0, {{1, {10, 90}}}}, {1, {{0, {30, 70}}}}};
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  const packsim::workload::thrift::NicWeightsPctMapMap expected{
+      {0, {{1, {42, 58}}}}};
+  EXPECT_EQ(*getOnlyWorkload(simCfg).nicWeightsPctMap(), expected);
+}
+
+TEST(FixupSimCfgChannelNics, ClearsTheWeightsMapWhenNoWeightsAreListed) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).nicWeightsPctMap() = {{0, {{1, {10, 90}}}}};
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(*getOnlyWorkload(simCfg).nicWeightsPctMap(), IsEmpty());
+}
+
+// A result echoes the built config, nicWeightsPctMap filled; written as Simple
+// JSON and read back, as when a run is replayed, it builds again to the same
+// map.
+TEST(FixupSimCfgChannelNics, ABuiltConfigReadBackBuildsTheSameWeightsMap) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).nicWeightsPct() = {
+      makeNicWeights(0, 1, {42, 58}), makeNicWeights(1, 0, {33, 67})};
+  Random random(/* seed= */ 0);
+  fixupSimCfg(simCfg, random);
+  const auto builtMap = *getOnlyWorkload(simCfg).nicWeightsPctMap();
+  auto readBack = apache::thrift::SimpleJSONSerializer::deserialize<
+      packsim::thrift::Simulation>(
+      apache::thrift::SimpleJSONSerializer::serialize<std::string>(simCfg));
+
+  ASSERT_NO_THROW(fixupSimCfg(readBack, random));
+
+  EXPECT_EQ(*getOnlyWorkload(readBack).nicWeightsPctMap(), builtMap);
+}
+
+// Checked before the rail split, which would drop an AllGather child's weights.
+TEST(FixupSimCfgChannelNics, RejectsWeightsOnABatchChild) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  auto& wkld = getOnlyWorkload(simCfg);
+  auto child = wkld;
+  child.name() = "ag-child";
+  auto& allGather = child.config()->allGather().ensure();
+  allGather.numRails() = 1;
+  allGather.algorithm() = packsim::workload::thrift::AllReduceAlgorithm::RING;
+  child.nicWeightsPct()->emplace_back(makeNicWeights(0, 1, {30, 70}));
+  wkld.name() = "batch";
+  wkld.config()->batch().ensure().children()->emplace_back(std::move(child));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload batch: its batch child ag-child sets nicWeightsPct")));
+}
+
+TEST(FixupSimCfgChannelNics, MapsWeightsOfATopLevelBatch) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  auto& wkld = getOnlyWorkload(simCfg);
+  auto child = wkld;
+  child.name() = "a2a-child";
+  wkld.name() = "batch";
+  wkld.config()->batch().ensure().children()->emplace_back(std::move(child));
+  wkld.nicWeightsPct()->emplace_back(makeNicWeights(0, 1, {30, 70}));
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  const packsim::workload::thrift::NicWeightsPctMapMap expected{
+      {0, {{1, {30, 70}}}}};
+  EXPECT_EQ(*getOnlyWorkload(simCfg).nicWeightsPctMap(), expected);
+}
+
+TEST(FixupSimCfgChannelNics, RejectsWeightsOnANestedBatchChild) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  auto& wkld = getOnlyWorkload(simCfg);
+  auto child = wkld;
+  child.name() = "a2a-child";
+  child.nicWeightsPct()->emplace_back(makeNicWeights(0, 1, {30, 70}));
+  auto innerBatch = wkld;
+  innerBatch.name() = "inner-batch";
+  innerBatch.config()->batch().ensure().children()->emplace_back(
+      std::move(child));
+  wkld.name() = "batch";
+  wkld.config()->batch().ensure().children()->emplace_back(
+      std::move(innerBatch));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload inner-batch: its batch child a2a-child sets "
+          "nicWeightsPct")));
+}
+
+TEST(FixupSimCfgChannelNics, RejectsWeightsWithoutChannelSettings) {
+  auto simCfg =
+      makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/std::nullopt);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 1, {42, 58}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload a2a: nicWeightsPct has rank pair (0, 1), but only "
+          "channels read nicWeightsPct and the workload has no "
+          "channelSettings")));
 }
 
 } // namespace packsim

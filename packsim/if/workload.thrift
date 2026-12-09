@@ -549,7 +549,9 @@ struct Workload {
   // rankToId) with queue pairs from srcRank to dstRank in qpnPairMap and M of
   // at least 2, a rank pair can have only one entry, and its weightsPct must
   // have M weights, each in [1, 100], summing to 100. A workload without
-  // channelSettings cannot set it. Building the simulation throws otherwise.
+  // channelSettings cannot set it, nor can a batch child: a child's sends go
+  // through the top-level workload's channels. Building the simulation throws
+  // otherwise.
   61: list<RankPairNicWeights> nicWeightsPct;
   // nicWeightsPct by rank pair, srcRank -> dstRank -> weightsPct, e.g.
   // {0: {1: [40, 60]}}, which channels read. It is derived: building the

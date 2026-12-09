@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <initializer_list>
 #include <iterator>
 #include <numeric>
 #include <optional>
@@ -728,16 +729,134 @@ void validateChannelNicCounts(const Workload& w) {
 }
 
 /**
- * Check, for every workload, how its channels spread over the NICs; see
- * validateChannelNicCounts.
+ * Check the ranks of a nicWeightsPct entry: both must be ranks of the
+ * workload, and the workload must have queue pairs from one to the other.
+ *
+ * @param w        The workload.
+ * @param srcRank  The rank the entry's data leaves.
+ * @param dstRank  The rank it goes to.
+ *
+ * @throw std::invalid_argument  If a rank has no entry in rankToId, or the
+ *                               workload has no queue pairs from srcRank to
+ *                               dstRank.
+ */
+void validateNicWeightsPctRanks(
+    const Workload& w,
+    const uint32_t srcRank,
+    const uint32_t dstRank) {
+  for (const uint32_t rank : {srcRank, dstRank}) {
+    if (!w.rankToId()->contains(rank)) {
+      throw std::invalid_argument(
+          fmt::format(
+              "Workload {}: nicWeightsPct has rank pair ({}, {}), but rank {} "
+              "is not a rank of the workload: it has no entry in rankToId",
+              *w.name(),
+              srcRank,
+              dstRank,
+              rank));
+    }
+  }
+  const auto peersIt = w.qpnPairMap()->find(srcRank);
+  if (peersIt == w.qpnPairMap()->end() || !peersIt->second.contains(dstRank)) {
+    throw std::invalid_argument(
+        fmt::format(
+            "Workload {}: nicWeightsPct has rank pair ({}, {}), but the "
+            "workload has no queue pairs from rank {} to rank {}",
+            *w.name(),
+            srcRank,
+            dstRank,
+            srcRank,
+            dstRank));
+  }
+}
+
+/**
+ * Reject nicWeightsPct on a batch child: a child's sends go through the
+ * channels of the top-level workload, which read only its own weights.
+ *
+ * @param w  A workload; its batch children are checked at every depth.
+ *
+ * @throw std::invalid_argument  If a batch child of `w` sets nicWeightsPct.
+ */
+void rejectBatchChildNicWeightsPct(const Workload& w) {
+  if (w.config()->getType() != WorkloadSpecificConfig::Type::batch) {
+    return;
+  }
+  for (const auto& child : *w.config()->batch()->children()) {
+    if (!child.nicWeightsPct()->empty()) {
+      throw std::invalid_argument(
+          fmt::format(
+              "Workload {}: its batch child {} sets nicWeightsPct, but a "
+              "child's sends go through the top-level workload's channels, "
+              "which read only the top-level workload's; set it there",
+              *w.name(),
+              *child.name()));
+    }
+    rejectBatchChildNicWeightsPct(child);
+  }
+}
+
+/**
+ * Check a workload's nicWeightsPct and rebuild nicWeightsPctMap, which
+ * channels read, from it, replacing what the config held: a result echoes the
+ * built config, map included, and must run again. Only channels read the
+ * weights, so the workload needs channelSettings; a rank pair can have one
+ * entry, and each entry's ranks are checked as validateNicWeightsPctRanks
+ * does. Runs after buildQPNMap and fixRankToIdList.
+ *
+ * @param w  The workload.
+ *
+ * @throw std::invalid_argument  If the workload sets nicWeightsPct without
+ *                               channelSettings, lists a rank pair twice, or
+ *                               has an invalid entry.
+ */
+void fixNicWeightsPct(Workload& w) {
+  w.nicWeightsPctMap()->clear();
+  if (w.nicWeightsPct()->empty()) {
+    return;
+  }
+  if (!w.channelSettings().has_value()) {
+    const auto& firstRanks = *w.nicWeightsPct()->front().ranks();
+    throw std::invalid_argument(
+        fmt::format(
+            "Workload {}: nicWeightsPct has rank pair ({}, {}), but only "
+            "channels read nicWeightsPct and the workload has no "
+            "channelSettings",
+            *w.name(),
+            *firstRanks.srcRank(),
+            *firstRanks.dstRank()));
+  }
+  for (const auto& entry : *w.nicWeightsPct()) {
+    const uint32_t srcRank = *entry.ranks()->srcRank();
+    const uint32_t dstRank = *entry.ranks()->dstRank();
+    validateNicWeightsPctRanks(w, srcRank, dstRank);
+    auto& weightsByDstRank = (*w.nicWeightsPctMap())[srcRank];
+    if (weightsByDstRank.contains(dstRank)) {
+      throw std::invalid_argument(
+          fmt::format(
+              "Workload {}: nicWeightsPct lists rank pair ({}, {}) twice, but "
+              "a rank pair can have only one entry",
+              *w.name(),
+              srcRank,
+              dstRank));
+    }
+    weightsByDstRank.emplace(dstRank, *entry.weightsPct());
+  }
+}
+
+/**
+ * Check, for every workload, how its channels spread over the NICs, and turn
+ * its nicWeightsPct into nicWeightsPctMap; see validateChannelNicCounts and
+ * fixNicWeightsPct.
  *
  * @param workloads  The workloads, after buildQPNMap and fixRankToIdList.
  *
- * @throw std::invalid_argument  As validateChannelNicCounts does.
+ * @throw std::invalid_argument  As those two do.
  */
-void fixChannelNics(const std::vector<Workload>& workloads) {
-  for (const auto& w : workloads) {
+void fixChannelNics(std::vector<Workload>& workloads) {
+  for (auto& w : workloads) {
     validateChannelNicCounts(w);
+    fixNicWeightsPct(w);
   }
 }
 
@@ -988,6 +1107,9 @@ void fixupSimCfg(packsim::thrift::Simulation& simCfg, Random& random) {
       // @oss-disable
   // @oss-disable
       // @oss-disable
+  for (const auto& w : *simCfg.newWorkloadSchedule()->workloads()) {
+    rejectBatchChildNicWeightsPct(w);
+  }
   validateAndFixWorkloads(simCfg, random);
   validateChannelQpSources(simCfg);
   // @oss-disable

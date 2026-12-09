@@ -95,12 +95,12 @@ on `main` has the detail.
   carries its share of each step rounded up to 128 bytes, the last NIC the
   rest, as NCCL's net_ib splits a request over the devices of a merged NIC. A
   rank pair it does not list splits evenly. Building the simulation rejects it
-  without `channelSettings`, on ranks with one NIC address, for a rank outside
-  the workload or a rank pair without queue pairs, for a rank pair listed
-  twice, and unless it gives each NIC a weight in [1, 100] and the weights sum
-  to 100; it then fills `Workload.nicWeightsPctMap`, which channels read and a
-  config leaves empty. A rail-split collective keeps the entries of each rail,
-  renumbered, and rejects one between ranks of two rails.
+  without `channelSettings` or on a batch child, on ranks with one NIC address,
+  for a rank outside the workload or a rank pair without queue pairs, for a
+  rank pair listed twice, and unless it gives each NIC a weight in [1, 100] and
+  the weights sum to 100; it then fills `Workload.nicWeightsPctMap`, which
+  channels read and a config leaves empty. A rail-split collective keeps the
+  entries of each rail, renumbered, and rejects one between ranks of two rails.
 - The `--packsim_profile` flags of the `packsim` binary, which write into
   `Simulation.profiler`: with the profiler on, the run writes a Kineto-format
   Chrome JSON trace (gzip by default) next to the result file, also when the
