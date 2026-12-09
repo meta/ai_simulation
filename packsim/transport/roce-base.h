@@ -26,6 +26,7 @@
 
 #include "packsim/if/gen-cpp2/config_types.h"
 #include "packsim/if/gen-cpp2/results_types.h"
+#include "packsim/if/gen-cpp2/roce_v2_config_types.h"
 #include "packsim/kernel/device-id.h"
 #include "packsim/kernel/time.h"
 #include "packsim/nic/nic-rx-buffer.h"
@@ -47,10 +48,12 @@ class EthernetPort;
 // error recovery and congestion control behavior.
 struct RoceTransportConfig {
   enum class ErrorRecovery { NONE, GO_BACK_N };
-  enum class CongestionControl { NONE, DCQCN };
+  enum class CongestionControl { NONE, DCQCN, ZTR_RTT };
 
   ErrorRecovery errorRecovery = ErrorRecovery::NONE;
   CongestionControl congestionControl = CongestionControl::NONE;
+  // ZTR-RTT config (only used when congestionControl == ZTR_RTT).
+  packsim::thrift::ZtrRttCcConfig ztrRtt;
 
   // Go-Back-N config (only used when errorRecovery == GO_BACK_N).
   uint8_t rnrTimeIdx = 1;

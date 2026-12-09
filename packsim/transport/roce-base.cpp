@@ -32,6 +32,7 @@
 #include "packsim/nic/simple-nic-datapath.h"
 #include "packsim/packet/ptr/PacketPtr.h"
 #include "packsim/packet/roce.h"
+#include "packsim/transport/ztr-rtt-congestion-control.h"
 
 namespace packsim {
 
@@ -57,8 +58,9 @@ constexpr uint32_t kControlPacketBytes = 4;
 constexpr uint8_t kRetransmitHopLimit = 192;
 constexpr uint8_t kDefaultHopLimit = 64;
 
-// DCQCN uses a higher maxActiveSends to accommodate rate-limited sockets.
-constexpr uint32_t kDcqcnMaxActiveSends = 256;
+// A rate-based congestion control (DCQCN, ZTR-RTT) uses a higher
+// maxActiveSends to accommodate rate-limited sockets.
+constexpr uint32_t kRateLimitedMaxActiveSends = 256;
 
 // Whether `pkt` is a receiver's echo of an RTT probe.
 bool isRttEcho(const RocePacket& pkt) noexcept {
@@ -1346,11 +1348,11 @@ RoceTransportBase::RoceTransportBase(
       RoceTransportConfig::CongestionControl::DCQCN) {
     DcqcnCongestionControl::validateConfig(
         *nicConfig->dcqcnCfg(), DataRate(*nicConfig->speed()));
-    maxActiveSends_ = kDcqcnMaxActiveSends;
+    maxActiveSends_ = kRateLimitedMaxActiveSends;
   }
 
   // Compute RoCE packet encapsulation overhead (header sizes + Ethernet
-  // framing + preamble). Used by DcqcnCongestionControl for token-budget
+  // framing + preamble). Used by DCQCN and ZTR-RTT for token-budget
   // calculations. createPacket<ROCE>(0) returns a packet with headers
   // only (no payload):
   //   Ethernet(22) + IPv6(40) + UDP(8) + BTH(24) = 94 bytes headerSize.
@@ -1359,6 +1361,14 @@ RoceTransportBase::RoceTransportBase(
   // header + preamble, not between-frame idle.
   const auto emptyPkt = createPacket<PacketType::ROCE>(0);
   encapBytes_ = emptyPkt->getPhyFrameSize();
+
+  if (roceCfg_.congestionControl ==
+      RoceTransportConfig::CongestionControl::ZTR_RTT) {
+    const DataRate nicSpeed(*nicConfig->speed());
+    ZtrRttCongestionControl::validateConfig(
+        roceCfg_.ztrRtt, nicSpeed, encapBytes_);
+    maxActiveSends_ = kRateLimitedMaxActiveSends;
+  }
 }
 
 RoceSocketBase* RoceTransportBase::makeSocket(
@@ -1405,6 +1415,22 @@ RoceSocketBase* RoceTransportBase::makeSocket(
             SimContext& simCtx) -> std::unique_ptr<CongestionControl> {
       return std::make_unique<DcqcnCongestionControl>(
           socket, simCtx, dcqcnCfg, src, dst, speed, mtu, encapBytes);
+    };
+  } else if (
+      roceCfg_.congestionControl ==
+      RoceTransportConfig::CongestionControl::ZTR_RTT) {
+    congestionControlFactory =
+        [options =
+             ZtrRttCongestionControl::Options{
+                 .cfg = roceCfg_.ztrRtt,
+                 .src = id_,
+                 .dst = dst,
+                 .localQpn = localQPN,
+                 .nicSpeed = DataRate(*nicConfig_->speed()),
+                 .encapBytes = encapBytes_}](
+            CongestionControlSocket& socket,
+            SimContext& simCtx) -> std::unique_ptr<CongestionControl> {
+      return std::make_unique<ZtrRttCongestionControl>(socket, simCtx, options);
     };
   }
 
