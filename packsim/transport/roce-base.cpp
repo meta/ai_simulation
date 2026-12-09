@@ -45,7 +45,7 @@ static_assert(
 // UDP destination port reserved for RoCEv2 (IANA-assigned).
 constexpr uint16_t kRoceV2UdpPort = 4791;
 
-// Size of an ACK/NACK/CNP control packet payload.
+// Size of an ACK/NACK/CNP or RTT probe/echo control packet payload.
 constexpr uint32_t kControlPacketBytes = 4;
 
 // IPv6 hop limit. A retransmission goes out with bit 7 set (192 == 0x80 | 64):
@@ -1015,6 +1015,20 @@ uint64_t RoceSocketBase::executeRetransmit(const uint64_t quota) {
         maxPsn);
   }
   return batch.totalBytes;
+}
+
+PacketPtr RoceSocketBase::makeRttProbePacket(const bool isEcho) const {
+  PacketPtr pkt = createPacket<PacketType::ROCE_RTT_PROBE>(kControlPacketBytes);
+  auto* const probe = pkt.as<RoceRttProbePacket>();
+  probe->conn = conn_.get();
+  probe->setOpcode(/*isFirstPkt=*/true, /*isLastPkt=*/true);
+  probe->lossRecoveryEnabled = errorRecovery_ != nullptr;
+  probe->isEcho = isEcho;
+  udpEncap(pkt);
+  // A probe rides with the data whose path it measures, an echo, as a control
+  // packet, with the ACKs.
+  ipv6Encap(pkt, SendInfo({.isControlPkt = isEcho}));
+  return pkt;
 }
 
 void RoceSocketBase::onRttProbePacketSent(

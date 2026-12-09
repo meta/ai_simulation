@@ -402,6 +402,15 @@ class RoceSocketBase : public Socket,
   void onRttProbePacketSent(
       RoceRttProbePacket& pkt,
       std::optional<uint16_t> nicPort);
+  /**
+   * Build an RTT probe or echo of this socket, addressed as its other packets
+   * are: a probe on the data class of service, an echo on the ACKs'.
+   *
+   * @param isEcho  Whether to build the receiver's echo rather than a probe.
+   *
+   * @return        The packet, encapsulated, with no probe id or stamps yet.
+   */
+  PacketPtr makeRttProbePacket(bool isEcho) const;
 
  protected:
   friend class RoceTransportBase;

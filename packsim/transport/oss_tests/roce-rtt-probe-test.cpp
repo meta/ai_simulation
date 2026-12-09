@@ -24,6 +24,7 @@
 #include "packsim/kernel/time.h"
 #include "packsim/link-layer/eth-port.h"
 #include "packsim/packet/roce-rtt-probe.h"
+#include "packsim/packet/roce.h"
 #include "packsim/transport/congestion-control.h"
 #include "packsim/transport/roce-base.h"
 
@@ -34,6 +35,8 @@ constexpr int32_t kBufferBytes = 1024 * 1024;
 constexpr uint16_t kUdpPort = 1234;
 constexpr uint32_t kSenderQpn = 1;
 constexpr uint32_t kReceiverQpn = 2;
+// Four packets of the largest RoCE payload.
+constexpr uint32_t kMessageBytes = 4 * 4096;
 
 using ::testing::ElementsAre;
 
@@ -43,6 +46,13 @@ class TestRoceTransport final : public RoceTransportBase {
  public:
   using RoceTransportBase::RoceTransportBase;
   void sendNext() override {}
+};
+
+// A socket whose RTT probes and echoes a test can build.
+class TestRoceSocket final : public RoceSocketBase {
+ public:
+  using RoceSocketBase::makeRttProbePacket;
+  using RoceSocketBase::RoceSocketBase;
 };
 
 // Grants each turn up to `quota` bytes, and records what the socket reports
@@ -105,7 +115,7 @@ class RoceRttProbeTest : public ::testing::Test {
         return std::move(*cc);
       };
     }
-    senderSocket_ = std::make_unique<RoceSocketBase>(
+    senderSocket_ = std::make_unique<TestRoceSocket>(
         sender_.get(),
         senderId_,
         receiverId_,
@@ -123,6 +133,13 @@ class RoceRttProbeTest : public ::testing::Test {
     auto cc = std::make_unique<ProbingCongestionControl>(quota);
     probingCc_ = cc.get();
     makeSenderSocket(std::move(cc));
+  }
+
+  // Post one message and run one send turn of it to the end.
+  void sendOneTurn() {
+    senderSocket_->send(&message_);
+    senderSocket_->sendBytes(kMessageBytes);
+    scheduler_.run();
   }
 
   // Hand the sender's NIC RTT probe `probeId`, built here rather than by a send
@@ -149,8 +166,12 @@ class RoceRttProbeTest : public ::testing::Test {
   packsim::thrift::NicConfig nicCfg_;
   std::vector<PacketPtr> senderOut_;
   std::unique_ptr<TestRoceTransport> sender_;
-  std::unique_ptr<RoceSocketBase> senderSocket_;
+  std::unique_ptr<TestRoceSocket> senderSocket_;
   ProbingCongestionControl* probingCc_{nullptr};
+  Message message_{
+      .sizeBytes = kMessageBytes,
+      .srcIdx = senderId_,
+      .dstIdx = receiverId_};
 };
 
 TEST_F(RoceRttProbeTest, AProbeIsStampedAndReportedAsItLeavesTheNic) {
@@ -210,6 +231,32 @@ TEST_F(RoceRttProbeTest, AStampedProbeIsForgotten) {
 
   EXPECT_EQ(Time::fromUs(10), probe.as<RoceRttProbePacket>()->probeSentAt);
   EXPECT_THAT(probingCc_->sent, ElementsAre(std::pair{1u, Time::fromUs(10)}));
+}
+
+TEST_F(RoceRttProbeTest, TheProbeIsAddressedAsTheSocketsDataPackets) {
+  makeSenderSocket(nullptr);
+  sendOneTurn();
+  ASSERT_FALSE(senderOut_.empty());
+
+  const PacketPtr probe = senderSocket_->makeRttProbePacket(/*isEcho=*/false);
+
+  const auto* data = senderOut_.front().as<RocePacket>();
+  const auto* built = probe.as<RocePacket>();
+  EXPECT_EQ(data->conn, built->conn);
+  EXPECT_EQ(data->srcPort, built->srcPort);
+  EXPECT_EQ(data->dstPort, built->dstPort);
+  EXPECT_EQ(data->getDscpVal(), built->getDscpVal());
+}
+
+TEST_F(RoceRttProbeTest, AnEchoIsBuiltForTheAckCos) {
+  makeSenderSocket(nullptr);
+
+  const PacketPtr echo = senderSocket_->makeRttProbePacket(/*isEcho=*/true);
+
+  Ipv6Packet ack;
+  ack.setDscpFromCos(*nicCfg_.ackCos());
+  EXPECT_TRUE(echo.as<RoceRttProbePacket>()->isEcho);
+  EXPECT_EQ(ack.getDscpVal(), echo.as<Ipv6Packet>()->getDscpVal());
 }
 
 } // namespace
