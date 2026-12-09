@@ -18,7 +18,34 @@
 #include <folly/Conv.h>
 #include <folly/logging/xlog.h>
 
+#include "packsim/if/gen-cpp2/workload_constants.h"
+
 namespace packsim {
+
+namespace {
+
+// The NIC weights of a rank pair add up to this many percent.
+constexpr uint64_t kTotalNicWeightPct =
+    workload::thrift::workload_constants::kTotalNicWeightPct();
+// A NIC's share of a step is rounded up to a multiple of this many bytes,
+// then capped at what is left of the step, and the last NIC takes the rest,
+// as each device's share of a request is in NCCL's net_ib
+// (IB_WRITE_CHUNK_ALIGNMENT, transport/net_ib/p2p.cc).
+constexpr uint64_t kNicShareAlignmentBytes = 128;
+
+// The bytes of a step of `stepBytes` that a NIC weighing `weightPct` percent
+// carries before they are capped at what is left of the step: net_ib's
+// DIVUP(DIVUP(size * weight, 100 * qpsPerDev), 128) * 128 with one QP per
+// device (transport/net_ib/p2p.cc).
+uint64_t getNicShareBytes(const uint64_t stepBytes, const uint32_t weightPct) {
+  const uint64_t shareBytes =
+      (stepBytes * weightPct + kTotalNicWeightPct - 1) / kTotalNicWeightPct;
+  return (shareBytes + kNicShareAlignmentBytes - 1) / kNicShareAlignmentBytes *
+      kNicShareAlignmentBytes;
+}
+
+} // namespace
+
 Channel::Channel(
     ChannelParams const& params,
     std::vector<packsim::workload::thrift::QPNPair> qpList)
@@ -92,14 +119,28 @@ Channel::TransferPlan Channel::planTransfer(
     const uint32_t toRank,
     const uint32_t sizeBytes) const {
   TransferPlan plan{.numNics = getNumNics(fromRank, toRank), .pieces = {}};
-  plan.pieces.reserve((sizeBytes + messageSizeBytes_ - 1) / messageSizeBytes_);
+  std::vector<uint32_t> weightsPct(
+      plan.numNics, kTotalNicWeightPct / plan.numNics);
+  weightsPct.back() += kTotalNicWeightPct % plan.numNics;
+  const uint64_t stepBytes = uint64_t{plan.numNics} * messageSizeBytes_;
+  plan.pieces.reserve((sizeBytes + stepBytes - 1) / stepBytes * plan.numNics);
   uint32_t pieceIdx = 0;
-  for (uint64_t start = 0; start < sizeBytes;
-       start += messageSizeBytes_, ++pieceIdx) {
-    plan.pieces.emplace_back(
-        pieceIdx % numQPsPerChannel_,
-        folly::to<uint32_t>(
-            std::min<uint64_t>(messageSizeBytes_, sizeBytes - start)));
+  for (uint64_t stepStart = 0; stepStart < sizeBytes; stepStart += stepBytes) {
+    const uint64_t thisStepBytes =
+        std::min<uint64_t>(stepBytes, sizeBytes - stepStart);
+    uint64_t leftBytes = thisStepBytes;
+    for (uint32_t nicIdx = 0; nicIdx < plan.numNics; ++nicIdx, ++pieceIdx) {
+      const uint64_t shareBytes = nicIdx + 1 == plan.numNics
+          ? leftBytes
+          : std::min(
+                leftBytes,
+                getNicShareBytes(thisStepBytes, weightsPct.at(nicIdx)));
+      leftBytes -= shareBytes;
+      if (shareBytes > 0) {
+        plan.pieces.emplace_back(
+            pieceIdx % numQPsPerChannel_, folly::to<uint32_t>(shareBytes));
+      }
+    }
   }
   return plan;
 }

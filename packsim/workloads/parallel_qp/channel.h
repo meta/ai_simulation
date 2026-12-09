@@ -69,8 +69,13 @@ class Channel {
   void setRecvCompleted(bool isCompleted);
 
   /**
-   * Cut a transfer between two ranks into pieces of messageSizeBytes_, the
-   * last piece taking what is left. Piece i takes QP i % numQPsPerChannel_.
+   * Cut a transfer between two ranks into pieces, as NCCL's net_ib splits its
+   * requests over the devices of a merged NIC. Every numNics pieces form a
+   * step of numNics * messageSizeBytes_, the last step taking what is left,
+   * and the k-th piece of a step goes on NIC k, each NIC taking an even
+   * share of the step. Piece i takes QP i % numQPsPerChannel_, which
+   * is on NIC k when numNics divides numQPsPerChannel_. A piece of 0 bytes is
+   * left out.
    *
    * @param fromRank   The rank that sends the data.
    * @param toRank     The rank that receives it.

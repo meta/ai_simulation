@@ -670,6 +670,11 @@ typedef map<uint32, list<i16>> NicWeightsPctMap
 // Map of srcRank -> NicWeightsPctMap; see Workload.nicWeightsPctMap
 typedef map<uint32, NicWeightsPctMap> NicWeightsPctMapMap
 
+// The NIC weights of a rank pair in Workload.nicWeightsPct sum to this many
+// percent, as NCCL's net_ib weighs the devices of a merged NIC
+// (ncclIbComputeLbWeights, transport/net_ib/common.h).
+const i16 kTotalNicWeightPct = 100;
+
 // Map of localQPN -> QpnPortConfig
 // Stores port configurations for each QPN (srcPorts and dstPorts)
 @cpp.Type{template = "folly::F14FastMap"}
