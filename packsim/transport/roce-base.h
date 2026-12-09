@@ -717,7 +717,7 @@ class RoceTransportBase : public Transport {
   uint32_t nextDst_{0};
   uint32_t activeSends_{0};
   uint32_t maxActiveSends_{8};
-  uint32_t byteQuota_{65536};
+  uint32_t byteQuota_{kSendTurnBytes};
   // The send and receive queue limit of each socket. It is empty when the
   // queues are unlimited.
   std::optional<size_t> maxQpDepth_;

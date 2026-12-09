@@ -12,5 +12,7 @@
 namespace packsim {
 
 constexpr uint64_t kMaxRdmaPayload = 4096;
+// The most payload bytes a socket sends of its queue in one send turn.
+constexpr uint32_t kSendTurnBytes = 64 * 1024;
 
 } // namespace packsim

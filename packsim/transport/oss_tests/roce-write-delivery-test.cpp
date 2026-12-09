@@ -41,9 +41,6 @@ constexpr uint32_t kDstRank = 5;
 // A WRITE of two packets: one full packet and 2 bytes.
 constexpr uint32_t kTwoPacketBytes =
     static_cast<uint32_t>(kMaxRdmaPayload) + kFlagBytes;
-// RoceTransportBase::byteQuota_: the most a socket sends of its queue in one
-// turn.
-constexpr uint32_t kSendTurnBytes = 64 * 1024;
 // RoceTransportBase::maxActiveSends_ of a transport built without DCQCN, as
 // every transport in this suite is: the send turns it keeps in flight.
 constexpr uint32_t kSendTurnsInFlight = 8;
