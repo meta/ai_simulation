@@ -18,7 +18,8 @@ Transport (base interface)
 └── RoceTransportBase    (one per endpoint; holds a RoceTransportConfig)
       owns a RoceSocketBase per QP, each of which owns
         ErrorRecovery?      (error recovery — GoBackNRecovery today)
-        CongestionControl?  (congestion control — DcqcnCongestionControl today)
+        CongestionControl?  (congestion control — DcqcnCongestionControl or
+                             ZtrRttCongestionControl)
 ```
 
 ### Why composition instead of subclasses
@@ -45,6 +46,9 @@ This means:
 | `transport/roce-send-info.h` | `RoceSendInfo` — per-packet send metadata; a leaf header shared by the socket and the error-recovery component |
 | `transport/error-recovery.h/.cpp` | `ErrorRecovery` ABC; `GoBackNRecovery` — Go-Back-N ARQ error recovery |
 | `transport/congestion-control.h/.cpp` | `CongestionControl` ABC; `DcqcnCongestionControl` — DCQCN rate-based congestion control, including the rate-control state machine itself |
+| `transport/token-bucket-pacer.h/.cpp` | `TokenBucketPacer` — the token bucket a rate-based congestion control paces its socket with |
+| `transport/ztr-rtt-congestion-control.h/.cpp` | `ZtrRttCongestionControl` — ZTR-RTT congestion control: probes, the probe timeout, pacing, CNPs, statistics and tracing around the rate update |
+| `transport/ztr-rtt-rate.h/.cpp` | `ZtrRttRate` — the ZTR-RTT rate update itself, with no simulator dependency |
 | `transport/transport-factory.h/.cpp` | `makeTransport()` — maps a `TransportConfig` union arm to a transport implementation; takes the `TransportParams` declared in `transport/transport.h` |
 | `if/transport_config.thrift` | `union TransportConfig` — the plug-point new transports are added at |
 | `if/roce_v2_config.thrift` | `RoceV2LossRecoveryConfig` / `RoceV2CongestionControlConfig` sub-unions, and their arms |
@@ -61,10 +65,12 @@ which `fromThrift()` builds from the `roceV2` arm of the NIC's
 ```cpp
 struct RoceTransportConfig {
   enum class ErrorRecovery { NONE, GO_BACK_N };
-  enum class CongestionControl { NONE, DCQCN };
+  enum class CongestionControl { NONE, DCQCN, ZTR_RTT };
 
   ErrorRecovery errorRecovery = ErrorRecovery::NONE;
   CongestionControl congestionControl = CongestionControl::NONE;
+  // ZTR-RTT config (only used when congestionControl == ZTR_RTT).
+  packsim::thrift::ZtrRttCcConfig ztrRtt;
 
   // Go-Back-N config (only used when errorRecovery == GO_BACK_N).
   uint8_t rnrTimeIdx = 1;
@@ -100,9 +106,12 @@ The socket delegates to its strategy components at key points:
 | `executeRetransmit()` | `getRetransmitBatch()` — picks the packets to resend | — |
 | `sendBytes()` | — | `adjustQuota()` — limits by available tokens |
 | `sendBytes()` (after) | — | `onBytesSent()` — consumes tokens |
+| `sendBytes()` (after a turn that sent data) | — | `takeRttProbeRequest()` — the RTT probe to send behind the turn, if any |
+| `onRttProbePacketSent()` (a probe's first departure, from `RoceTransportBase::onPacketSent()`) | — | `onRttProbeSent()` |
+| `rttProbePacketRcvd()` (an echo) | — | `onRttSample()` — the RTT and the ports the probe and its echo left on |
 | `cnpRcvd()` | — | `onCongestionSignal()` — triggers rate reduction |
-| `onPacketRcvd()` (every packet, before dispatch) | — | `onPacketReceived()` — DCQCN emits a CNP for an ECN-marked packet |
-| `RoceTransportBase::trySendOnSocket()` | `isSendBlocked()` | `isSendBlocked()` |
+| `onPacketRcvd()` (every packet, before dispatch) | — | `onPacketReceived()` — DCQCN and ZTR-RTT emit a CNP for an ECN-marked packet |
+| `RoceTransportBase::trySendOnSocket()` | `isSendBlocked()` | `isSendBlocked()`; when it holds back a socket that has work, `onSendBlocked()` — ZTR-RTT re-arms its wakeup |
 | `ackRcvd()` and `onPacketWrittenToMemory()`, once the QP has no send or receive outstanding | — | `cancelTimers()` |
 
 ### Transport-level scheduling
@@ -111,7 +120,8 @@ The socket delegates to its strategy components at key points:
 round-robins across active sockets, with these priorities:
 
 1. Skip sockets either strategy blocks (`isSendBlocked()` on the error
-   recovery, e.g. RNR back-off, or on the congestion control)
+   recovery, e.g. RNR back-off, or on the congestion control, which is told
+   of a blocked socket that has work: `onSendBlocked()`)
 2. Retransmit pending packets first (error recovery)
 3. Send new data from the queue, as many packets as the per-QP window has room
    for; a full window sends nothing
@@ -348,12 +358,89 @@ describes for error recovery.
 ### 2-7. Same pattern as error recovery
 
 Add the enum; wire it into `RoceTransportBase::makeSocket()` through its
-`congestionControlFactory`, and extend the DCQCN-only `maxActiveSends_` check
-in the `RoceTransportBase` constructor if your controller rate-limits sockets,
-as DCQCN does; add thrift config (the congestion-control side is
+`congestionControlFactory`, and extend the `maxActiveSends_` check in the
+`RoceTransportBase` constructor if your controller rate-limits sockets, as
+DCQCN and ZTR-RTT do; add thrift config (the congestion-control side is
 `union RoceV2CongestionControlConfig`); map the arm onto the enum in
 `fromThrift()` — the congestion-control switch above it has the same
 no-`default` shape — add tests, and build.
+
+## ZTR-RTT congestion control
+
+`ZtrRttCongestionControl` paces each queue pair at a rate r, a fraction of the
+bandwidth BW_G (`ZtrRttCcConfig.bandwidthGbps`, the NIC speed when 0), and
+moves r with the round trip it measures. Each RTT sample sets r to the window
+r * D * BW_G, D being the delay of the last update, over the new RTT: scaled
+down first when the sample is above the target delay, added to otherwise. So a
+sample that took longer than the last can lower r either way. `ZtrRttRate`
+holds the update rules and the probe's life cycle; the controller around it
+times, paces, traces and counts.
+
+**BW_G on a NIC with several links.** With `bandwidthGbps` at 0, BW_G is
+`NicConfig.speed` as it stands. An endpoint without a port index routes a queue
+pair's packets through its LPM tiebreak, so with a spraying tiebreak one queue
+pair can use every link of the NIC, and `NicConfig.speed` then has to be the
+NIC's whole line rate. Set to one link's rate, it holds ZTR-RTT, and DCQCN,
+which reads the same field, to one link's rate, and a `bandwidthGbps` above it
+is rejected. A port-indexed endpoint pins each device pair to one port (see
+*Multi-port behaviour* above), so there one port's rate is the right BW_G.
+
+**Probes.** After a send turn that sent data, the socket asks the controller
+for a probe and sends it behind the turn's packets, one at a time per queue
+pair. A probe and its echo carry no payload the receiver hands up and take no
+tokens from the bucket. The sender stamps a probe t1 when it first leaves the
+NIC; the receiver stamps it t2 on arrival, answers with an echo on the ACK
+class of service, and stamps the echo t3 when it first leaves. The sample is
+(t4 - t1) - (t3 - t2), t4 being the echo's arrival, so the time the receiver
+held the probe does not count. A link-layer retry does not re-stamp a packet.
+The NIC ports the probe and the echo left from ride along in the sample.
+
+**Timeouts.** A probe that has not left `probeTimeoutNs` after it was asked
+for, or whose echo has not arrived `probeTimeoutNs` after it left, times out,
+and the queue pair asks for another after its next turn. A dropped probe or
+echo is only forgotten. The timeout stays armed when the queue pair runs out of
+work: it fires once at most, and the echo, normally on its way, cancels it. A
+simulation ends when its last workload completes, so a timeout left armed
+delays neither the workload completion times nor `endTimeNs`.
+
+**Pacing.** A `TokenBucketPacer` charges each packet its payload plus the
+encapsulation, at r * BW_G. The controller holds the socket back
+(`isSendBlocked()`) until the bucket holds a full send turn, 67168 bytes with
+102-byte headers, and the bucket wakes the socket then. The transport polls its
+active sockets whenever a send completes; without the hold, a socket would send
+whatever tokens had accrued since its last send, a few hundred bytes at a time.
+So, with one message queued at a time, every turn but the message's last sends
+whole packets, and a short message waits at most one turn at the current rate.
+When several are queued, a turn runs on into the next message, which can then
+end its first turn with a shorter packet: at most one more packet per message.
+Credit-based flow control can also end a turn early. The bucket starts empty,
+so a queue pair's first packet also waits for a full turn of tokens, 0.67 us at
+800 Gbps. When the queue pair runs out of work the wakeup is withdrawn; a
+socket that has work again before the bucket refills re-arms it each time it is
+held back (`onSendBlocked()`). When the rate changes, the tokens earned since
+the bucket was last read are credited at the old rate
+(`TokenBucketPacer::changeRate()`), to within one refresh period: the bucket
+counts only whole periods. DCQCN throttles
+through the quota alone: at a rate below the line, a refresh brings a block of
+tokens, and what is left of it after the whole packets goes out as one shorter
+packet. Its rate changes credit those tokens at the new rate
+(`TokenBucketPacer::setRate()`), as DCQCN has always run.
+
+The default bucket holds exactly one turn, so the refresh that fills it loses
+what overflows. The refresh period is therefore 1 ns by default: at 100 ns and
+800 Gbps the seventh refresh would add 10000 bytes to a bucket short of 7168,
+and the queue pair would pace at 96% of BW_G. DCQCN wakes its socket at one
+packet, so it loses no tokens this way and keeps its own refresh period.
+
+**CNPs.** The controller answers a CE-marked packet with a CNP, and a CNP it
+receives changes nothing.
+
+**Output.** `RoceV2TransportStats.ztrRtt` carries each NIC's totals: probes
+and echoes sent, samples, timeouts, how often each rule ran, the lowest rate
+and the send turns that sent data. Enabling the conditional trace category
+`transport-ztr-rtt` records each queue pair's rate, delay and counts after
+every event as `<src>-><dst>:qp<n>_ZTR_*` traces, and logs every event at
+`DBG1`, one line each: the queue pair, the event and the state after it.
 
 ## Adding a New Transport Protocol (e.g., TCP)
 

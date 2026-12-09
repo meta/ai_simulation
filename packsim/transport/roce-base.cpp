@@ -209,6 +209,11 @@ RoceTransportConfig RoceTransportConfig::fromThrift(
         case CcType::dcqcn:
           config.congestionControl = CongestionControl::DCQCN;
           break;
+        case CcType::ztrRtt:
+          config.congestionControl = CongestionControl::ZTR_RTT;
+          config.ztrRtt =
+              roceThriftConfig.congestionControl()->ztrRtt().value();
+          break;
         case CcType::__EMPTY__:
           throw std::invalid_argument(
               "unsupported RoCE congestion control config");

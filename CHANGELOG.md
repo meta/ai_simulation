@@ -60,6 +60,17 @@ on `main` has the detail.
   `TcpSocket::getTcpStats()` returns, sampled per socket as time series.
   The end-of-run socket summary also prints `tlps=` and `fastRecoveries=`
   next to `rtos=`.
+- ZTR-RTT congestion control for the RoCEv2 transport, selected by the
+  `ztrRtt` arm (`ZtrRttCcConfig`) of `RoceV2CongestionControlConfig` in
+  `packsim/if/roce_v2_config.thrift`. Each queue pair probes its round trip
+  after a send turn and paces its sends at a rate that each RTT sample sets
+  against a target delay. The algorithm's parameters default to their public
+  defaults; the probe timeout and the pacer's bucket are the simulator's own
+  choices. A value out of its range fails the build of the simulation. `RoceV2TransportStats.ztrRtt` in
+  `packsim/if/transport_stats.thrift` reports each NIC's probes, samples and
+  rule counts; it is set only for a NIC that runs ZTR-RTT, so the results of
+  every other configuration are unchanged.
+
 - The `--packsim_profile` flags of the `packsim` binary, which write into
   `Simulation.profiler`: with the profiler on, the run writes a Kineto-format
   Chrome JSON trace (gzip by default) next to the result file, also when the

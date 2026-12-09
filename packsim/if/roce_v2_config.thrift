@@ -166,9 +166,11 @@ struct DummyRoceV2StrategyConfig {}
 
 // Select `dummy` to disable congestion control; an unset union is invalid.
 // The `dcqcn` arm selects DCQCN; its parameters come from NicConfig.dcqcnCfg.
+// The `ztrRtt` arm selects ZTR-RTT, with its parameters in the arm.
 union RoceV2CongestionControlConfig {
   1: DummyRoceV2StrategyConfig dummy;
   2: DcqcnCcConfig dcqcn;
+  3: ZtrRttCcConfig ztrRtt;
 }
 
 // Select `dummy` to disable loss recovery; an unset union is invalid.

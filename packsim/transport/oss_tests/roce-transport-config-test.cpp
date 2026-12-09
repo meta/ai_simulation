@@ -6,7 +6,10 @@
  */
 
 #include <cstdint>
+#include <initializer_list>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -16,9 +19,15 @@
 #include <thrift/lib/cpp2/protocol/Serializer.h>
 
 #include "packsim/if/gen-cpp2/config_types.h"
+#include "packsim/if/gen-cpp2/roce_v2_config_types.h"
 #include "packsim/if/gen-cpp2/transport_config_types.h"
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/scheduler.h"
+#include "packsim/kernel/sim-context.h"
+#include "packsim/kernel/time.h"
+#include "packsim/packet/base.h"
 #include "packsim/packet/pfc.h"
+#include "packsim/packet/ptr/PacketPtr.h"
 #include "packsim/packet/roce.h"
 #include "packsim/transport/oss_tests/roce-transport-sim-fixture.h"
 #include "packsim/transport/roce-base.h"
@@ -43,6 +52,15 @@ tc::RoceV2CongestionControlConfig makeDummyCongestionControl() {
 tc::RoceV2CongestionControlConfig makeDcqcnCongestionControl() {
   tc::RoceV2CongestionControlConfig congestionControl;
   congestionControl.dcqcn() = tc::DcqcnCcConfig{};
+  return congestionControl;
+}
+
+tc::RoceV2CongestionControlConfig makeZtrRttCongestionControl(
+    const uint32_t maxDelayNs) {
+  tc::ZtrRttCcConfig ztrRtt;
+  ztrRtt.maxDelayNs() = maxDelayNs;
+  tc::RoceV2CongestionControlConfig congestionControl;
+  congestionControl.ztrRtt() = std::move(ztrRtt);
   return congestionControl;
 }
 
@@ -94,6 +112,25 @@ TEST(RoceTransportConfigFromThrift, ComposableDcqcnOnly) {
       makeRoce(makeDcqcnCongestionControl(), makeDummyLossRecovery()));
   EXPECT_EQ(cfg.congestionControl, Cc::DCQCN);
   EXPECT_EQ(cfg.errorRecovery, Er::NONE);
+}
+
+TEST(RoceTransportConfigFromThrift, ZtrRttCarriesItsParameters) {
+  const auto cfg = RoceTransportConfig::fromThrift(makeRoce(
+      makeZtrRttCongestionControl(/*maxDelayNs=*/123456),
+      makeDummyLossRecovery()));
+  EXPECT_EQ(cfg.congestionControl, Cc::ZTR_RTT);
+  EXPECT_EQ(*cfg.ztrRtt.maxDelayNs(), 123456u);
+  EXPECT_EQ(cfg.errorRecovery, Er::NONE);
+}
+
+TEST_F(RoceTransportSimTest, ZtrRttWithAParameterOutOfRangeFailsTheBuild) {
+  const auto roceCfg = RoceTransportConfig::fromThrift(makeRoce(
+      makeZtrRttCongestionControl(/*maxDelayNs=*/0), makeDummyLossRecovery()));
+
+  EXPECT_THAT(
+      [&] { RoceTransportBase(&simCtx_, srcId_, &nicCfg_, roceCfg); },
+      ThrowsMessage<std::invalid_argument>(
+          HasSubstr("ZtrRttCcConfig.maxDelayNs is 0")));
 }
 
 TEST(RoceTransportConfigFromThrift, ComposableGoBackNOnly) {
