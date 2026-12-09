@@ -8,15 +8,23 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include <folly/ConstexprMath.h>
+#include <folly/container/HeterogeneousAccess.h>
+#include <folly/lang/Hint.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <thrift/lib/cpp2/FieldRef.h>
 
 #include "packsim/if/gen-cpp2/config_types.h"
+#include "packsim/if/gen-cpp2/nic_config_types.h"
+#include "packsim/if/gen-cpp2/results_types.h"
 #include "packsim/if/gen-cpp2/transport_stats_types.h"
 #include "packsim/if/gen-cpp2/workload_types.h"
 #include "packsim/kernel/device-id.h"
@@ -24,13 +32,17 @@
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
+#include "packsim/kernel/trace.h"
 #include "packsim/link-layer/eth-port.h"
+#include "packsim/packet/base.h"
+#include "packsim/packet/ptr/PacketPtr.h"
 #include "packsim/packet/roce-rtt-probe.h"
 #include "packsim/packet/roce.h"
 #include "packsim/transport/congestion-control.h"
 #include "packsim/transport/error-recovery.h"
 #include "packsim/transport/roce-base.h"
 #include "packsim/transport/roce-send-info.h"
+#include "packsim/transport/transport.h"
 
 namespace packsim {
 namespace {

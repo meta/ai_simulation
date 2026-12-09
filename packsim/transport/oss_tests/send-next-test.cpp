@@ -7,8 +7,10 @@
 
 #include "packsim/transport/roce-base.h"
 
+#include <stddef.h>
 #include <array>
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -30,6 +32,7 @@
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/trace.h"
+#include "packsim/packet/base.h"
 #include "packsim/packet/ptr/PacketPtr.h"
 #include "packsim/packet/roce.h"
 #include "packsim/transport/congestion-control.h"

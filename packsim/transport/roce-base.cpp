@@ -8,30 +8,52 @@
 #include "packsim/transport/roce-base.h"
 
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <fmt/format.h>
+#include <folly/ConstexprMath.h>
+#include <folly/CppAttributes.h>
+#include <folly/container/F14Map.h>
+#include <folly/container/F14Set.h>
+#include <folly/container/HeterogeneousAccess.h>
 #include <folly/logging/xlog.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 
+#include "packsim/if/gen-cpp2/results_types.h"
 #include "packsim/if/gen-cpp2/roce_v2_config_constants.h"
+#include "packsim/if/gen-cpp2/roce_v2_config_types.h"
 #include "packsim/if/gen-cpp2/transport_stats_types.h"
+#include "packsim/kernel/data-rate.h"
 #include "packsim/kernel/device-id.h"
 #include "packsim/kernel/duration.h"
 #include "packsim/kernel/time.h"
 #include "packsim/link-layer/cbfc/nic-rx-credit-bridge.h"
 #include "packsim/link-layer/eth-port.h"
 #include "packsim/nic/nic-datapath.h"
+#include "packsim/nic/nic-rx-buffer.h"
 #include "packsim/nic/simple-nic-datapath.h"
+#include "packsim/packet/base.h"
+#include "packsim/packet/pfc.h"
 #include "packsim/packet/ptr/PacketPtr.h"
+#include "packsim/packet/roce-rtt-probe.h"
 #include "packsim/packet/roce.h"
+#include "packsim/packet/type_mapper.h"
+#include "packsim/transport/congestion-control.h"
+#include "packsim/transport/error-recovery.h"
+#include "packsim/transport/roce-constants.h"
+#include "packsim/transport/roce-send-info.h"
+#include "packsim/transport/transport.h"
 #include "packsim/transport/ztr-rtt-congestion-control.h"
 #include "packsim/transport/ztr-rtt-rate.h"
 

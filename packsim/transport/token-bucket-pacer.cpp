@@ -8,10 +8,16 @@
 #include "packsim/transport/token-bucket-pacer.h"
 
 #include <algorithm>
+#include <ostream>
 #include <utility>
 
+#include <folly/logging/LogStreamProcessor.h>
 #include <folly/logging/xlog.h>
 
+#include "packsim/kernel/data-rate.h"
+#include "packsim/kernel/device-id.h"
+#include "packsim/kernel/sim-context.h"
+#include "packsim/transport/rate-limiter.h"
 #include "packsim/transport/roce-constants.h"
 
 namespace packsim {

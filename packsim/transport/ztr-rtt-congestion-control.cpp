@@ -15,12 +15,14 @@
 #include <string>
 
 #include <fmt/format.h>
+#include <folly/logging/LogStreamProcessor.h>
 #include <folly/logging/xlog.h>
 #include <folly/memory/not_null.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 
 #include "packsim/if/gen-cpp2/roce_v2_config_types.h"
 #include "packsim/kernel/data-rate.h"
+#include "packsim/kernel/device-id.h"
 #include "packsim/kernel/duration.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"

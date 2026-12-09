@@ -16,7 +16,11 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <folly/ConstexprMath.h>
 #include <folly/container/F14Map.h>
+#include <folly/container/HeterogeneousAccess.h>
+#include <folly/lang/Assume.h>
+#include <folly/lang/Hint.h>
 #include <folly/logging/LogCategory.h>
 #include <folly/logging/LogHandler.h>
 #include <folly/logging/LogHandlerConfig.h>

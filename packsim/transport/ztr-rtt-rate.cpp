@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <compare>
 
 #include "packsim/kernel/duration.h"
 #include "packsim/kernel/time.h"

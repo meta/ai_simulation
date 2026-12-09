@@ -9,14 +9,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <compare>
 #include <cstdint>
 #include <functional>
+#include <ostream>
 #include <stdexcept>
+#include <utility>
 
+#include <folly/logging/LogStreamProcessor.h>
 #include <folly/logging/xlog.h>
 
 #include "packsim/kernel/data-rate.h"
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
 

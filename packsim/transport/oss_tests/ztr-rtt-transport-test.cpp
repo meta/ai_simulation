@@ -10,20 +10,27 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <fmt/format.h>
 #include <gtest/gtest.h>
+#include <thrift/lib/cpp2/FieldRef.h>
 
+#include "packsim/if/gen-cpp2/nic_config_types.h"
 #include "packsim/if/gen-cpp2/results_types.h"
+#include "packsim/if/gen-cpp2/roce_v2_config_types.h"
 #include "packsim/if/gen-cpp2/transport_stats_types.h"
 #include "packsim/kernel/data-rate.h"
 #include "packsim/kernel/device-id.h"
 #include "packsim/kernel/duration.h"
+#include "packsim/kernel/scheduler.h"
+#include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
 #include "packsim/packet/pfc.h"
 #include "packsim/packet/ptr/PacketPtr.h"
 #include "packsim/packet/roce-rtt-probe.h"
+#include "packsim/transport/congestion-control.h"
 #include "packsim/transport/oss_tests/roce-transport-sim-fixture.h"
 #include "packsim/transport/oss_tests/ztr-rtt-rate-test-params.h"
 #include "packsim/transport/roce-base.h"
