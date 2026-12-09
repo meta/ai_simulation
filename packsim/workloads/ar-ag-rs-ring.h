@@ -29,8 +29,10 @@ class RingRank : public WorkloadRank {
    *
    * @throw           std::invalid_argument for a workload that is not
    *                  all-reduce, all-gather or reduce-scatter, a numChunks of
-   *                  0, a NIC selection mode outside the enum, or a workload
-   *                  all-NIC mode cannot serve (see initializeNicPaths())
+   *                  0, an exitPacing.chunkIntervalNs that is not finite or
+   *                  below 0, a NIC selection mode outside the enum, or a
+   *                  workload all-NIC mode cannot serve (see
+   *                  initializeNicPaths())
    */
   explicit RingRank(const WorkloadRankParams& params);
 
@@ -94,6 +96,13 @@ class RingRank : public WorkloadRank {
    * @param begin    If true, record the start time
    */
   void trySendChunks(bool begin = false);
+
+  /**
+   * Release the next of an exit rank's chunks to the send queue (all the rest
+   * when the interval is 0), send what the window allows, and schedule the
+   * next release (RingExitPacing).
+   */
+  void releaseExitChunk();
 
   // Returns true if any rank in this workload has NV domain skipping active.
   bool hasNvDomainSkipping() const;
@@ -161,18 +170,19 @@ class RingRank : public WorkloadRank {
       uint32_t dstRank);
 
   /**
-   * Set the chunk size, chunk counts and in-flight window from the workload's
-   * collective config, and for all-reduce and all-gather the NIC selection
-   * mode.
+   * Set the chunk size, chunk counts, in-flight window and exit-rank release
+   * schedule from the workload's collective config, and for all-reduce and
+   * all-gather the NIC selection mode.
    *
    * @throw std::invalid_argument for a workload that is not all-reduce,
-   *        all-gather or reduce-scatter, or a numChunks of 0.
+   *        all-gather or reduce-scatter, a numChunks or maxChunksInFlight of
+   *        0, or an exitPacing.chunkIntervalNs that is not finite or below 0.
    */
   void initFromCollectiveConfig();
 
   /**
-   * Set the chunk size, chunk counts and in-flight window from a ring
-   * collective's config.
+   * Set the chunk size, chunk counts, in-flight window and exit-rank release
+   * schedule from a ring collective's config.
    *
    * @param cfg       The all-reduce, all-gather or reduce-scatter config.
    * @param numSteps  Ring steps the collective takes: 2 * (numRanks_ - 1) for
@@ -180,7 +190,8 @@ class RingRank : public WorkloadRank {
    *                  reduce-scatter.
    *
    * @throw           std::invalid_argument if the config's numChunks or
-   *                  maxChunksInFlight is 0.
+   *                  maxChunksInFlight is 0, or its exitPacing.chunkIntervalNs
+   *                  is not finite or below 0.
    */
   template <typename TCollectiveCfg>
   void initChunks(const TCollectiveCfg& cfg, uint64_t numSteps);
@@ -234,6 +245,11 @@ class RingRank : public WorkloadRank {
   uint32_t chunksInFlight_{0};
   uint32_t maxChunksInFlight_{0};
   uint32_t queuedChunks_{0};
+  // Exit-rank release schedule: the collective config's exitPacing.
+  uint64_t exitStartDelayNs_{0};
+  double exitChunkIntervalNs_{0.0};
+  // Chunks an exit rank has released to the send queue so far.
+  uint32_t releasedChunks_{0};
   uint32_t postedRecvs_{0};
   folly::F14FastMap<uint32_t, std::unique_ptr<Message>> sendMsgs_;
   folly::F14FastMap<uint32_t, std::unique_ptr<Message>> recvMsgs_;

@@ -6,7 +6,9 @@
  */
 
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -574,6 +576,130 @@ TEST_F(RingRankNvDomainTest, RejectsANicSelectionModeOutsideTheEnum) {
       [this] { createRingRank(/*rank=*/0); },
       ::testing::ThrowsMessage<std::invalid_argument>(
           ::testing::HasSubstr("Unsupported ring NIC selection mode 42")));
+}
+
+// Records when exit rank 3 sends, without delivering anything: its window
+// holds the whole collective, so every send follows the release schedule.
+class RingExitPacingTest : public RingRankNvDomainTest {
+ protected:
+  void sendMessage(Message* /*msg*/) override {
+    sendTimesNs_.emplace_back(simCtx_.nowNs());
+  }
+
+  // All-reduce over two NV domains of four ranks: exit rank 3 sends
+  // (2 * 8 - 2) chunks.
+  void setPacedAllReduce(uint64_t startDelayNs, double chunkIntervalNs) {
+    setAllReduceConfig(/*sizeBytes=*/8 * 1024, /*numChunks=*/1);
+    workCfg_.config()->allReduce()->maxChunksInFlight() = kChunksPerExitRank;
+    workCfg_.config()->allReduce()->exitPacing()->startDelayNs() = startDelayNs;
+    workCfg_.config()->allReduce()->exitPacing()->chunkIntervalNs() =
+        chunkIntervalNs;
+    setTwoNvDomains();
+    buildQPNMaps();
+  }
+
+  // Runs exit rank 3 to the end of its schedule.
+  void runExitRank() {
+    auto rank = createRingRank(/*rank=*/3);
+    rank->run();
+    scheduler_.run();
+  }
+
+  static constexpr uint32_t kChunksPerExitRank = 14;
+  std::vector<uint64_t> sendTimesNs_;
+};
+
+// Unpaced, an exit rank sends every chunk at the start, as before the field.
+TEST_F(RingExitPacingTest, DefaultPacingSendsEveryChunkAtTheStart) {
+  setPacedAllReduce(/*startDelayNs=*/0, /*chunkIntervalNs=*/0.0);
+
+  runExitRank();
+
+  EXPECT_EQ(sendTimesNs_, std::vector<uint64_t>(kChunksPerExitRank, 0));
+}
+
+// The k-th chunk goes out startDelayNs + round(k * chunkIntervalNs) after the
+// start: a fractional interval neither drifts nor rounds every step the same
+// way.
+TEST_F(RingExitPacingTest, ExitRankSendsOnItsReleaseSchedule) {
+  setPacedAllReduce(/*startDelayNs=*/100, /*chunkIntervalNs=*/2.5);
+
+  runExitRank();
+
+  const std::vector<uint64_t> expected{
+      100, 103, 105, 108, 110, 113, 115, 118, 120, 123, 125, 128, 130, 133};
+  EXPECT_EQ(sendTimesNs_, expected);
+}
+
+// A start delay with no interval holds every chunk until the delay.
+TEST_F(RingExitPacingTest, StartDelayAloneHoldsEveryChunkUntilTheDelay) {
+  setPacedAllReduce(/*startDelayNs=*/100, /*chunkIntervalNs=*/0.0);
+
+  runExitRank();
+
+  EXPECT_EQ(sendTimesNs_, std::vector<uint64_t>(kChunksPerExitRank, 100));
+}
+
+// A chunk interval alone turns pacing on: the first chunk goes out at the
+// rank's start, the rest one interval apart.
+TEST_F(RingExitPacingTest, ChunkIntervalAloneReleasesFromTheStart) {
+  setPacedAllReduce(/*startDelayNs=*/0, /*chunkIntervalNs=*/10.0);
+
+  runExitRank();
+
+  const std::vector<uint64_t> expected{
+      0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130};
+  EXPECT_EQ(sendTimesNs_, expected);
+}
+
+// The schedule starts at the rank's staggered start, not at time 0.
+TEST_F(RingExitPacingTest, ReleaseScheduleStartsAfterTheStaggeredStart) {
+  setPacedAllReduce(/*startDelayNs=*/100, /*chunkIntervalNs=*/10.0);
+  workCfg_.explicitStaggeredStartTimeNs() = std::vector<uint64_t>(8, 500);
+
+  runExitRank();
+
+  const std::vector<uint64_t> expected{
+      600, 610, 620, 630, 640, 650, 660, 670, 680, 690, 700, 710, 720, 730};
+  EXPECT_EQ(sendTimesNs_, expected);
+}
+
+// Only an exit rank is paced: a rank whose neighbors are both across the
+// network sends its first step's chunk at the start, paced or not.
+TEST_F(RingExitPacingTest, PacingLeavesFullRanksAlone) {
+  setPacedAllReduce(/*startDelayNs=*/100, /*chunkIntervalNs=*/2.5);
+  setAllDifferentDomains();
+  buildQPNMaps();
+
+  auto rank = createRingRank(/*rank=*/0);
+  rank->run();
+  scheduler_.run();
+
+  EXPECT_EQ(sendTimesNs_, std::vector<uint64_t>{0});
+}
+
+// A release schedule cannot run backwards.
+TEST_F(RingExitPacingTest, RejectsANegativeChunkInterval) {
+  setPacedAllReduce(/*startDelayNs=*/0, /*chunkIntervalNs=*/-1.0);
+
+  EXPECT_THAT(
+      [this] { createRingRank(/*rank=*/3); },
+      ::testing::ThrowsMessage<std::invalid_argument>(::testing::HasSubstr(
+          "Workload RING_NV_DOMAIN_TEST: Ring exitPacing.chunkIntervalNs "
+          "must be finite and at least 0, got -1")));
+}
+
+// An infinite interval has no schedule to round to.
+TEST_F(RingExitPacingTest, RejectsAnInfiniteChunkInterval) {
+  setPacedAllReduce(
+      /*startDelayNs=*/0,
+      /*chunkIntervalNs=*/std::numeric_limits<double>::infinity());
+
+  EXPECT_THAT(
+      [this] { createRingRank(/*rank=*/3); },
+      ::testing::ThrowsMessage<std::invalid_argument>(::testing::HasSubstr(
+          "Workload RING_NV_DOMAIN_TEST: Ring exitPacing.chunkIntervalNs "
+          "must be finite and at least 0, got inf")));
 }
 
 } // namespace packsim

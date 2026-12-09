@@ -132,6 +132,22 @@ struct ShardingOptions {
   2: ShardingAlgorithm shardingAlgorithm = ShardingAlgorithm.UNKNOWN;
 }
 
+// When a RING collective's NV-domain exit rank may send its chunks: the NVLink
+// segment and NCCL's per-step work, which the network does not see, as a
+// release schedule (RingRank). An exit rank is one whose left neighbor shares
+// its NV domain (Workload.rankToNvDomain) and whose right neighbor does not;
+// without rankToNvDomain there is none, and the schedule has no effect. The
+// default releases every chunk at the start.
+struct RingExitPacing {
+  // Delay from the rank's start to its first chunk release, in ns.
+  1: uint64 startDelayNs = 0;
+  // Interval between consecutive chunk releases, in ns: chunk k is released
+  // startDelayNs + round(k * chunkIntervalNs) after the rank starts, e.g. at
+  // 100, 103, 105 and 108 ns for 100 and 2.5. 0 releases every chunk at once,
+  // at startDelayNs. It must be finite and cannot be negative.
+  2: double chunkIntervalNs = 0.0;
+}
+
 struct AllReduce {
   1: uint64 sizeBytes;
   2: AllReduceAlgorithm algorithm;
@@ -154,6 +170,8 @@ struct AllReduce {
   6: ShardingOptions shardingOptions;
   // Select how a ring algorithm distributes chunks across compatible NICs.
   7: RingNicSelectionMode nicSelectionMode = RingNicSelectionMode.SINGLE_NIC;
+  // Release schedule of an NV-domain exit rank's chunks; see RingExitPacing.
+  8: RingExitPacing exitPacing;
 }
 
 struct ReduceScatter {
@@ -166,6 +184,8 @@ struct ReduceScatter {
   // Not read by the simulator, which splits the collective by `numRails`.
   // @oss-disable
   6: ShardingOptions shardingOptions;
+  // Release schedule of an NV-domain exit rank's chunks; see RingExitPacing.
+  8: RingExitPacing exitPacing;
 }
 
 struct AllGather {
@@ -180,6 +200,8 @@ struct AllGather {
   6: ShardingOptions shardingOptions;
   // Select how ring chunks are distributed across compatible NICs.
   7: RingNicSelectionMode nicSelectionMode = RingNicSelectionMode.SINGLE_NIC;
+  // Release schedule of an NV-domain exit rank's chunks; see RingExitPacing.
+  8: RingExitPacing exitPacing;
 }
 
 // @oss-disable

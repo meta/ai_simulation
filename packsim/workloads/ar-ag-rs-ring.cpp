@@ -8,6 +8,7 @@
 #include "packsim/workloads/ar-ag-rs-ring.h"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -71,6 +72,16 @@ void RingRank::initChunks(const TCollectiveCfg& cfg, const uint64_t numSteps) {
   totalChunks_ = folly::to<uint32_t>(numSteps * uint64_t{localChunks_});
   maxChunksInFlight_ = *cfg.maxChunksInFlight();
   requirePositiveField("Ring", "maxChunksInFlight", maxChunksInFlight_);
+  exitStartDelayNs_ = *cfg.exitPacing()->startDelayNs();
+  exitChunkIntervalNs_ = *cfg.exitPacing()->chunkIntervalNs();
+  if (!std::isfinite(exitChunkIntervalNs_) || exitChunkIntervalNs_ < 0.0) {
+    throw std::invalid_argument(
+        fmt::format(
+            "Workload {}: Ring exitPacing.chunkIntervalNs must be finite and "
+            "at least 0, got {}",
+            workloadName_,
+            exitChunkIntervalNs_));
+  }
 }
 
 void RingRank::initFromCollectiveConfig() {
@@ -140,12 +151,13 @@ void RingRank::run() {
 
   // Post recvs from left neighbor (entry and full ranks only)
   if (!skipRecv_) {
-    // When NV domain skipping is active, EXIT ranks queue all totalChunks_
-    // sends upfront (not paced by incoming recvs). In the ROCE transport, the
-    // ACK is sent in onPacketRcvd() before the NicRxBuffer schedules the
-    // requestReceived callback. This means the sender can receive an ACK and
-    // send the next chunk before the receiver posts the corresponding recv,
-    // causing an RNR. Pre-posting all recvs upfront eliminates this race.
+    // When NV domain skipping is active, EXIT ranks send all totalChunks_
+    // chunks without waiting for recvs, upfront or on exitPacing's release
+    // schedule. In the ROCE transport, the ACK is sent in onPacketRcvd()
+    // before the NicRxBuffer schedules the requestReceived callback. This
+    // means the sender can receive an ACK and send the next chunk before the
+    // receiver posts the corresponding recv, causing an RNR. Pre-posting all
+    // recvs upfront eliminates this race.
     const auto initialChunks = hasNvDomainSkipping()
         ? totalChunks_
         : std::min(totalChunks_, maxChunksInFlight_);
@@ -157,16 +169,45 @@ void RingRank::run() {
 
   if (!skipSend_) {
     // Exit ranks (skipRecv_=true): queue all chunks upfront since NVLink
-    // data from same-domain predecessors is assumed instant.
+    // data from same-domain predecessors is assumed instant, unless
+    // exitPacing sets a release schedule (releaseExitChunk()).
     // Full ranks: queue localChunks_ and rely on recv-triggers-send pipeline.
-    queuedChunks_ = skipRecv_ ? totalChunks_ : localChunks_;
+    const bool paced =
+        skipRecv_ && (exitStartDelayNs_ > 0 || exitChunkIntervalNs_ > 0.0);
+    queuedChunks_ = paced ? 0 : (skipRecv_ ? totalChunks_ : localChunks_);
     simCtx_->schedule(
         Time::fromNs(startTimeDelayNs_), &RingRank::trySendChunks, this, true);
+    if (paced) {
+      simCtx_->schedule(
+          Time::fromNs(startTimeDelayNs_ + exitStartDelayNs_),
+          &RingRank::releaseExitChunk,
+          this);
+    }
     XLOGF(DBG, "Queuing {} chunks at start", queuedChunks_);
   } else {
     // Entry ranks (recv only): mark as started for timing
     startTimeNs_ = getTimeNs();
     started_ = true;
+  }
+}
+
+void RingRank::releaseExitChunk() {
+  // A zero interval releases every remaining chunk at once.
+  const uint32_t numReleased =
+      exitChunkIntervalNs_ > 0.0 ? 1 : totalChunks_ - releasedChunks_;
+  queuedChunks_ += numReleased;
+  releasedChunks_ += numReleased;
+  trySendChunks();
+  if (releasedChunks_ < totalChunks_) {
+    const auto atNs = [this](uint32_t n) {
+      return std::llround(n * exitChunkIntervalNs_);
+    };
+    simCtx_->schedule(
+        Time::fromNs(
+            static_cast<uint64_t>(
+                atNs(releasedChunks_) - atNs(releasedChunks_ - 1))),
+        &RingRank::releaseExitChunk,
+        this);
   }
 }
 

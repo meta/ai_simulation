@@ -10,6 +10,13 @@ on `main` has the detail.
 
 ### Added
 
+- `AllReduce`, `AllGather` and `ReduceScatter` `exitPacing`
+  (`RingExitPacing` in `packsim/if/workload.thrift`): when a RING collective's
+  NV-domain exit rank may send its chunks. It releases the first chunk
+  `startDelayNs` after the rank starts and one more every `chunkIntervalNs`
+  (all of them at once when that is 0), standing in for the NVLink segment and
+  the per-step work of the ring that the network does not see. Unset, every
+  chunk is released at the start, as before.
 - `RoceV2TransportConfig.maxUnackedPktsPerQp`: the most data packets a RoCEv2
   queue pair keeps unacknowledged. Beyond it, new data waits for a coalesced
   ACK (`NicConfig.ackCoalescingFactor`, which a limit needs, at most the limit)
