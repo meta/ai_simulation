@@ -133,8 +133,8 @@ struct ZtrRttCcConfig {
   7: uint32 congestionDelayThresholdNs = 15000;
   // The delay above which a sample reacts more aggressively: the first time on
   // a queue pair it sets r to rateOnFirstCongestionFxp20, after that to
-  // maxDecFxp16 times the window over the delay, with no maxDecFxp16 floor.
-  // In [1, 2^20].
+  // maxDecFxp16 times the window over the delay, with no maxDecFxp16 floor
+  // unless hyperDecFloorEnabled. In [1, 2^20].
   8: uint32 maxDelayNs = 250000;
   // The rate a queue pair's first delay above maxDelayNs sets: an RTT sample
   // sets r to it, a send turn lowers r to it. fxp20 in [1, 2^20]; 65536 is
@@ -160,6 +160,16 @@ struct ZtrRttCcConfig {
   // at 100 ns and 800 Gbps, 2832 of the 10000 bytes the seventh refresh adds,
   // which paces at 96% of BW_G. At 1 ns the loss is under 0.2%.
   14: uint32 rateLimiterRefreshPeriodNs = 1;
+  // Whether a decrease above maxDelayNs after the first one keeps the floor
+  // maxDecFxp16 sets, as the updates at or below maxDelayNs do; the first one
+  // still sets r to rateOnFirstCongestionFxp20, or on a send turn only lowers
+  // it to that. Off, r falls to the window over the delay in one update, which
+  // can be far below maxDecFxp16 * r: a delay 30 times the last one divides r
+  // by about 30, and r then climbs back by at most maxIncFxp16 per RTT sample.
+  // On, each such decrease lowers r by at most maxDecFxp16. The public
+  // description says only that the algorithm reacts more aggressively above
+  // MAX_DELAY, so both readings are kept.
+  15: bool hyperDecFloorEnabled = false;
 }
 
 struct DummyRoceV2StrategyConfig {}

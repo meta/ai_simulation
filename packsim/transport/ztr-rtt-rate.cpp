@@ -134,8 +134,8 @@ void ZtrRttRate::updateFromRttSample(const Duration rtt, const Time now) {
     return;
   }
   if (isCongested && rtt > params_.maxDelay) {
-    rate_ =
-        clampToRange(decreasedRate(window, rtt), 0.0, params_.maxInc * rate);
+    rate_ = clampToRange(
+        decreasedRate(window, rtt), hyperDecFloor(rate), params_.maxInc * rate);
     ++counters_.hyperDec;
     lastDecreaseAt_ = now;
     return;
@@ -169,7 +169,8 @@ void ZtrRttRate::decreaseOnTxEvent(
     return;
   }
   if (age > params_.maxDelay) {
-    rate_ = std::min(rate, std::max(0.0, decreasedRate(window, txDelay)));
+    rate_ = std::min(
+        rate, std::max(hyperDecFloor(rate), decreasedRate(window, txDelay)));
     ++counters_.hyperDec;
     return;
   }
@@ -180,6 +181,10 @@ void ZtrRttRate::applyFirstCongestion(const double rate) noexcept {
   isFirstCongestionDone_ = true;
   rate_ = rate;
   ++counters_.firstCongestion;
+}
+
+double ZtrRttRate::hyperDecFloor(const double rate) const noexcept {
+  return params_.isHyperDecFloorEnabled ? params_.maxDec * rate : 0.0;
 }
 
 double ZtrRttRate::windowBytes() const noexcept {

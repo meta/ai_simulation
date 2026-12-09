@@ -27,7 +27,8 @@ namespace packsim {
  *
  *   1. d > maxDelay, the first time on this queue pair:
  *      r = rateOnFirstCongestion.
- *   2. d > maxDelay: r = maxDec * W / (d * BW_G), at most maxInc * r.
+ *   2. d > maxDelay: r = maxDec * W / (d * BW_G), at most maxInc * r, and
+ *      at least maxDec * r when isHyperDecFloorEnabled.
  *   3. d > targetRtt(r): r = maxDec * W / (d * BW_G).
  *   4. Otherwise r = (W + ai) / (d * BW_G), where ai becomes hai once
  *      haiPeriod has passed without a decrease (defined below).
@@ -84,7 +85,8 @@ class ZtrRttRate {
     // rate falls, e.g. 6553 / 65536.
     double alpha{};
     // The smallest factor rules 3 and 4 multiply the rate by, e.g.
-    // 63570 / 65536; rules 1 and 2 can lower the rate further.
+    // 63570 / 65536; rule 1, and rule 2 unless isHyperDecFloorEnabled, can
+    // lower the rate further.
     double maxDec{};
     // The largest factor rules 2 to 4 multiply the rate by, e.g.
     // 69468 / 65536; rule 1 on an RTT sample can raise the rate further.
@@ -108,6 +110,9 @@ class ZtrRttRate {
     // Whether the end of a send turn may decrease the rate before the probe's
     // echo arrives (TX_DEC).
     bool isTxDecEnabled{};
+    // Whether rule 2 keeps the rate at or above maxDec times what it was, on
+    // an RTT sample and on a send turn alike.
+    bool isHyperDecFloorEnabled{};
     // How long a probe may wait to leave once requested, and then for its echo,
     // before it times out, e.g. 1 ms.
     Duration probeTimeout;
@@ -267,6 +272,10 @@ class ZtrRttRate {
 
   // Rule 1: set `rate` once per queue pair.
   void applyFirstCongestion(double rate) noexcept;
+
+  // The lowest rate rule 2 may set from `rate`: maxDec * `rate` when
+  // isHyperDecFloorEnabled, else 0.
+  double hyperDecFloor(double rate) const noexcept;
 
   // W = r * D * BW_G, before the update that reads it changes r or D.
   double windowBytes() const noexcept;

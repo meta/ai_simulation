@@ -393,6 +393,22 @@ TEST_F(ZtrRttRateTest, TheHyperDecreaseRaisesTheRateByAtMostMaxInc) {
   EXPECT_EQ(1u, rate_.counters().hyperDec);
 }
 
+TEST_F(ZtrRttRateTest, ASevereSampleKeepsTheMaxDecFloorWhenTheFloorIsEnabled) {
+  ZtrRttRate::Params params = Defaults::defaults();
+  params.isHyperDecFloorEnabled = true;
+  rate_ = ZtrRttRate(params);
+  congestFirst();
+
+  probe(Time::fromUs(400), Duration::fromUs(600));
+
+  // The window over the delay would halve r; the floor keeps maxDec * r.
+  EXPECT_DOUBLE_EQ(
+      Defaults::kMaxDec * Defaults::kRateOnFirstCongestion, rate_.rate());
+  EXPECT_EQ(
+      (ZtrRttRate::Counters{.hyperDec = 1, .firstCongestion = 1}),
+      rate_.counters());
+}
+
 TEST_F(ZtrRttRateTest, FirstCongestionRestartsTheHaiPeriod) {
   probe(Time::fromUs(0), Duration::fromUs(5));
   probe(Time::fromMs(5), Duration::fromUs(300));
@@ -592,6 +608,22 @@ TEST_F(ZtrRttRateTest, TxDecBeforeTheProbeLeftThrows) {
       [&] { rate_.onTxEvent(Time::fromUs(5)); },
       ThrowsMessage<std::runtime_error>(
           HasSubstr("Time difference is negative")));
+}
+
+TEST_F(
+    ZtrRttRateTest,
+    TxDecOnASevereAgeKeepsTheMaxDecFloorWhenTheFloorIsEnabled) {
+  ZtrRttRate::Params params = Defaults::defaults();
+  params.isHyperDecFloorEnabled = true;
+  rate_ = ZtrRttRate(params);
+  congestFirst();
+  sendProbe(Time::fromMs(1));
+
+  ASSERT_TRUE(rate_.onTxEvent(Time::fromMs(1) + Duration::fromUs(600)));
+
+  EXPECT_DOUBLE_EQ(
+      Defaults::kMaxDec * Defaults::kRateOnFirstCongestion, rate_.rate());
+  EXPECT_EQ(1u, rate_.counters().hyperDec);
 }
 
 TEST_F(ZtrRttRateTest, TheRateNeverFallsBelowTheMinimum) {

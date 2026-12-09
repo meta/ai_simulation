@@ -227,8 +227,19 @@ TEST(ZtrRttCcConfigTest, TheDefaultsDecodeToThePublicValuesAtTheLineRate) {
   EXPECT_EQ(expected.maxDelay, params.maxDelay);
   EXPECT_EQ(expected.rateOnFirstCongestion, params.rateOnFirstCongestion);
   EXPECT_EQ(expected.isTxDecEnabled, params.isTxDecEnabled);
+  EXPECT_EQ(expected.isHyperDecFloorEnabled, params.isHyperDecFloorEnabled);
   EXPECT_EQ(expected.probeTimeout, params.probeTimeout);
   EXPECT_EQ(expected.bandwidthBytesPerFs, params.bandwidthBytesPerFs);
+}
+
+TEST(ZtrRttCcConfigTest, HyperDecFloorEnabledDecodesToTheRateParams) {
+  packsim::thrift::ZtrRttCcConfig cfg;
+  cfg.hyperDecFloorEnabled() = true;
+
+  const ZtrRttRate::Params params =
+      ZtrRttCongestionControl::decodeParams(cfg, DataRate("800Gbps"));
+
+  EXPECT_TRUE(params.isHyperDecFloorEnabled);
 }
 
 TEST(ZtrRttCcConfigTest, AiAndHaiScaleWithBandwidth) {

@@ -443,6 +443,20 @@ which reads the same field, to one link's rate, and a `bandwidthGbps` above it
 is rejected. A port-indexed endpoint pins each device pair to one port (see
 *Multi-port behaviour* above), so there one port's rate is the right BW_G.
 
+**Decreases above `maxDelayNs`.** A queue pair's first sample or send turn
+above `maxDelayNs` sets r to `rateOnFirstCongestionFxp20`, though a send turn
+only lowers r to it and leaves a lower r as it is. Each later one sets r to the
+window over the new delay without the floor `maxDecFxp16` sets on the updates
+at or below `maxDelayNs`, so a delay 30 times the last divides r by about 30.
+For a send turn the delay is the longer of the time its outstanding probe has
+waited, which includes the time the echo waited at the receiver, and the delay
+of the last update, so a send turn never raises r. r climbs back by at most
+`maxIncFxp16` per sample, and a queue pair samples once per send turn, so a
+rate that fell far recovers slowly: at a thousandth of 800 Gbps, a 64 KiB turn
+takes over half a millisecond. `hyperDecFloorEnabled` keeps the floor on these
+decreases too. The public description says only that the algorithm reacts more
+aggressively above MAX_DELAY, so both readings are kept.
+
 **Probes.** After a send turn that sent data, the socket asks the controller
 for a probe and sends it behind the turn's packets, one at a time per queue
 pair. A probe and its echo carry no payload the receiver hands up and take no

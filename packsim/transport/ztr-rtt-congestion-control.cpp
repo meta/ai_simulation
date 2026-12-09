@@ -247,6 +247,7 @@ ZtrRttRate::Params ZtrRttCongestionControl::decodeParams(
       .maxDelay = Duration::fromNs(*cfg.maxDelayNs()),
       .rateOnFirstCongestion = *cfg.rateOnFirstCongestionFxp20() / kFxp20One,
       .isTxDecEnabled = *cfg.txDecEnabled(),
+      .isHyperDecFloorEnabled = *cfg.hyperDecFloorEnabled(),
       .probeTimeout = Duration::fromNs(*cfg.probeTimeoutNs()),
       .bandwidthBytesPerFs =
           bandwidthGbps * kBpsPerGbps / kBitsPerByte / kFsPerSecond,

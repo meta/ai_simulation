@@ -92,6 +92,12 @@ on `main` has the detail.
   `packsim/if/transport_stats.thrift` reports each NIC's probes, samples and
   rule counts; it is set only for a NIC that runs ZTR-RTT, so the results of
   every other configuration are unchanged.
+- `ZtrRttCcConfig.hyperDecFloorEnabled` in `packsim/if/roce_v2_config.thrift`:
+  keeps the floor `maxDecFxp16` sets on ZTR-RTT's decreases above `maxDelayNs`
+  after the first, so each of them lowers r by at most that factor; the first
+  still sets r to `rateOnFirstCongestionFxp20`, or on a send turn only lowers
+  it to that. It is off by default, which keeps every existing configuration's
+  results.
 
 - `Workload.nicWeightsPct` in `packsim/if/workload.thrift`: the share of each
   NIC, in whole percent, in the data a rank pair's channels send, as a list of
