@@ -28,6 +28,7 @@ class ZtrRttRateTestParams {
     return {
         .alpha = kAlpha,
         .congestionDelayThreshold = Duration::fromUs(15),
+        .probeTimeout = Duration::fromMs(1),
     };
   }
 };
