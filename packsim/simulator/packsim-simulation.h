@@ -112,7 +112,7 @@ class PackSimSimulation {
    * `--packsim_report_interval_sec`, reports to the event sink every
    * `--packsim_log_progress_sec`, checks for a stall when
    * `--packsim_detect_stall` is set, and stops the run once it passes
-   * `--packsim_max_wall_time_sec`.
+   * `--packsim_max_wall_time_sec` or `--packsim_stop_sim_time_ns`.
    *
    * @param stopToken    Requested by `run()` as soon as the event loop
    *                     returns, which wakes the thread from its wait at once.
@@ -183,6 +183,21 @@ class PackSimSimulation {
   // thread after scheduler_.run() returns to fail the run there.
   std::atomic_bool timedOut_{false};
 
+  // Set by checkSimTimeLimit() on the progress thread; read after
+  // scheduler_.run() returns to allow the unfinished workloads.
+  std::atomic_bool stoppedAtSimTime_{false};
+
+  /**
+   * Stop the simulation once its simulated time reaches
+   * `--packsim_stop_sim_time_ns`. A limit of 0 never stops it. A stopped run
+   * still writes its results, with its unfinished workloads allowed.
+   *
+   * @param simTimeNs    Latest simulated time of any simulation context.
+   *
+   * @return             True if the simulation was stopped.
+   */
+  bool checkSimTimeLimit(uint64_t simTimeNs);
+
   /**
    * Stop the simulation once its event loop has run longer than
    * `--packsim_max_wall_time_sec`. A limit of 0 never stops it.
@@ -217,6 +232,12 @@ class PackSimSimulation {
   FOLLY_GTEST_FRIEND_TEST(CheckWallTimeLimitTest, NeverStopsWithoutALimit);
   FOLLY_GTEST_FRIEND_TEST(CheckWallTimeLimitTest, DoesNotStopBeforeTheLimit);
   FOLLY_GTEST_FRIEND_TEST(CheckWallTimeLimitTest, StopsOnceTheLimitIsReached);
+  FOLLY_GTEST_FRIEND_TEST(CheckSimTimeLimitTest, NeverStopsWithoutALimit);
+  FOLLY_GTEST_FRIEND_TEST(CheckSimTimeLimitTest, DoesNotStopBeforeTheLimit);
+  FOLLY_GTEST_FRIEND_TEST(CheckSimTimeLimitTest, StopsOnceTheLimitIsReached);
+  FOLLY_GTEST_FRIEND_TEST(
+      CheckSimTimeLimitTest,
+      AllowsUnfinishedWorkloadsOnceStopped);
 };
 
 } // namespace packsim

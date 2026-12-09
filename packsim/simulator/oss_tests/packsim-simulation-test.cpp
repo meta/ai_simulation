@@ -44,6 +44,7 @@
 
 DECLARE_uint64(packsim_max_wall_time_sec);
 DECLARE_uint64(packsim_report_interval_sec);
+DECLARE_uint64(packsim_stop_sim_time_ns);
 
 using ::testing::HasSubstr;
 using ::testing::Pair;
@@ -407,6 +408,35 @@ TEST(PackSimSimulationTest, TestIncompleteWorkloadsThrow) {
       [&]() { sim.verifySimulationMetrics(); },
       ThrowsMessage<std::runtime_error>(
           HasSubstr("128 workload ranks didn't complete")));
+}
+
+// A workload that never completes still gets a result naming it, so that its
+// per-message results can be matched to it.
+TEST(PackSimSimulationTest, UnfinishedWorkloadResultIsNamed) {
+  Random random;
+  auto simCfg = packsim::buildFourZoneClosWorkloadSim(
+      random,
+      {
+          .workloadType = packsim::thrift::WorkloadType::ALL_TO_ALL,
+          .numAccel = 32,
+          .sizeBytes = 1024,
+          .numCopies = 1,
+          .unit = packsim::thrift::SchedulingUnit::ENDPOINT,
+          .method = packsim::thrift::SchedulingMethod::SEQUENTIAL,
+      });
+  PackSimSimulation sim(&simCfg);
+  ASSERT_FALSE(sim.isWorkloadComplete());
+  const auto& workCfg = simCfg.newWorkloadSchedule()->workloads()->front();
+
+  const auto result = sim.getThriftResult();
+
+  ASSERT_EQ(result.workloads()->size(), 1u);
+  const auto& workload = result.workloads()->at(*workCfg.name());
+  EXPECT_TRUE(workload.perRank()->empty());
+  EXPECT_EQ(*workload.name(), *workCfg.name());
+  EXPECT_EQ(*workload.inputName(), *workCfg.name());
+  EXPECT_EQ(*workload.workloadId(), *workCfg.workloadId());
+  EXPECT_EQ(*workload.iteration(), 1u);
 }
 
 // Messages completed in error fail the run even when every byte arrived, and
@@ -794,6 +824,44 @@ TEST_F(CheckWallTimeLimitTest, StopsOnceTheLimitIsReached) {
   EXPECT_TRUE(sim_.checkWallTimeLimit(std::chrono::duration<double>(60), 0.5));
   EXPECT_TRUE(sim_.timedOut_)
       << "run() reads this flag to fail the run once the event loop returns";
+}
+
+class CheckSimTimeLimitTest : public ::testing::Test {
+ protected:
+  gflags::FlagSaver flagSaver_;
+  packsim::thrift::Simulation simCfg_ = packsim::buildFourZoneClosConfig(2);
+  PackSimSimulation sim_{&simCfg_};
+};
+
+TEST_F(CheckSimTimeLimitTest, NeverStopsWithoutALimit) {
+  FLAGS_packsim_stop_sim_time_ns = 0;
+
+  EXPECT_FALSE(sim_.checkSimTimeLimit(UINT64_MAX))
+      << "a limit of 0 means none, however far the run has gone";
+  EXPECT_FALSE(sim_.stoppedAtSimTime_);
+}
+
+TEST_F(CheckSimTimeLimitTest, DoesNotStopBeforeTheLimit) {
+  FLAGS_packsim_stop_sim_time_ns = 5'000'000'000;
+
+  EXPECT_FALSE(sim_.checkSimTimeLimit(4'999'999'999));
+  EXPECT_FALSE(sim_.stoppedAtSimTime_);
+}
+
+TEST_F(CheckSimTimeLimitTest, StopsOnceTheLimitIsReached) {
+  FLAGS_packsim_stop_sim_time_ns = 5'000'000'000;
+
+  EXPECT_TRUE(sim_.checkSimTimeLimit(5'000'000'000));
+  EXPECT_TRUE(sim_.stoppedAtSimTime_)
+      << "run() reads this flag to allow the unfinished workloads";
+}
+
+TEST_F(CheckSimTimeLimitTest, AllowsUnfinishedWorkloadsOnceStopped) {
+  simCfg_.allowIncompleteWorkloads() = false;
+  sim_.stoppedAtSimTime_ = true;
+
+  EXPECT_NO_THROW(sim_.failUnlessIncompleteWorkloadsAllowed("unfinished"))
+      << "a run stopped at its sim-time limit is expected to be unfinished";
 }
 
 // End to end: a run that never ends on its own is stopped by the limit, and

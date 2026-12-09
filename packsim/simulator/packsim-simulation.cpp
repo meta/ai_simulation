@@ -94,6 +94,12 @@ DEFINE_uint64(
     "Stop the simulation and fail it once its event loop has run this many "
     "seconds of wall-clock time, checked every --packsim_report_interval_sec. "
     "0, the default, means no limit.");
+DEFINE_uint64(
+    packsim_stop_sim_time_ns,
+    0,
+    "Stop the simulation once its simulated time reaches this many ns, "
+    "checked every --packsim_report_interval_sec, and write its results with "
+    "the unfinished workloads allowed. 0, the default, runs to completion.");
 
 namespace packsim {
 
@@ -537,7 +543,7 @@ void PackSimSimulation::verifySimulationMetrics() {
 
 void PackSimSimulation::failUnlessIncompleteWorkloadsAllowed(
     const std::string& msg) const {
-  if (!*simCfg_->allowIncompleteWorkloads()) {
+  if (!*simCfg_->allowIncompleteWorkloads() && !stoppedAtSimTime_) {
     XLOGF(ERR, "{}", msg);
     throw std::runtime_error(msg);
   }
@@ -631,7 +637,25 @@ void PackSimSimulation::logProgress(const std::stop_token& stopToken) {
             completionFraction)) {
       return;
     }
+    if (checkSimTimeLimit(maxSimTimeNs)) {
+      return;
+    }
   }
+}
+
+bool PackSimSimulation::checkSimTimeLimit(const uint64_t simTimeNs) {
+  if (FLAGS_packsim_stop_sim_time_ns == 0 ||
+      simTimeNs < FLAGS_packsim_stop_sim_time_ns) {
+    return false;
+  }
+  XLOGF(
+      INFO,
+      "Sim time {} ns reached --packsim_stop_sim_time_ns={}. Stopping.",
+      simTimeNs,
+      FLAGS_packsim_stop_sim_time_ns);
+  stoppedAtSimTime_ = true;
+  scheduler_.stop();
+  return true;
 }
 
 bool PackSimSimulation::checkWallTimeLimit(
@@ -1065,7 +1089,14 @@ void PackSimSimulation::getWorkloadResults(
   }
 
   for (const auto& workCfg : *simCfg_->newWorkloadSchedule()->workloads()) {
-    workloads[*workCfg.name()].workCfg() = workCfg;
+    auto [it, inserted] = workloads.try_emplace(*workCfg.name());
+    it->second.workCfg() = workCfg;
+    if (inserted) {
+      it->second.name() = *workCfg.name();
+      it->second.inputName() = *workCfg.name();
+      it->second.iteration() = 1;
+      it->second.workloadId() = *workCfg.workloadId();
+    }
   }
 
   // Use results from first iteration to populate configs for other iterations.

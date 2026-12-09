@@ -59,6 +59,11 @@ on `main` has the detail.
   Chrome JSON trace (gzip by default) next to the result file, also when the
   run fails, and records it in `SimulationResult.profileTrace`. Recording
   schedules no event, so every simulation output is the same with it on.
+- `--packsim_stop_sim_time_ns`: stops a simulation once its simulated time
+  reaches the given value and still writes its results, with the unfinished
+  workloads allowed. 0, the default, runs to completion. A workload that never
+  completes now gets a result with its name, id and iteration 1, so its
+  per-message results match it.
 - `Simulation.profiler` (`ProfilerConfig`) in `packsim/if/config.thrift` and
   `SimulationResult.profileTrace` (`ProfileTraceResult`) in
   `packsim/if/results.thrift`: the settings of an in-simulator profiler that
