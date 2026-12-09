@@ -530,6 +530,32 @@ struct Workload {
   // @oss-disable
   // @oss-disable
   53: optional ChannelSettings channelSettings;
+  // How the channels of a rank pair split their data over the pair's NICs, in
+  // whole percent per NIC: one entry per ordered rank pair, e.g.
+  // [{ranks: {srcRank: 0, dstRank: 1}, weightsPct: [40, 60]}] for 40% of the
+  // data rank 0 sends rank 1 on NIC 0 and 60% on NIC 1. Only channels read it.
+  // A channel's QP q uses NIC q % M at both ranks, M being the number of NIC
+  // addresses each rank of the pair has in rankToIdList, and every M of a
+  // channel's messages form a step of M * channelMessageSizeBytes, its last
+  // step taking what is left. NIC k's part of a step of S bytes is
+  // ceil(ceil(S * w[k] / 100) / 128) * 128 bytes, or what is left of the step
+  // if that is less, and the last NIC takes the rest, as NCCL's net_ib splits
+  // a request over the devices of a merged NIC; a part of 0 bytes is not sent.
+  // Empty, every rank pair splits evenly, and a rank pair that is not listed
+  // does too: 100 / M per NIC, the last NIC also taking what that leaves of
+  // 100. Every full step then has messages of channelMessageSizeBytes when M
+  // is 1, or when 100 is a multiple of M and channelMessageSizeBytes is a
+  // multiple of 128. An entry's ranks must be ranks of the workload (in
+  // rankToId) with queue pairs from srcRank to dstRank in qpnPairMap and M of
+  // at least 2, a rank pair can have only one entry, and its weightsPct must
+  // have M weights, each in [1, 100], summing to 100. A workload without
+  // channelSettings cannot set it. Building the simulation throws otherwise.
+  61: list<RankPairNicWeights> nicWeightsPct;
+  // nicWeightsPct by rank pair, srcRank -> dstRank -> weightsPct, e.g.
+  // {0: {1: [40, 60]}}, which channels read. It is derived: building the
+  // simulation rebuilds it from nicWeightsPct, replacing whatever a config
+  // gives, so only nicWeightsPct is input.
+  62: NicWeightsPctMapMap nicWeightsPctMap;
 
   // Rank -> NV domain index, e.g. {0: 0, 1: 0, 2: 1, 3: 1} puts ranks 0 and 1
   // in domain 0 and ranks 2 and 3 in domain 1. AllToAll, and collectives
@@ -578,6 +604,17 @@ struct Workload {
   2: uint32 workloadId = 0;
 }
 
+// One rank pair's share of each NIC in the data its channels send; see
+// Workload.nicWeightsPct.
+struct RankPairNicWeights {
+  // The ordered rank pair, e.g. {srcRank: 0, dstRank: 1} for the data rank 0
+  // sends rank 1.
+  1: qp_pair_config.RankPair ranks;
+  // Percent of that data on each NIC, by NIC index, e.g. [40, 60]: one weight
+  // per NIC, each in [1, 100], summing to 100.
+  2: list<i16> weightsPct;
+}
+
 struct ChannelSettings {
   1: uint32 numChannels = 1;
   2: uint32 numQPsPerChannel = 1;
@@ -622,6 +659,13 @@ typedef map<qp_pair_config.NicPair, list<QPNPair>> NicPairToQPNList
 // Maps a pair of communicating ranks to a map of NIC pairs to their queue pairs
 @thrift.AllowUnsafeNonSealedKeyType
 typedef map<qp_pair_config.RankPair, NicPairToQPNList> NicQPNPairMapMap
+
+// Map of dstRank -> percentage of the channel data sent to it on each NIC, by
+// NIC index; see Workload.nicWeightsPctMap
+typedef map<uint32, list<i16>> NicWeightsPctMap
+
+// Map of srcRank -> NicWeightsPctMap; see Workload.nicWeightsPctMap
+typedef map<uint32, NicWeightsPctMap> NicWeightsPctMapMap
 
 // Map of localQPN -> QpnPortConfig
 // Stores port configurations for each QPN (srcPorts and dstPorts)

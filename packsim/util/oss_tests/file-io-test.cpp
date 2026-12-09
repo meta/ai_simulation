@@ -22,6 +22,7 @@
 #include <folly/testing/TestUtil.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <thrift/lib/cpp2/protocol/Serializer.h>
 
 #include "packsim/if/gen-cpp2/config_types.h"
 #include "packsim/if/gen-cpp2/qp_pair_config_types.h"
@@ -227,6 +228,41 @@ std::string readWholeFile(const std::string& path) {
   std::ifstream in(path, std::ios::binary);
   return std::string(
       std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+// A config is Simple JSON. Its nicWeightsPct must stay JSON any parser reads,
+// a list of plain objects rather than a map keyed by rank pairs, and read back
+// unchanged.
+TEST_F(FileIoTest, ConfigNicWeightsPctIsPlainJsonAndReadsBack) {
+  // Arrange
+  packsim::thrift::Simulation written;
+  auto& entry = written.newWorkloadSchedule()
+                    ->workloads()
+                    ->emplace_back()
+                    .nicWeightsPct()
+                    ->emplace_back();
+  entry.ranks()->srcRank() = 0;
+  entry.ranks()->dstRank() = 1;
+  entry.weightsPct() = {42, 58};
+  const auto path = pathIn("cfg.json");
+  std::ofstream(path)
+      << apache::thrift::SimpleJSONSerializer::serialize<std::string>(written);
+
+  // Act
+  const auto parsed = folly::parseJson(readWholeFile(path));
+  packsim::thrift::Simulation read;
+  const bool isRead =
+      readConfig(/*blobStore=*/nullptr, path, /*blobPath=*/"", read);
+
+  // Assert
+  EXPECT_EQ(
+      parsed["newWorkloadSchedule"]["workloads"][0]["nicWeightsPct"],
+      folly::parseJson(R"([{
+        "ranks": {"srcRank": 0, "dstRank": 1},
+        "weightsPct": [42, 58]
+      }])"));
+  EXPECT_TRUE(isRead);
+  EXPECT_EQ(read, written);
 }
 
 // Both names empty is a run that asked for no output, not an error.

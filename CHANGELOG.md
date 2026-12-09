@@ -86,6 +86,21 @@ on `main` has the detail.
   rule counts; it is set only for a NIC that runs ZTR-RTT, so the results of
   every other configuration are unchanged.
 
+- `Workload.nicWeightsPct` in `packsim/if/workload.thrift`: the share of each
+  NIC, in whole percent, in the data a rank pair's channels send, as a list of
+  `RankPairNicWeights` entries, e.g.
+  `[{"ranks": {"srcRank": 0, "dstRank": 1}, "weightsPct": [40, 60]}]`. Every M
+  of a channel's messages form a step of M * `channelMessageSizeBytes`, M being
+  the number of NIC addresses each rank has in `rankToIdList`, and NIC k
+  carries its share of each step rounded up to 128 bytes, the last NIC the
+  rest, as NCCL's net_ib splits a request over the devices of a merged NIC. A
+  rank pair it does not list splits evenly. Building the simulation rejects it
+  without `channelSettings`, on ranks with one NIC address, for a rank outside
+  the workload or a rank pair without queue pairs, for a rank pair listed
+  twice, and unless it gives each NIC a weight in [1, 100] and the weights sum
+  to 100; it then fills `Workload.nicWeightsPctMap`, which channels read and a
+  config leaves empty. A rail-split collective keeps the entries of each rail,
+  renumbered, and rejects one between ranks of two rails.
 - The `--packsim_profile` flags of the `packsim` binary, which write into
   `Simulation.profiler`: with the profiler on, the run writes a Kineto-format
   Chrome JSON trace (gzip by default) next to the result file, also when the
