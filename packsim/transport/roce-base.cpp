@@ -33,6 +33,7 @@
 #include "packsim/packet/ptr/PacketPtr.h"
 #include "packsim/packet/roce.h"
 #include "packsim/transport/ztr-rtt-congestion-control.h"
+#include "packsim/transport/ztr-rtt-rate.h"
 
 namespace packsim {
 
@@ -66,6 +67,40 @@ constexpr uint32_t kRateLimitedMaxActiveSends = 256;
 bool isRttEcho(const RocePacket& pkt) noexcept {
   return packetIs<RoceRttProbePacket>(pkt) &&
       static_cast<const RoceRttProbePacket&>(pkt).isEcho;
+}
+
+// Add `socket`'s probes and its ZTR-RTT controller's counts to `stats`.
+void addZtrRttStats(
+    const RoceSocketBase& socket,
+    packsim::thrift::ZtrRttStats& stats) {
+  const auto& probes = socket.rttProbeCounts();
+  *stats.sendTurns() += probes.sendTurns;
+  *stats.probesSent() += probes.probesSent;
+  *stats.probeBytes() += probes.probeBytes;
+  *stats.echoesSent() += probes.echoesSent;
+  // The transport builds a ZtrRttCongestionControl for every socket of a NIC
+  // that runs ZTR-RTT.
+  const auto* cc = dynamic_cast<const ZtrRttCongestionControl*>(
+      socket.getCongestionControl());
+  if (cc == nullptr) {
+    XLOGF(
+        FATAL,
+        "The socket to {} of a ZTR-RTT NIC has no ZtrRttCongestionControl",
+        socket.getDstId().toString());
+  }
+  const auto& counters = cc->counters();
+  *stats.rttSamples() += cc->rttSamples();
+  *stats.probeTimeouts() += counters.probeTimeout;
+  *stats.decreases() += counters.dec;
+  *stats.hyperDecreases() += counters.hyperDec;
+  *stats.txDecreases() += counters.txDec;
+  *stats.additiveIncreases() += counters.ai;
+  *stats.hyperAdditiveIncreases() += counters.hai;
+  *stats.firstCongestions() += counters.firstCongestion;
+  *stats.minRate() = std::min(*stats.minRate(), cc->minRate());
+  if (cc->minRate() <= ZtrRttRate::kMinRate) {
+    ++*stats.qpsReachedMinRate();
+  }
 }
 
 /**
@@ -382,6 +417,7 @@ std::tuple<bool, uint32_t> RoceSocketBase::sendBytes(uint32_t quota) {
   if (congestionControl_) {
     congestionControl_->onBytesSent(sentBytes);
     if (sentBytes > 0) {
+      ++rttProbeCounts_.sendTurns;
       if (const auto probeId = congestionControl_->takeRttProbeRequest()) {
         scheduleRttProbe(*probeId);
       }
@@ -1052,6 +1088,8 @@ void RoceSocketBase::emitRttProbe(const uint32_t probeId) {
   }
   const PacketPtr pkt = makeRttProbePacket(/*isEcho=*/false);
   pkt.as<RoceRttProbePacket>()->probeId = probeId;
+  ++rttProbeCounts_.probesSent;
+  rttProbeCounts_.probeBytes += pkt->getSize();
   transport()->sendRttProbePacket(this, pkt);
 }
 
@@ -1102,6 +1140,7 @@ void RoceSocketBase::rttProbePacketRcvd(const RoceRttProbePacket& pkt) {
     echo->probeSentAt = pkt.probeSentAt;
     echo->probeArrivedAt = now;
     echo->probeNicPort = pkt.probeNicPort;
+    ++rttProbeCounts_.echoesSent;
     transport()->sendRttProbePacket(this, echoPtr);
     return;
   }
@@ -1368,6 +1407,16 @@ RoceTransportBase::RoceTransportBase(
     ZtrRttCongestionControl::validateConfig(
         roceCfg_.ztrRtt, nicSpeed, encapBytes_);
     maxActiveSends_ = kRateLimitedMaxActiveSends;
+    const uint64_t bandwidthBps =
+        ZtrRttCongestionControl::resolveBandwidth(roceCfg_.ztrRtt, nicSpeed)
+            .getBps();
+    XLOGF_FIRST_N(
+        INFO, 1, "ZTR-RTT congestion control: BW_G {} bps", bandwidthBps);
+    XLOGF(
+        DBG1,
+        "{}: ZTR-RTT congestion control, BW_G {} bps",
+        id_.toString(),
+        bandwidthBps);
   }
 }
 
@@ -1777,6 +1826,9 @@ packsim::thrift::NicSummary RoceTransportBase::getNicStatsSummaryResults()
   auto& perDestStats = *summary.nicStats()->perDestStats();
   perDestStats.reserve(sockets_.size());
   packsim::thrift::RoceV2TransportStats roceV2Stats;
+  const bool isZtrRtt = roceCfg_.congestionControl ==
+      RoceTransportConfig::CongestionControl::ZTR_RTT;
+  packsim::thrift::ZtrRttStats ztrRttStats;
   for (const auto& s : sockets_) {
     packsim::thrift::IntfPktStatsEntry entry;
     entry.destId() = s->getDstId().asVec();
@@ -1791,9 +1843,16 @@ packsim::thrift::NicSummary RoceTransportBase::getNicStatsSummaryResults()
       *roceV2Stats.retxByTimer() += retransmitStats.retxByTimer;
       *roceV2Stats.retxByNack() += retransmitStats.retxByNack;
     }
+    if (isZtrRtt) {
+      addZtrRttStats(*roceSocket, ztrRttStats);
+    }
   }
 
-  if (roceCfg_.errorRecovery == RoceTransportConfig::ErrorRecovery::GO_BACK_N) {
+  if (isZtrRtt) {
+    roceV2Stats.ztrRtt() = std::move(ztrRttStats);
+  }
+  if (isZtrRtt ||
+      roceCfg_.errorRecovery == RoceTransportConfig::ErrorRecovery::GO_BACK_N) {
     summary.nicStats()->transport()->roceV2() = std::move(roceV2Stats);
   }
 

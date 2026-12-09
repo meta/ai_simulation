@@ -29,6 +29,39 @@ typedef i32 uint32
 @cpp.Type{name = "::std::uint64_t"}
 typedef i64 uint64
 
+// Totals of the ZTR-RTT queue pairs of one NIC (see
+// roce_v2_config.ZtrRttCcConfig).
+struct ZtrRttStats {
+  // RTT probes handed to the NIC.
+  1: uint64 probesSent = 0;
+  // Their bytes, headers included, preamble not.
+  2: uint64 probeBytes = 0;
+  // Echoes sent in answer to probes from the other end.
+  3: uint64 echoesSent = 0;
+  // RTT samples that updated a rate: echoes of a probe that had not timed out.
+  4: uint64 rttSamples = 0;
+  // Probes given up on, before they left or before their echo arrived.
+  5: uint64 probeTimeouts = 0;
+  // How often each rule ran: a decrease toward the target delay, a decrease
+  // above the max delay after the first one, a decrease at the end of a send
+  // turn, an additive and a hyper additive increase, and the first decrease
+  // above the max delay. They overlap: a send turn's decrease above the max
+  // delay counts in txDecreases and in hyperDecreases or firstCongestions.
+  6: uint64 decreases = 0;
+  7: uint64 hyperDecreases = 0;
+  8: uint64 txDecreases = 0;
+  9: uint64 additiveIncreases = 0;
+  10: uint64 hyperAdditiveIncreases = 0;
+  11: uint64 firstCongestions = 0;
+  // Queue pairs whose rate reached its floor, 2^-20 of BW_G.
+  12: uint32 qpsReachedMinRate = 0;
+  // The lowest rate any queue pair reached, as a fraction of BW_G.
+  13: double minRate = 1.0;
+  // Send turns that sent data, counted by the sockets rather than by the
+  // congestion control, each a TX event of ZTR-RTT.
+  14: uint64 sendTurns = 0;
+}
+
 struct RoceV2TransportStats {
   // Total number of retransmitted packets.
   1: uint64 retxPkts = 0;
@@ -38,6 +71,9 @@ struct RoceV2TransportStats {
   3: uint64 retxByTimer = 0;
   // Retransmitted packets triggered by a NACK.
   4: uint64 retxByNack = 0;
+  // Set only for a NIC that runs ZTR-RTT, so that the results of every other
+  // configuration stay as they were.
+  5: optional ZtrRttStats ztrRtt;
 }
 
 // Ids 1 and 2 held fields that were removed.

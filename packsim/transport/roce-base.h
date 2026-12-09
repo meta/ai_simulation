@@ -212,6 +212,23 @@ class RoceSocketBase : public Socket,
   // Emit one CNP toward the sender (CongestionControlSocket interface).
   void emitCongestionNotification() override;
 
+  // What this socket sent for a delay-based congestion control.
+  struct RttProbeCounts {
+    // Send turns that sent data: the TX events of the congestion control.
+    uint64_t sendTurns{0};
+    // RTT probes handed to the NIC.
+    uint64_t probesSent{0};
+    // Their bytes, headers included, preamble not (Packet::getSize()).
+    uint64_t probeBytes{0};
+    // Echoes sent in answer to the other end's probes.
+    uint64_t echoesSent{0};
+  };
+
+  // This socket's counts so far, which the transport sums per NIC.
+  const RttProbeCounts& rttProbeCounts() const noexcept {
+    return rttProbeCounts_;
+  }
+
  protected:
   // True if the attached recovery strategy reports that the QP is in ERR.
   bool isQpFailed() const noexcept {
@@ -508,6 +525,8 @@ class RoceSocketBase : public Socket,
   // Strategy components (null = disabled).
   std::unique_ptr<ErrorRecovery> errorRecovery_;
   std::unique_ptr<CongestionControl> congestionControl_;
+  // The counts rttProbeCounts() returns.
+  RttProbeCounts rttProbeCounts_;
 };
 
 class RoceTransportBase : public Transport {

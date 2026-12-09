@@ -12,9 +12,13 @@
 #include <optional>
 #include <vector>
 
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 
+#include "packsim/if/gen-cpp2/results_types.h"
+#include "packsim/if/gen-cpp2/transport_stats_types.h"
 #include "packsim/kernel/data-rate.h"
+#include "packsim/kernel/device-id.h"
 #include "packsim/kernel/duration.h"
 #include "packsim/kernel/time.h"
 #include "packsim/packet/pfc.h"
@@ -43,6 +47,20 @@ constexpr double kBandwidthBytesPerFs = kNicGbps * 1e9 / 8 / 1e15;
 // HAI adds 300 bytes per 100 Gbps of BW_G: 1200 at 400 Gbps.
 constexpr double kHaiBytes = 300 * kNicGbps / 100;
 constexpr double kFirstCongestionRate = Defaults::kRateOnFirstCongestion;
+
+// A RoCEv2 transport to which a test can add what connect() never builds on a
+// ZTR-RTT NIC: a socket without congestion control.
+class SocketAddingRoceTransport final : public RoceTransportBase {
+ public:
+  using RoceTransportBase::RoceTransportBase;
+
+  // Add a socket to `dst` without congestion control.
+  void addSocketWithoutCongestionControl(const FlexDeviceId& dst) {
+    sockets_.emplace_back(
+        std::make_unique<RoceSocketBase>(
+            this, id_, dst, /*port=*/1234, /*localQPN=*/0, /*remoteQPN=*/0));
+  }
+};
 
 } // namespace
 
@@ -121,6 +139,17 @@ class ZtrRttTransportTest : public RoceTransportSimTest {
   const ZtrRttCongestionControl& senderCc() const {
     return dynamic_cast<const ZtrRttCongestionControl&>(
         *srcSocket_->getCongestionControl());
+  }
+
+  // The ZTR-RTT totals a transport reports.
+  static packsim::thrift::ZtrRttStats ztrRttStats(
+      const RoceTransportBase& transport) {
+    return transport.getNicStatsSummaryResults()
+        .nicStats()
+        ->transport()
+        ->roceV2()
+        ->ztrRtt()
+        .value();
   }
 
   RoceTransportConfig roceCfg_;
@@ -211,6 +240,20 @@ TEST_F(ZtrRttTransportTest, AfterTheHaiPeriodEachSampleAdds1200BytesAt400G) {
   EXPECT_EQ(2u, senderCc().counters().hai);
 }
 
+TEST_F(ZtrRttTransportTest, BelowFullRateEveryTurnStillSendsAFullTurn) {
+  connect();
+  writeAt(Time::fromUs(2));
+  setRtt(/*probeId=*/1, Duration::fromUs(300));
+  // 1 MiB at 0.0625 of the rate: 16 turns of 64 KiB, not the few hundred bytes
+  // the bucket gains between two of the transport's polls.
+  writeAt(Time::fromUs(400), 16 * kTurnBytes);
+
+  scheduler_.run();
+
+  ASSERT_EQ(1u, senderCc().counters().firstCongestion);
+  EXPECT_EQ(1u + 16u, *ztrRttStats(*src_).sendTurns());
+}
+
 TEST_F(ZtrRttTransportTest, ALostEchoTimesOutOnceAfterTheQueuePairDrains) {
   connect();
   writeAt(Time::fromUs(2));
@@ -282,6 +325,103 @@ TEST_F(ZtrRttTransportTest, ADrainedQueuePairLeavesNoWakeupArmed) {
   // The run ends with the queue pair's last packet: no wakeup was left for the
   // refill.
   EXPECT_LT(simCtx_.now(), Time::fromUs(6) + Duration::fromNs(5374));
+}
+
+TEST_F(ZtrRttTransportTest, TheResultsCountTheProbesSamplesAndRules) {
+  connect();
+  writeAt(Time::fromUs(2));
+  setRtt(/*probeId=*/1, Duration::fromUs(300));
+
+  scheduler_.run();
+
+  const packsim::thrift::ZtrRttStats sender = ztrRttStats(*src_);
+  EXPECT_EQ(1u, *sender.sendTurns());
+  EXPECT_EQ(1u, *sender.probesSent());
+  EXPECT_GT(*sender.probeBytes(), 0u);
+  EXPECT_EQ(0u, *sender.echoesSent());
+  EXPECT_EQ(1u, *sender.rttSamples());
+  EXPECT_EQ(1u, *sender.firstCongestions());
+  EXPECT_EQ(kFirstCongestionRate, *sender.minRate());
+  EXPECT_EQ(0u, *sender.qpsReachedMinRate());
+  const packsim::thrift::ZtrRttStats receiver = ztrRttStats(*dst_);
+  EXPECT_EQ(1u, *receiver.echoesSent());
+  EXPECT_EQ(0u, *receiver.probesSent());
+}
+
+TEST_F(ZtrRttTransportTest, TheResultsCountAQueuePairThatReachedItsRateFloor) {
+  // maxDec at its smallest, 2^-16: the second sample's hyper decrease,
+  // maxDec * W / (d * BW_G), takes r below its floor of 2^-20, where the
+  // clamp holds it.
+  roceCfg_.ztrRtt.maxDecFxp16() = 1;
+  connect();
+  writeAt(Time::fromUs(2));
+  setRtt(/*probeId=*/1, Duration::fromUs(300));
+  writeAt(Time::fromUs(400));
+  setRtt(/*probeId=*/2, Duration::fromUs(600));
+
+  scheduler_.run();
+
+  const packsim::thrift::ZtrRttStats sender = ztrRttStats(*src_);
+  EXPECT_EQ(1u, *sender.hyperDecreases());
+  EXPECT_EQ(senderCc().minRate(), *sender.minRate());
+  EXPECT_EQ(1u, *sender.qpsReachedMinRate());
+}
+
+TEST_F(ZtrRttTransportTest, NoCongestionControlReportsNoTransportStats) {
+  roceCfg_.congestionControl = RoceTransportConfig::CongestionControl::NONE;
+  connect();
+  writeAt(Time::fromUs(2));
+
+  scheduler_.run();
+
+  EXPECT_EQ(
+      packsim::thrift::TransportStats::Type::__EMPTY__,
+      src_->getNicStatsSummaryResults().nicStats()->transport()->getType());
+}
+
+TEST_F(ZtrRttTransportTest, DcqcnReportsNoTransportStats) {
+  roceCfg_.congestionControl = RoceTransportConfig::CongestionControl::DCQCN;
+  connect();
+  writeAt(Time::fromUs(2));
+
+  // DCQCN's timers keep running, so the clock stops well after the WRITE.
+  scheduler_.runUntil(Time::fromMs(1));
+
+  EXPECT_EQ(
+      packsim::thrift::TransportStats::Type::__EMPTY__,
+      src_->getNicStatsSummaryResults().nicStats()->transport()->getType());
+}
+
+TEST_F(ZtrRttTransportTest, GoBackNReportsItsStatsWithoutZtrRtt) {
+  roceCfg_.congestionControl = RoceTransportConfig::CongestionControl::NONE;
+  roceCfg_.errorRecovery = RoceTransportConfig::ErrorRecovery::GO_BACK_N;
+  connect();
+  writeAt(Time::fromUs(2));
+
+  // Go-Back-N's timers keep running, so the clock stops well after the WRITE.
+  scheduler_.runUntil(Time::fromMs(1));
+
+  const auto results = src_->getNicStatsSummaryResults();
+  const auto& transportStats = *results.nicStats()->transport();
+  ASSERT_EQ(
+      packsim::thrift::TransportStats::Type::roceV2, transportStats.getType());
+  EXPECT_FALSE(transportStats.roceV2().value().ztrRtt().has_value());
+}
+
+using ZtrRttTransportDeathTest = ZtrRttTransportTest;
+
+// The stats take every socket of a ZTR-RTT NIC to have the controller
+// connect() gives it, and abort, naming the socket, on one without.
+TEST_F(ZtrRttTransportDeathTest, ASocketWithoutItsControllerAbortsTheStats) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  SocketAddingRoceTransport transport(&simCtx_, srcId_, &nicCfg_, roceCfg_);
+  transport.addSocketWithoutCongestionControl(dstId_);
+
+  EXPECT_DEATH(
+      transport.getNicStatsSummaryResults(),
+      fmt::format(
+          "The socket to {} of a ZTR-RTT NIC has no ZtrRttCongestionControl",
+          dstId_.toString()));
 }
 
 } // namespace packsim
