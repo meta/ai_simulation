@@ -55,6 +55,12 @@ class ZtrRttRateTest : public ::testing::Test {
     receiveEcho(rtt);
   }
 
+  // Lower the rate to RATE_ON_FIRST_CONGESTION with a probe of 300 us, which
+  // also makes the delay D 300 us.
+  void congestFirst() {
+    probe(Time::fromUs(0), Duration::fromUs(300));
+  }
+
   ZtrRttRate rate_{Defaults::defaults()};
   uint32_t probeId_{0};
   Time sentAt_;
@@ -232,6 +238,18 @@ TEST_F(ZtrRttRateTest, AMuchLongerSampleStillDecreasesByOneMaxDecStep) {
   EXPECT_DOUBLE_EQ(Defaults::kMaxDec * Defaults::kMaxDec, rate_.rate());
 }
 
+TEST_F(ZtrRttRateTest, TheDecreaseRuleRaisesTheRateByAtMostMaxInc) {
+  congestFirst();
+
+  // maxDec * W / (d * BW_G) = 0.97 * 0.0625 * 300 / 20 is far above
+  // maxInc * r.
+  probe(Time::fromUs(400), Duration::fromUs(20));
+
+  EXPECT_DOUBLE_EQ(
+      Defaults::kMaxInc * Defaults::kRateOnFirstCongestion, rate_.rate());
+  EXPECT_EQ(1u, rate_.counters().dec);
+}
+
 TEST_F(ZtrRttRateTest, AnIncreaseAddsAiBytesToTheWindow) {
   const Duration delay = Duration::fromNs(kJustAboveTargetNs);
   // Rule 3 lowers the rate to maxDec, so that the next sample, just below the
@@ -306,6 +324,100 @@ TEST_F(ZtrRttRateTest, AiHoldsUntilTheHaiPeriodHasPassed) {
 
   EXPECT_EQ(0u, rate_.counters().hai);
   EXPECT_EQ(1u, rate_.counters().ai);
+}
+
+TEST_F(ZtrRttRateTest, ASampleAtOrBelowTheThresholdSkipsTheSevereRules) {
+  // A max delay under the threshold makes 12 us severe but not congested.
+  ZtrRttRate::Params params = Defaults::defaults();
+  params.maxDelay = Duration::fromUs(10);
+  rate_ = ZtrRttRate(params);
+
+  probe(Time::fromUs(0), Duration::fromUs(12));
+
+  EXPECT_EQ(1.0, rate_.rate());
+  EXPECT_EQ(ZtrRttRate::Counters{.ai = 1}, rate_.counters());
+}
+
+TEST_F(ZtrRttRateTest, TheFirstSevereSampleSetsRateOnFirstCongestion) {
+  congestFirst();
+
+  EXPECT_DOUBLE_EQ(Defaults::kRateOnFirstCongestion, rate_.rate());
+  EXPECT_EQ(ZtrRttRate::Counters{.firstCongestion = 1}, rate_.counters());
+}
+
+TEST_F(ZtrRttRateTest, FirstCongestionSetsItsRateEvenAboveTheCurrentRate) {
+  ZtrRttRate::Params params = Defaults::defaults();
+  params.rateOnFirstCongestion = 0.99;
+  rate_ = ZtrRttRate(params);
+  probe(Time::fromUs(0), Duration::fromUs(20));
+  ASSERT_DOUBLE_EQ(Defaults::kMaxDec, rate_.rate());
+
+  probe(Time::fromUs(100), Duration::fromUs(300));
+
+  EXPECT_DOUBLE_EQ(0.99, rate_.rate());
+}
+
+TEST_F(ZtrRttRateTest, FirstCongestionRunsOncePerQueuePair) {
+  congestFirst();
+
+  probe(Time::fromUs(400), Duration::fromUs(300));
+
+  EXPECT_EQ(
+      (ZtrRttRate::Counters{.hyperDec = 1, .firstCongestion = 1}),
+      rate_.counters());
+}
+
+TEST_F(ZtrRttRateTest, ASevereSampleAfterFirstCongestionHasNoMaxDecFloor) {
+  congestFirst();
+
+  probe(Time::fromUs(400), Duration::fromUs(600));
+
+  // maxDec * W / (d * BW_G), with W = r * 300 us * BW_G.
+  EXPECT_DOUBLE_EQ(
+      Defaults::kMaxDec * Defaults::kRateOnFirstCongestion * 300 / 600,
+      rate_.rate());
+}
+
+TEST_F(ZtrRttRateTest, TheHyperDecreaseRaisesTheRateByAtMostMaxInc) {
+  congestFirst();
+
+  // maxDec * W / (d * BW_G) = 0.97 * 0.0625 * 300 / 260 is above maxInc * r.
+  probe(Time::fromUs(400), Duration::fromUs(260));
+
+  EXPECT_DOUBLE_EQ(
+      Defaults::kMaxInc * Defaults::kRateOnFirstCongestion, rate_.rate());
+  EXPECT_EQ(1u, rate_.counters().hyperDec);
+}
+
+TEST_F(ZtrRttRateTest, FirstCongestionRestartsTheHaiPeriod) {
+  probe(Time::fromUs(0), Duration::fromUs(5));
+  probe(Time::fromMs(5), Duration::fromUs(300));
+
+  // 8 ms after the first sample, but under 7 ms after first congestion.
+  probe(Time::fromMs(8), Duration::fromUs(5));
+
+  EXPECT_EQ(0u, rate_.counters().hai);
+  EXPECT_EQ(2u, rate_.counters().ai);
+}
+
+TEST_F(ZtrRttRateTest, TheHyperDecreaseRestartsTheHaiPeriod) {
+  congestFirst();
+  probe(Time::fromMs(5), Duration::fromUs(300));
+
+  // Over 7 ms after first congestion, but under 7 ms after the hyper decrease.
+  probe(Time::fromMs(8), Duration::fromUs(5));
+
+  EXPECT_EQ(0u, rate_.counters().hai);
+  EXPECT_EQ(1u, rate_.counters().ai);
+}
+
+TEST_F(ZtrRttRateTest, TheRateNeverFallsBelowTheMinimum) {
+  congestFirst();
+
+  probe(Time::fromMs(1), Duration::fromMs(300));
+  probe(Time::fromSec(1), Duration::fromSec(300));
+
+  EXPECT_DOUBLE_EQ(ZtrRttRate::kMinRate, rate_.rate());
 }
 
 } // namespace packsim

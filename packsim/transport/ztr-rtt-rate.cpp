@@ -99,6 +99,22 @@ void ZtrRttRate::updateFromRttSample(const Duration rtt, const Time now) {
   const double rate = rate_;
   const double window = windowBytes();
   const bool isCongested = rtt > params_.congestionDelayThreshold;
+  if (isCongested && rtt > params_.maxDelay && !isFirstCongestionDone_) {
+    // "ZTR-RTT CC Parameter and Counter Configuration" reads "At the first
+    // time RTT passed MAX_DELAY, ZTR_RTTCC will set the rate to this value",
+    // so a sample sets r to rateOnFirstCongestion outright, even from below
+    // it, as worded. Whether the NIC also raises r is not documented.
+    applyFirstCongestion(params_.rateOnFirstCongestion);
+    lastDecreaseAt_ = now;
+    return;
+  }
+  if (isCongested && rtt > params_.maxDelay) {
+    rate_ =
+        clampToRange(decreasedRate(window, rtt), 0.0, params_.maxInc * rate);
+    ++counters_.hyperDec;
+    lastDecreaseAt_ = now;
+    return;
+  }
   if (isCongested && toFs(rtt) > targetRttFs(rate)) {
     rate_ = clampToRange(
         decreasedRate(window, rtt),
@@ -116,6 +132,12 @@ void ZtrRttRate::updateFromRttSample(const Duration rtt, const Time now) {
       (window + increaseBytes) / (toFs(rtt) * params_.bandwidthBytesPerFs),
       params_.maxDec * rate,
       params_.maxInc * rate);
+}
+
+void ZtrRttRate::applyFirstCongestion(const double rate) noexcept {
+  isFirstCongestionDone_ = true;
+  rate_ = rate;
+  ++counters_.firstCongestion;
 }
 
 double ZtrRttRate::windowBytes() const noexcept {

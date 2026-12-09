@@ -26,6 +26,8 @@ class ZtrRttRateTestParams {
   static constexpr double kMaxDec = 63570.0 / 65536;
   // MAX_INC, 69468 / 2^16.
   static constexpr double kMaxInc = 69468.0 / 65536;
+  // RATE_ON_FIRST_CONGESTION, 65536 / 2^20.
+  static constexpr double kRateOnFirstCongestion = 65536.0 / (1 << 20);
   static constexpr double kBandwidthGbps = 800;
   // AI and HAI add 9 and 300 bytes per 100 Gbps of BW_G.
   static constexpr double kAiBytes = 9 * kBandwidthGbps / 100;
@@ -43,6 +45,8 @@ class ZtrRttRateTestParams {
         .haiBytes = kHaiBytes,
         .haiPeriod = Duration::fromMs(7),
         .congestionDelayThreshold = Duration::fromUs(15),
+        .maxDelay = Duration::fromUs(250),
+        .rateOnFirstCongestion = kRateOnFirstCongestion,
         .probeTimeout = Duration::fromMs(1),
         .bandwidthBytesPerFs = kBandwidthBytesPerFs,
     };

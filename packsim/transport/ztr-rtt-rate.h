@@ -25,6 +25,9 @@ namespace packsim {
  * that the last update used, so that the window is W = r * D * BW_G. An RTT
  * sample d sets, by the first rule that applies:
  *
+ *   1. d > maxDelay, the first time on this queue pair:
+ *      r = rateOnFirstCongestion.
+ *   2. d > maxDelay: r = maxDec * W / (d * BW_G), at most maxInc * r.
  *   3. d > targetRtt(r): r = maxDec * W / (d * BW_G).
  *   4. Otherwise r = (W + ai) / (d * BW_G), where ai becomes hai once
  *      haiPeriod has passed without a decrease.
@@ -69,6 +72,10 @@ class ZtrRttRate {
     // at full rate, e.g. 15 us. A sample at or below it takes rule 4, which
     // still lowers the rate when the delay has grown since the last update.
     Duration congestionDelayThreshold;
+    // The delay above which rules 1 and 2 apply, e.g. 250 us.
+    Duration maxDelay;
+    // The rate rule 1 sets, as a fraction of BW_G, e.g. 65536 / 2^20.
+    double rateOnFirstCongestion{};
     // How long a probe may wait to leave once requested, and then for its echo,
     // before it times out, e.g. 1 ms.
     Duration probeTimeout;
@@ -81,10 +88,14 @@ class ZtrRttRate {
     // Rule 3, from an RTT sample, also when it raised the rate, which it does
     // when D is above d / maxDec.
     uint64_t dec{0};
+    // Rule 2, from an RTT sample or a send turn.
+    uint64_t hyperDec{0};
     // Rule 4 adding aiBytes.
     uint64_t ai{0};
     // Rule 4 adding haiBytes.
     uint64_t hai{0};
+    // Rule 1, from an RTT sample or a send turn.
+    uint64_t firstCongestion{0};
     // Probes dropped by their timeout.
     uint64_t probeTimeout{0};
 
@@ -203,6 +214,9 @@ class ZtrRttRate {
   // Rules 1 to 4 for RTT sample `rtt`.
   void updateFromRttSample(Duration rtt, Time now);
 
+  // Rule 1: set `rate` once per queue pair.
+  void applyFirstCongestion(double rate) noexcept;
+
   // W = r * D * BW_G, before the update that reads it changes r or D.
   double windowBytes() const noexcept;
 
@@ -217,6 +231,8 @@ class ZtrRttRate {
   // When rules 1 to 3 last ran, which restarts the HAI period; the first event
   // that applies a rule also sets it.
   std::optional<Time> lastDecreaseAt_;
+  // Whether rule 1 has run on this queue pair.
+  bool isFirstCongestionDone_{false};
   ProbeState probeState_{ProbeState::IDLE};
   // The id of the probe last requested; ids count from 1.
   uint32_t probeId_{0};
