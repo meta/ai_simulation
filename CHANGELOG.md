@@ -60,6 +60,9 @@ on `main` has the detail.
   `TcpSocket::getTcpStats()` returns, sampled per socket as time series.
   The end-of-run socket summary also prints `tlps=` and `fastRecoveries=`
   next to `rtos=`.
+- `sendQuota` in `RoceV2TransportConfig`: `DEFICIT_ROUND_ROBIN` carries what a
+  RoCEv2 send turn leaves of its 64 KiB into the queue pair's next turn;
+  `PER_TURN`, the default, keeps every existing config's results.
 - `sendOrder` (`RoceV2SendOrder`) and `maxInFlightSendTurns` in
   `RoceV2TransportConfig` (`packsim/if/roce_v2_config.thrift`): the order of the
   round robin in which a NIC's RoCEv2 transport hands out send turns to its

@@ -85,6 +85,9 @@ struct RoceTransportConfig {
   uint32_t maxInFlightSendTurns = 0;
   // RoceV2TransportConfig.maxUnackedPktsPerQp; 0 for no limit.
   uint32_t maxUnackedPktsPerQp = 0;
+  // RoceV2TransportConfig.sendQuota.
+  packsim::thrift::RoceV2SendQuota sendQuota =
+      packsim::thrift::RoceV2SendQuota::PER_TURN;
 
   static RoceTransportConfig fromThrift(
       const packsim::thrift::TransportConfig& transport);
@@ -94,9 +97,9 @@ struct RoceTransportConfig {
 With `NONE` for both, you get optimistic RoCE (no loss recovery, no rate
 limiting). `creditFlowControl` makes a SEND wait for receive credit that the
 peer reports in its ACKs, and `maxUnackedPktsPerQp` caps the data packets a
-queue pair has not had acknowledged; see `if/roce_v2_config.thrift`. `sendOrder` and
-`maxInFlightSendTurns` shape the scheduling described under *Transport-level
-scheduling* below.
+queue pair has not had acknowledged; see `if/roce_v2_config.thrift`. `sendOrder`,
+`maxInFlightSendTurns` and `sendQuota` shape the scheduling described under
+*Transport-level scheduling* below.
 `RoceTransportBase::makeSocket()` turns the config into a factory for each
 strategy it selects, and the `RoceSocketBase` constructor calls them, so every
 socket builds and owns its own components.
@@ -146,6 +149,18 @@ most `maxActiveSends_` turns in flight over all its sockets:
 waits behind a PFC pause holds its place until that packet leaves, so turns
 stuck behind one paused port can stop the transport from sending on its other
 ports.
+
+`RoceV2TransportConfig.sendQuota` sets how much a turn of queued messages may
+send. Under `PER_TURN`, the default, a turn sends up to `byteQuota_` and loses
+what it leaves when the socket's queue runs out. `DEFICIT_ROUND_ROBIN`
+(`sendDeficitRoundRobinTurn()`) cuts the budget, `byteQuota_` plus the
+socket's `sendDeficitBytes_`, to whole packets and keeps what a turn leaves
+when the queue ran out or the turn sent its whole quota, up to `byteQuota_`
+plus 4,095 B (69,631 B) so that a tail short of a packet is never lost. It
+drops the carry when `adjustQuota()`, credit flow control or the unacked window
+ended the turn sooner, keeps it while the socket waits for the ACK that releases
+its next message, and leaves it unchanged on a visit that sends nothing
+(`isSendBlocked()`, no tokens, a SEND held for credit) or retransmits.
 
 The round robin visits the sockets that have work in the order of their key in
 `activeRoceSockets_`, one turn per socket per round, and resumes after the last

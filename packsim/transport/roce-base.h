@@ -68,6 +68,9 @@ struct RoceTransportConfig {
   uint32_t maxInFlightSendTurns = 0;
   // RoceV2TransportConfig.maxUnackedPktsPerQp; 0 for no limit.
   uint32_t maxUnackedPktsPerQp = 0;
+  // RoceV2TransportConfig.sendQuota.
+  packsim::thrift::RoceV2SendQuota sendQuota =
+      packsim::thrift::RoceV2SendQuota::PER_TURN;
 
   /**
    * Build the config from the `roceV2` thrift transport variant. Single source
@@ -80,8 +83,8 @@ struct RoceTransportConfig {
    *
    * @throw std::invalid_argument  If `transport` is unset, is a non-RoCE
    *                               variant, has an unset sub-union arm, a
-   *                               `sendOrder` that is not a RoceV2SendOrder
-   *                               value or a negative `maxInFlightSendTurns`.
+   *                               `sendOrder` or `sendQuota` outside its enum
+   *                               or a negative `maxInFlightSendTurns`.
    */
   static RoceTransportConfig fromThrift(
       const packsim::thrift::TransportConfig& transport);
@@ -470,6 +473,9 @@ class RoceSocketBase : public Socket,
   friend class RoceTransportBase;
 
   uint32_t msgBytesSent_{0};
+  // RoceV2SendQuota::DEFICIT_ROUND_ROBIN: what this socket's last turn left of
+  // its quota, which its next turn may send too.
+  uint32_t sendDeficitBytes_{0};
   uint32_t txPsn_{1};
   uint32_t expectedPsn_{1};
   uint8_t dataCos_{0};
@@ -732,6 +738,15 @@ class RoceTransportBase : public Transport {
 
   virtual void sendNext();
   bool trySendOnSocket(RoceSocketBase* socket);
+  /**
+   * Send a RoceV2SendQuota::DEFICIT_ROUND_ROBIN turn of `socket`'s queued
+   * messages, and set its carry for the next turn.
+   *
+   * @param socket  A socket with queued messages.
+   *
+   * @return        Whether the turn sent any bytes.
+   */
+  bool sendDeficitRoundRobinTurn(RoceSocketBase& socket);
   static size_t egressPortSlot(
       uint64_t devicePairKey,
       size_t numPorts) noexcept;

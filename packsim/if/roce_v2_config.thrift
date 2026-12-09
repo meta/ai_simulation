@@ -200,6 +200,27 @@ enum RoceV2SendOrder {
   SCATTERED = 1,
 }
 
+// How many bytes a queue pair may send in one send turn (see
+// RoceV2TransportConfig.maxInFlightSendTurns).
+enum RoceV2SendQuota {
+  // Up to 64 KiB. A turn that empties the queue sooner loses the rest, so while
+  // every send turn is in flight a queue pair whose messages are not multiples
+  // of 64 KiB sends less per turn than one whose messages are: with
+  // 150,000-byte messages it averages 50,000 bytes a turn.
+  PER_TURN = 0,
+  // Deficit round robin. What a turn leaves of its quota carries into the
+  // queue pair's next turn, also across a wait with nothing to send, which may
+  // then send 64 KiB plus the carry in whole 4 KiB packets. The carry is kept,
+  // up to 69,631 B (64 KiB plus less than one packet, so that a message tail
+  // short of a packet is not lost turn after turn), when the turn emptied the
+  // queue or sent its whole quota, and dropped when tokens, credit flow
+  // control or maxUnackedPktsPerQp ended the turn sooner. A turn never sends
+  // more than the congestion control's token bucket pays for, and the default
+  // buckets of DCQCN and ZTR-RTT pay for one 64 KiB turn at most, so with them
+  // the results are those of PER_TURN.
+  DEFICIT_ROUND_ROBIN = 1,
+}
+
 // Selects congestion control and loss recovery independently; for example,
 // `dcqcn` can be combined with `goBackN`.
 struct RoceV2TransportConfig {
@@ -247,4 +268,6 @@ struct RoceV2TransportConfig {
   // do, and the ACK that leaves no sent message unacknowledged frees those
   // packets too, so reordering can exceed the limit.
   6: i32 maxUnackedPktsPerQp = 0;
+  // How many bytes a queue pair may send in one send turn; see RoceV2SendQuota.
+  7: RoceV2SendQuota sendQuota = RoceV2SendQuota.PER_TURN;
 }

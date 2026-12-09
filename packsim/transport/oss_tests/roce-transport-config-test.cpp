@@ -195,13 +195,12 @@ TEST(RoceTransportConfigFromThrift, NegativeMaxUnackedPktsPerQpThrows) {
           "-1")));
 }
 
-TEST(
-    RoceTransportConfigFromThrift,
-    SendOrderAndSendTurnLimitKeepTheirDefaults) {
+TEST(RoceTransportConfigFromThrift, SendSchedulingFieldsKeepTheirDefaults) {
   const auto cfg = RoceTransportConfig::fromThrift(
       makeRoce(makeDummyCongestionControl(), makeDummyLossRecovery()));
   EXPECT_EQ(cfg.sendOrder, tc::RoceV2SendOrder::CREATION_ORDER);
   EXPECT_EQ(cfg.maxInFlightSendTurns, 0u);
+  EXPECT_EQ(cfg.sendQuota, tc::RoceV2SendQuota::PER_TURN);
 }
 
 TEST(RoceTransportConfigFromThrift, SendOrderIsMapped) {
@@ -224,19 +223,21 @@ TEST(RoceTransportConfigFromThrift, MaxInFlightSendTurnsIsMapped) {
   EXPECT_EQ(cfg.maxInFlightSendTurns, 32u);
 }
 
-TEST(RoceTransportConfigFromThrift, SendOrderAndSendTurnLimitReadFromJson) {
+TEST(RoceTransportConfigFromThrift, SendSchedulingFieldsReadFromJson) {
   // As a config file sets them, in the Simple JSON the simulator reads.
   const auto transport =
       apache::thrift::SimpleJSONSerializer::deserialize<tc::TransportConfig>(
           R"({"roceV2": {"congestionControl": {"dummy": {}},
                          "lossRecovery": {"dummy": {}},
                          "sendOrder": 1,
-                         "maxInFlightSendTurns": 256}})");
+                         "maxInFlightSendTurns": 256,
+                         "sendQuota": 1}})");
 
   const auto cfg = RoceTransportConfig::fromThrift(transport);
 
   EXPECT_EQ(cfg.sendOrder, tc::RoceV2SendOrder::SCATTERED);
   EXPECT_EQ(cfg.maxInFlightSendTurns, 256u);
+  EXPECT_EQ(cfg.sendQuota, tc::RoceV2SendQuota::DEFICIT_ROUND_ROBIN);
 }
 
 TEST(RoceTransportConfigFromThrift, SendOrderOutsideTheEnumThrows) {
@@ -261,6 +262,18 @@ TEST(RoceTransportConfigFromThrift, NegativeMaxInFlightSendTurnsThrows) {
       ThrowsMessage<std::invalid_argument>(HasSubstr(
           "RoceV2TransportConfig.maxInFlightSendTurns is -1, below "
           "0")));
+}
+
+TEST(RoceTransportConfigFromThrift, SendQuotaOutsideTheEnumThrows) {
+  auto transport =
+      makeRoce(makeDummyCongestionControl(), makeDummyLossRecovery());
+  transport.roceV2()->sendQuota() = static_cast<tc::RoceV2SendQuota>(2);
+
+  EXPECT_THAT(
+      [&] { RoceTransportConfig::fromThrift(transport); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "RoceV2TransportConfig.sendQuota is 2, not a RoceV2SendQuota "
+          "value")));
 }
 
 TEST(RoceTransportConfigFromThrift, ComposableDcqcnPlusGoBackN) {

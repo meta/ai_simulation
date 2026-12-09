@@ -72,6 +72,11 @@ constexpr uint32_t kRateLimitedMaxActiveSends = 256;
 // multiplying by it modulo 2^32 maps distinct 32-bit values to distinct values.
 constexpr uint32_t kScatteredSendOrderMultiplier = 2654435761U;
 
+// How far a RoceV2SendQuota::DEFICIT_ROUND_ROBIN carry may exceed one quantum:
+// the part of a packet that cutting a quota to whole packets leaves. A turn
+// still sends at most two quanta.
+constexpr uint32_t kMaxSubPacketCarryBytes{kMaxRdmaPayload - 1};
+
 // Whether `pkt` is a receiver's echo of an RTT probe.
 bool isRttEcho(const RocePacket& pkt) noexcept {
   return packetIs<RoceRttProbePacket>(pkt) &&
@@ -160,6 +165,29 @@ packsim::thrift::RoceV2SendOrder checkSendOrder(
       fmt::format(
           "RoceV2TransportConfig.sendOrder is {}, not a RoceV2SendOrder value",
           static_cast<int32_t>(sendOrder)));
+}
+
+/**
+ * Check RoceV2TransportConfig.sendQuota, which a config can set to any
+ * integer.
+ *
+ * @param sendQuota  The field's value.
+ *
+ * @return           `sendQuota`.
+ *
+ * @throw std::invalid_argument  If `sendQuota` is not a RoceV2SendQuota value.
+ */
+packsim::thrift::RoceV2SendQuota checkSendQuota(
+    const packsim::thrift::RoceV2SendQuota sendQuota) {
+  switch (sendQuota) {
+    case packsim::thrift::RoceV2SendQuota::PER_TURN:
+    case packsim::thrift::RoceV2SendQuota::DEFICIT_ROUND_ROBIN:
+      return sendQuota;
+  }
+  throw std::invalid_argument(
+      fmt::format(
+          "RoceV2TransportConfig.sendQuota is {}, not a RoceV2SendQuota value",
+          static_cast<int32_t>(sendQuota)));
 }
 
 /**
@@ -335,6 +363,7 @@ RoceTransportConfig RoceTransportConfig::fromThrift(
       }
       config.maxUnackedPktsPerQp =
           static_cast<uint32_t>(*roceThriftConfig.maxUnackedPktsPerQp());
+      config.sendQuota = checkSendQuota(*roceThriftConfig.sendQuota());
       return config;
     }
     // @oss-disable
@@ -1661,11 +1690,35 @@ bool RoceTransportBase::trySendOnSocket(RoceSocketBase* socket) {
   }
 
   if (socket->queuedMsgs() > 0) {
+    if (roceCfg_.sendQuota ==
+        packsim::thrift::RoceV2SendQuota::DEFICIT_ROUND_ROBIN) {
+      return sendDeficitRoundRobinTurn(*socket);
+    }
     const auto [messageSent, sentBytes] = socket->sendBytes(byteQuota_);
     return sentBytes > 0 && messageSent;
   }
 
   return false;
+}
+
+bool RoceTransportBase::sendDeficitRoundRobinTurn(RoceSocketBase& socket) {
+  const uint32_t budgetBytes = byteQuota_ + socket.sendDeficitBytes_;
+  // Whole packets, so a message is cut into the packets a 64 KiB turn cuts.
+  const auto quotaBytes =
+      static_cast<uint32_t>(budgetBytes / kMaxRdmaPayload * kMaxRdmaPayload);
+  const uint32_t sentBytes = std::get<1>(socket.sendBytes(quotaBytes));
+  if (sentBytes == 0) {
+    // Not a turn, so the carry stays as it is.
+    return false;
+  }
+  // The rest of the quota is owed to the socket when its queue ran out first.
+  // When tokens, credit flow control or maxUnackedPktsPerQp ended the turn
+  // first, the socket could not have sent it, so nothing is owed.
+  const bool isCarried = socket.queuedMsgs() == 0 || sentBytes == quotaBytes;
+  socket.sendDeficitBytes_ = isCarried
+      ? std::min(budgetBytes - sentBytes, byteQuota_ + kMaxSubPacketCarryBytes)
+      : 0;
+  return true;
 }
 
 void RoceTransportBase::sendNext() {

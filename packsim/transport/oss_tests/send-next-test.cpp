@@ -7,6 +7,7 @@
 
 #include "packsim/transport/roce-base.h"
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -31,6 +32,7 @@
 #include "packsim/kernel/trace.h"
 #include "packsim/packet/ptr/PacketPtr.h"
 #include "packsim/packet/roce.h"
+#include "packsim/transport/congestion-control.h"
 #include "packsim/transport/error-recovery.h"
 #include "packsim/transport/roce-constants.h"
 #include "packsim/transport/transport.h"
@@ -39,6 +41,42 @@ using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
 
 namespace packsim {
+namespace {
+
+// Messages ending 20,864 bytes into their third turn, and of two whole turns.
+constexpr std::array<uint32_t, 2> kBusyPairMessageBytes{151936, 131072};
+// A message that ends 3,616 bytes into its fifth packet.
+constexpr uint32_t kShortMessageBytes = 20000;
+constexpr uint32_t kLongMessageBytes = 300000; // Outlasts every turn below.
+
+// A transport config with RoceV2SendQuota::DEFICIT_ROUND_ROBIN.
+RoceTransportConfig deficitRoundRobinConfig() {
+  RoceTransportConfig roceCfg;
+  roceCfg.sendQuota = packsim::thrift::RoceV2SendQuota::DEFICIT_ROUND_ROBIN;
+  return roceCfg;
+}
+
+// A congestion control whose tokens pay for at most `capBytes` a turn, and
+// that holds its socket back while `isBlocked` is set.
+class ScriptedCongestionControl final : public CongestionControl {
+ public:
+  ScriptedCongestionControl(const size_t& capBytes, const bool& isBlocked)
+      : capBytes_(capBytes), isBlocked_(isBlocked) {}
+
+  size_t adjustQuota(const size_t requestedQuota) const override {
+    return requestedQuota < capBytes_ ? requestedQuota : capBytes_;
+  }
+  void onBytesSent(uint32_t /* dataBytes */) override {}
+  bool isSendBlocked() const noexcept override {
+    return isBlocked_;
+  }
+
+ private:
+  const size_t& capBytes_;
+  const bool& isBlocked_;
+};
+
+} // namespace
 
 // Transport subclass that suppresses automatic sendNext on socketReady,
 // allowing tests to control when sendNext runs.
@@ -158,6 +196,92 @@ class SendNextTest : public ::testing::Test {
     scheduler_.run();
     return turnQpns;
   }
+
+  /**
+   * Run sockets 0 and 1 with one turn in flight at a time, each packet leaving
+   * as soon as it is sent. A socket whose queue a turn emptied queues its next
+   * message as that turn leaves, as a queue pair does once its last message is
+   * acknowledged.
+   *
+   * @param transport     Its send function and send turn limit are replaced.
+   * @param messageBytes  The size of every message of socket 0 and socket 1.
+   * @param rounds        How many turns each socket takes.
+   *
+   * @return              The payload bytes each socket sent.
+   */
+  std::array<uint64_t, 2> serveBusyPair(
+      TestableRoceTransport& transport,
+      const std::array<uint32_t, 2>& messageBytes,
+      const uint32_t rounds) {
+    std::array<RoceSocketBase*, 2> sockets{};
+    std::array<uint64_t, 2> sentBytes{};
+    std::optional<uint32_t> lastQpn;
+    uint32_t turns = 0;
+    transport.setSendPacketFn([&](const PacketPtr& pkt) {
+      const uint32_t qpn = pkt.as<RocePacket>()->dstQPN();
+      if (lastQpn != qpn) {
+        ++turns;
+        lastQpn = qpn;
+      }
+      // A turn after the last round never leaves, which ends the run.
+      if (turns > 2 * rounds) {
+        return true;
+      }
+      sentBytes.at(qpn) += pkt->payloadSize;
+      if (sockets.at(qpn)->queuedMsgs() == 0) {
+        queueMessage(sockets.at(qpn), messageBytes.at(qpn));
+      }
+      transport.onPacketSent(pkt, nullptr);
+      return true;
+    });
+    transport.maxActiveSends_ = 1;
+    for (uint16_t qpn = 0; qpn < 2; ++qpn) {
+      sockets.at(qpn) = static_cast<RoceSocketBase*>(
+          transport.connect(FlexDeviceId{{1, 0, 1, qpn}}, 1234, qpn, qpn));
+      queueMessage(sockets.at(qpn), messageBytes.at(qpn));
+    }
+
+    transport.autoSend_ = true;
+    transport.realSendNext();
+    scheduler_.run();
+    return sentBytes;
+  }
+
+  // A socket of `transport` with a ScriptedCongestionControl on ccCapBytes_ and
+  // isCcBlocked_, which the transport does not schedule: see visit().
+  std::unique_ptr<RoceSocketBase> makeScriptedCcSocket(
+      TestableRoceTransport& transport) {
+    transport.setSendPacketFn([this](const PacketPtr& pkt) {
+      turnBytes_ += pkt->payloadSize;
+      return true;
+    });
+    return std::make_unique<RoceSocketBase>(
+        &transport,
+        srcId_,
+        FlexDeviceId{{1, 0, 0, 2}},
+        /*srcPort=*/1234,
+        /*localQPN=*/0,
+        /*remoteQPN=*/0,
+        /*smtu=*/4200,
+        /*workload=*/nullptr,
+        /*errorRecoveryFactory=*/nullptr,
+        [this](CongestionControlSocket&, SimContext&) {
+          return std::make_unique<ScriptedCongestionControl>(
+              ccCapBytes_, isCcBlocked_);
+        });
+  }
+
+  // Give `socket` one visit and return the payload bytes it sent.
+  uint64_t visit(TestableRoceTransport& transport, RoceSocketBase& socket) {
+    turnBytes_ = 0;
+    transport.trySendOnSocket(&socket);
+    scheduler_.run();
+    return turnBytes_;
+  }
+
+  size_t ccCapBytes_{SIZE_MAX};
+  bool isCcBlocked_{false};
+  uint64_t turnBytes_{0};
 };
 
 // -- hasWork tests --
@@ -439,6 +563,89 @@ TEST_F(SendNextTest, ScatteredOrderServesSocketsInHashedOrder) {
   const std::vector<uint32_t> expected{
       0, 5, 2, 7, 4, 1, 6, 3, 0, 5, 2, 7, 4, 1, 6, 3};
   EXPECT_EQ(serveTwoTurnsEach(*transport), expected);
+}
+
+// -- send quota tests --
+
+TEST_F(SendNextTest, PerTurnQuotaLosesTheRestOfATurnThatEmptiesTheQueue) {
+  auto transport = makeTransport(RoceTransportConfig{});
+
+  // In 30 rounds socket 0 sends 10 messages, three turns each, and socket 1
+  // sends 64 KiB every turn: 77% as many bytes.
+  const std::array<uint64_t, 2> expected{
+      10 * kBusyPairMessageBytes[0], 30 * kSendTurnBytes};
+  EXPECT_EQ(serveBusyPair(*transport, kBusyPairMessageBytes, 30), expected);
+}
+
+TEST_F(SendNextTest, DeficitRoundRobinKeepsBusySocketsAQuantumAndAPacketApart) {
+  for (const uint32_t rounds : {8U, 30U, 300U}) {
+    SCOPED_TRACE(rounds);
+    auto transport = makeTransport(deficitRoundRobinConfig());
+
+    const auto sentBytes =
+        serveBusyPair(*transport, kBusyPairMessageBytes, rounds);
+
+    // Socket 0 lags by what it carries: one quantum of whole packets at most,
+    // and the part of a packet that cutting its quota to whole packets left.
+    EXPECT_LE(sentBytes[0], sentBytes[1]);
+    EXPECT_LT(sentBytes[1] - sentBytes[0], kSendTurnBytes + kMaxRdmaPayload);
+  }
+}
+
+TEST_F(SendNextTest, DeficitRoundRobinKeepsTheCappedCarryOutsideTheRoundRobin) {
+  auto transport = makeTransport(deficitRoundRobinConfig());
+  transport->setSendPacketFn([&](const PacketPtr& pkt) {
+    turnBytes_ += pkt->payloadSize;
+    transport->onPacketSent(pkt, nullptr);
+    return true;
+  });
+  transport->maxActiveSends_ = 1;
+  auto* socket = static_cast<RoceSocketBase*>(
+      transport->connect(FlexDeviceId{{1, 0, 0, 2}}, 1234, 0, 0));
+  for (int pass = 0; pass < 2; ++pass) {
+    queueMessage(socket, kShortMessageBytes);
+    transport->realSendNext();
+    scheduler_.run();
+    ASSERT_TRUE(transport->activeRoceSockets_.empty());
+  }
+  queueMessage(socket, kLongMessageBytes);
+  turnBytes_ = 0;
+
+  transport->realSendNext();
+  scheduler_.run();
+
+  // 64 KiB plus the carry capped at 69,631 B, in 32 whole packets.
+  EXPECT_EQ(turnBytes_, 32 * kMaxRdmaPayload);
+}
+
+TEST_F(SendNextTest, DeficitRoundRobinDropsTheCarryOfATurnTheTokensCut) {
+  auto transport = makeTransport(deficitRoundRobinConfig());
+  auto socket = makeScriptedCcSocket(*transport);
+  queueMessage(socket.get(), kShortMessageBytes);
+  ASSERT_EQ(visit(*transport, *socket), kShortMessageBytes);
+  queueMessage(socket.get(), kLongMessageBytes);
+  // The carry lets the turn ask for more than the tokens pay for.
+  ccCapBytes_ = kSendTurnBytes + kMaxRdmaPayload;
+  ASSERT_EQ(visit(*transport, *socket), kSendTurnBytes + kMaxRdmaPayload);
+  ccCapBytes_ = SIZE_MAX;
+
+  EXPECT_EQ(visit(*transport, *socket), kSendTurnBytes);
+}
+
+TEST_F(SendNextTest, DeficitRoundRobinKeepsTheCarryOfVisitsThatSendNothing) {
+  auto transport = makeTransport(deficitRoundRobinConfig());
+  auto socket = makeScriptedCcSocket(*transport);
+  queueMessage(socket.get(), kShortMessageBytes);
+  ASSERT_EQ(visit(*transport, *socket), kShortMessageBytes);
+  queueMessage(socket.get(), kLongMessageBytes);
+  isCcBlocked_ = true;
+  ASSERT_EQ(visit(*transport, *socket), 0u);
+  isCcBlocked_ = false;
+  ccCapBytes_ = 0;
+  ASSERT_EQ(visit(*transport, *socket), 0u);
+  ccCapBytes_ = SIZE_MAX;
+
+  EXPECT_EQ(visit(*transport, *socket), 27 * kMaxRdmaPayload);
 }
 
 } // namespace packsim
