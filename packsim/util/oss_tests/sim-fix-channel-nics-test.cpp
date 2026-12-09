@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -14,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include <folly/container/F14Map.h>
+#include <folly/lang/Hint.h>
 #include <folly/logging/LogCategory.h>
 #include <folly/logging/LogHandler.h>
 #include <folly/logging/LogHandlerConfig.h>
@@ -22,6 +25,7 @@
 #include <folly/logging/LoggerDB.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <thrift/lib/cpp2/FieldRef.h>
 #include <thrift/lib/cpp2/protocol/Serializer.h>
 
 #include "packsim/if/gen-cpp2/config_types.h"

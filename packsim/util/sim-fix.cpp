@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <iterator>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -25,14 +26,23 @@
 #include <fmt/ranges.h>
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
+#include <folly/container/HeterogeneousAccess.h>
+#include <folly/hash/Hash.h>
+#include <folly/lang/Assume.h>
+#include <folly/lang/Hint.h>
+#include <folly/logging/LogStreamProcessor.h>
 #include <folly/logging/xlog.h>
+#include <thrift/lib/cpp2/FieldRef.h>
 
+#include "packsim/if/gen-cpp2/config_types.h"
+#include "packsim/if/gen-cpp2/nic_config_types.h"
 #include "packsim/if/gen-cpp2/qp_pair_config_types.h"
 #include "packsim/if/gen-cpp2/topology_constants.h"
 #include "packsim/if/gen-cpp2/topology_types.h"
 #include "packsim/if/gen-cpp2/workload_constants.h"
 #include "packsim/if/gen-cpp2/workload_types.h"
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/random.h"
 // @oss-disable
 // @oss-disable
 // @oss-disable

@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <iterator>
 #include <list>
 #include <map>
 #include <memory>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include <folly/container/F14Map.h>
+#include <folly/lang/Hint.h>
 
 #include "packsim/if/gen-cpp2/workload_types.h"
 #include "packsim/transport/transport.h"

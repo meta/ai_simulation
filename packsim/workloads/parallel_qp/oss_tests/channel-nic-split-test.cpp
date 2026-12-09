@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <ostream>
@@ -15,8 +16,13 @@
 #include <utility>
 #include <vector>
 
+#include <folly/ConstexprMath.h>
+#include <folly/container/F14Map.h>
+#include <folly/container/HeterogeneousAccess.h>
+#include <folly/lang/Hint.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <thrift/lib/cpp2/FieldRef.h>
 
 #include "packsim/if/gen-cpp2/workload_types.h"
 #include "packsim/kernel/device-id.h"

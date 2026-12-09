@@ -15,11 +15,20 @@
 #include <utility>
 
 #include <fmt/format.h>
+#include <folly/ConstexprMath.h>
 #include <folly/Conv.h>
+#include <folly/container/F14Map.h>
+#include <folly/container/HeterogeneousAccess.h>
 #include <folly/container/MapUtil.h>
+#include <folly/logging/LogStreamProcessor.h>
 #include <folly/logging/xlog.h>
+#include <thrift/lib/cpp2/FieldRef.h>
 
 #include "packsim/if/gen-cpp2/workload_constants.h"
+#include "packsim/if/gen-cpp2/workload_types.h"
+#include "packsim/kernel/device-id.h"
+#include "packsim/transport/transport.h"
+#include "packsim/workloads/parallel_qp/params.h"
 
 namespace packsim {
 
