@@ -225,6 +225,68 @@ void copyRailQpnPairMap(
   }
 }
 
+// Copy the nicWeightsPct entries between two ranks on this rail into railW,
+// renumbered as in buildRailQpTemplates.
+void copyRailNicWeightsPct(
+    const Workload& w,
+    const RailSplitPlan& plan,
+    const uint32_t rail,
+    Workload& railW) {
+  const uint32_t numRails = plan.numRails;
+  for (const auto& entry : *w.nicWeightsPct()) {
+    const uint32_t srcRank = *entry.ranks()->srcRank();
+    const uint32_t dstRank = *entry.ranks()->dstRank();
+    if (srcRank % numRails != rail || dstRank % numRails != rail) {
+      continue;
+    }
+    auto& railEntry = railW.nicWeightsPct()->emplace_back();
+    railEntry.ranks() = makeRankPair(srcRank / numRails, dstRank / numRails);
+    railEntry.weightsPct() = *entry.weightsPct();
+  }
+}
+
+/**
+ * Reject a nicWeightsPct entry of a rail-split workload whose two ranks are on
+ * different rails: no rail connects them, so no rail would read it. A rank
+ * outside the workload is rejected first, so it is named as the config gives
+ * it rather than renumbered.
+ *
+ * @param w         The workload to split.
+ * @param numRails  The rails it is split into; rank r is on rail r % numRails.
+ *
+ * @throw std::invalid_argument  If an entry has a rank outside the workload,
+ *                               or spans two rails.
+ */
+void rejectCrossRailNicWeightsPct(const Workload& w, const uint32_t numRails) {
+  for (const auto& entry : *w.nicWeightsPct()) {
+    const uint32_t srcRank = *entry.ranks()->srcRank();
+    const uint32_t dstRank = *entry.ranks()->dstRank();
+    if (!w.rankToId()->contains(srcRank) || !w.rankToId()->contains(dstRank)) {
+      throw std::invalid_argument(
+          fmt::format(
+              "Workload {}: nicWeightsPct has rank pair ({}, {}), but rank {} "
+              "is not a rank of the workload: it has no entry in rankToId",
+              *w.name(),
+              srcRank,
+              dstRank,
+              w.rankToId()->contains(srcRank) ? dstRank : srcRank));
+    }
+    if (srcRank % numRails != dstRank % numRails) {
+      throw std::invalid_argument(
+          fmt::format(
+              "Workload {}: nicWeightsPct has rank pair ({}, {}), but the "
+              "workload is split into {} rails and these ranks are on rails "
+              "{} and {}, which no rail connects",
+              *w.name(),
+              srcRank,
+              dstRank,
+              numRails,
+              srcRank % numRails,
+              dstRank % numRails));
+    }
+  }
+}
+
 // The local QPNs of every QPN pair in w's nicQpnPairMap and qpnPairMap.
 folly::F14FastSet<uint32_t> collectLocalQpns(const Workload& w) {
   folly::F14FastSet<uint32_t> localQpns;
@@ -280,6 +342,7 @@ Workload buildRailWorkload(
   railW.metadata() = *w.metadata();
   railW.qpTemplates() = buildRailQpTemplates(w, plan, rail);
   copyRailQpnMaps(w, plan, rail, railW);
+  copyRailNicWeightsPct(w, plan, rail, railW);
   if (w.channelSettings().has_value()) {
     railW.channelSettings() = w.channelSettings().value();
   }
@@ -571,6 +634,7 @@ std::vector<Workload> splitWorkloadToRails(const Workload& w) {
             numRails));
   }
   // @oss-disable
+  rejectCrossRailNicWeightsPct(w, numRails);
 
   const RailSplitPlan plan{
       .numRails = numRails,

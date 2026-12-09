@@ -21,6 +21,7 @@
 #include "packsim/if/gen-cpp2/qp_pair_config_types.h"
 #include "packsim/if/gen-cpp2/workload_types.h"
 #include "packsim/kernel/random.h"
+#include "packsim/util/oss_tests/sim-fix-test-fixture.h"
 #include "packsim/util/sim-fix.h"
 
 using ::testing::HasSubstr;
@@ -427,6 +428,77 @@ TEST(FixupSimCfgChannelNics, RejectsWeightsOfRanksWithOneNicAddress) {
       ThrowsMessage<std::invalid_argument>(HasSubstr(
           "Workload a2a: nicWeightsPct has rank pair (0, 1), whose ranks have "
           "1 NIC address(es) each in rankToIdList")));
+}
+
+// ---------------------------------------------------------------------------
+// Rail split of Workload.nicWeightsPct
+// ---------------------------------------------------------------------------
+
+// Rail 0 owns global ranks 0 and 2 as its ranks 0 and 1; rail 1 owns 1 and 3.
+TEST(FixWorkloadsNicWeightsPct, KeepsEachRailsWeightsRenumbered) {
+  auto simCfg = SimFixTestFixture::makeTwoRailAllGatherSimCfg({});
+  getOnlyWorkload(simCfg).nicWeightsPct() = {
+      makeNicWeights(0, 2, {42, 58}), makeNicWeights(3, 1, {33, 67})};
+  Random random(/* seed= */ 0);
+
+  validateAndFixWorkloads(simCfg, random);
+
+  const auto& workloads = *simCfg.newWorkloadSchedule()->workloads();
+  ASSERT_EQ(workloads.size(), 2);
+  const std::vector<packsim::workload::thrift::RankPairNicWeights>
+      expectedRail0{makeNicWeights(0, 1, {42, 58})};
+  const std::vector<packsim::workload::thrift::RankPairNicWeights>
+      expectedRail1{makeNicWeights(1, 0, {33, 67})};
+  EXPECT_EQ(*workloads[0].nicWeightsPct(), expectedRail0);
+  EXPECT_EQ(*workloads[1].nicWeightsPct(), expectedRail1);
+}
+
+// Each rail's channels read the rail's own weights, renumbered.
+TEST(FixupSimCfgChannelNics, EachRailMapsItsOwnWeights) {
+  auto simCfg = SimFixTestFixture::makeTwoRailAllGatherSimCfg({});
+  auto& wkld = getOnlyWorkload(simCfg);
+  setNumNics(wkld, /*numNics=*/2);
+  wkld.channelSettings().ensure().numQPsPerChannel() = 2;
+  wkld.nicWeightsPct() = {
+      makeNicWeights(0, 2, {30, 70}), makeNicWeights(3, 1, {20, 80})};
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  const auto& workloads = *simCfg.newWorkloadSchedule()->workloads();
+  ASSERT_EQ(workloads.size(), 2);
+  const packsim::workload::thrift::NicWeightsPctMapMap expectedRail0{
+      {0, {{1, {30, 70}}}}};
+  const packsim::workload::thrift::NicWeightsPctMapMap expectedRail1{
+      {1, {{0, {20, 80}}}}};
+  EXPECT_EQ(*workloads[0].nicWeightsPctMap(), expectedRail0);
+  EXPECT_EQ(*workloads[1].nicWeightsPctMap(), expectedRail1);
+}
+
+TEST(FixWorkloadsNicWeightsPct, RejectsWeightsOfRanksOnTwoRails) {
+  auto simCfg = SimFixTestFixture::makeTwoRailAllGatherSimCfg({});
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 1, {42, 58}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { validateAndFixWorkloads(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload ag: nicWeightsPct has rank pair (0, 1), but the workload "
+          "is split into 2 rails and these ranks are on rails 0 and 1")));
+}
+
+TEST(FixWorkloadsNicWeightsPct, RejectsWeightsOfARankOutsideARailSplit) {
+  auto simCfg = SimFixTestFixture::makeTwoRailAllGatherSimCfg({});
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 5, {30, 70}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { validateAndFixWorkloads(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload ag: nicWeightsPct has rank pair (0, 5), but rank 5 is not "
+          "a rank of the workload")));
 }
 
 } // namespace packsim

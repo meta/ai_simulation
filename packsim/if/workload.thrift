@@ -144,8 +144,9 @@ struct AllReduce {
   // ranks, so the default of 8 needs at least 16 endpoints. With the `RING`
   // algorithm a rail may keep 1 rank when that rank has an entry in
   // `Workload.rankToNvDomain`: it then sends nothing and completes at once. A
-  // rail keeps the qpTemplates, nicQpnPairMap and qpnPairMap entries between
-  // its own ranks, renumbered, and the qpnPortConfigs of their local QPNs.
+  // rail keeps the qpTemplates, nicQpnPairMap, qpnPairMap and nicWeightsPct
+  // entries between its own ranks, renumbered, and the qpnPortConfigs of their
+  // local QPNs; a nicWeightsPct entry between ranks of two rails is rejected.
   // @oss-disable
   5: uint32 numRails = 8;
   // Not read by the simulator, which splits the collective by `numRails`.
@@ -550,8 +551,9 @@ struct Workload {
   // at least 2, a rank pair can have only one entry, and its weightsPct must
   // have M weights, each in [1, 100], summing to 100. A workload without
   // channelSettings cannot set it, nor can a batch child: a child's sends go
-  // through the top-level workload's channels. Building the simulation throws
-  // otherwise.
+  // through the top-level workload's channels. In a rail-split collective
+  // (see AllReduce.numRails) both ranks of an entry must be on one rail.
+  // Building the simulation throws otherwise.
   61: list<RankPairNicWeights> nicWeightsPct;
   // nicWeightsPct by rank pair, srcRank -> dstRank -> weightsPct, e.g.
   // {0: {1: [40, 60]}}, which channels read. It is derived: building the

@@ -27,9 +27,12 @@ namespace packsim {
  *
  * @throw std::invalid_argument  If a rankToId or rankToIdList key of `w`, or of
  *                               a batch child once it inherits w's rankToId,
- *                               is not below that workload's numEndpoints, or
- *                               if a Dataflow workload fails
- *                               DataflowRank::checkWorkload.
+ *                               is not below that workload's numEndpoints, if
+ *                               a Dataflow workload fails
+ *                               DataflowRank::checkWorkload, or if a
+ *                               rail-split workload (batch children included)
+ *                               has a nicWeightsPct entry with a rank outside
+ *                               the workload or whose ranks are on two rails.
  * @throw std::runtime_error     If a rail-split workload (AllGather,
  *                               ReduceScatter or AllReduce, batch children
  *                               included) sets numRails to 0, or cannot be
