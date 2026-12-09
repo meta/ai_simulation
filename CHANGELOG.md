@@ -259,6 +259,11 @@ on `main` has the detail.
 - `Socket::onPacketSent` and `Socket::onPacketWrittenToMemory`, in
   `packsim/transport/transport.h`, are no longer pure virtual and do nothing
   unless overridden.
+- A thread holding more than 4,096 spare events hands 1,024 of them to a list
+  shared by all threads, and a thread with none takes a batch from that list
+  before allocating. Events still go back to the thread that runs them, so
+  traffic that flows mostly one way, such as TCP with few ACKs, no longer
+  grows memory with every event. Results do not change.
 
 ### Deprecated
 
