@@ -392,6 +392,21 @@ class RoceSocketBase : public Socket,
   std::optional<uint32_t> getWindowRoomPkts() const noexcept;
 
   /**
+   * Send RTT probe `probeId` of this socket's congestion control once the NIC
+   * has read the payloads reserved before it, so that it leaves behind the
+   * packets of the send turn that asked for it.
+   *
+   * @param probeId  The id CongestionControl::takeRttProbeRequest() returned.
+   */
+  void scheduleRttProbe(uint32_t probeId);
+  /**
+   * Build RTT probe `probeId` and hand it to the NIC, unless the queue pair
+   * has failed.
+   *
+   * @param probeId  The id CongestionControl::takeRttProbeRequest() returned.
+   */
+  void emitRttProbe(uint32_t probeId);
+  /**
    * Stamp an RTT probe of this socket with the time its last bit leaves the
    * NIC and the port it leaves on, and tell the congestion control the time.
    *

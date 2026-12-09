@@ -17,6 +17,8 @@
 #include <gtest/gtest.h>
 
 #include "packsim/if/gen-cpp2/config_types.h"
+#include "packsim/if/gen-cpp2/transport_stats_types.h"
+#include "packsim/if/gen-cpp2/workload_types.h"
 #include "packsim/kernel/device-id.h"
 #include "packsim/kernel/duration.h"
 #include "packsim/kernel/scheduler.h"
@@ -26,7 +28,9 @@
 #include "packsim/packet/roce-rtt-probe.h"
 #include "packsim/packet/roce.h"
 #include "packsim/transport/congestion-control.h"
+#include "packsim/transport/error-recovery.h"
 #include "packsim/transport/roce-base.h"
+#include "packsim/transport/roce-send-info.h"
 
 namespace packsim {
 namespace {
@@ -41,11 +45,23 @@ constexpr uint32_t kMessageBytes = 4 * 4096;
 using ::testing::ElementsAre;
 
 // A transport that does not send on socketReady(), so that each test drives
-// its sockets' send turns and delivers their packets itself.
+// its sockets' send turns and delivers their packets itself, or runs the turns
+// the transport would run with runSendTurns().
 class TestRoceTransport final : public RoceTransportBase {
  public:
   using RoceTransportBase::RoceTransportBase;
   void sendNext() override {}
+
+  // Run the send turns of the sockets connect() made, as socketReady() would,
+  // each holding a send slot until its last packet leaves the NIC.
+  void runSendTurns() {
+    RoceTransportBase::sendNext();
+  }
+
+  // The send turns this transport holds a slot for.
+  uint32_t activeSends() const noexcept {
+    return activeSends_;
+  }
 };
 
 // A socket whose RTT probes and echoes a test can build.
@@ -55,8 +71,8 @@ class TestRoceSocket final : public RoceSocketBase {
   using RoceSocketBase::RoceSocketBase;
 };
 
-// Grants each turn up to `quota` bytes, and records what the socket reports
-// about its probes.
+// Grants each turn up to `quota` bytes, requests a probe whenever the socket
+// asks, and records what the socket reports about its probes.
 class ProbingCongestionControl final : public CongestionControl {
  public:
   explicit ProbingCongestionControl(const size_t quota) : quota_(quota) {}
@@ -65,6 +81,9 @@ class ProbingCongestionControl final : public CongestionControl {
     return std::min(requestedQuota, quota_);
   }
   void onBytesSent(uint32_t /* dataBytes */) override {}
+  std::optional<uint32_t> takeRttProbeRequest() override {
+    return ++lastProbeId_;
+  }
   void onRttProbeSent(const uint32_t probeId, const Time sentAt) override {
     sent.emplace_back(probeId, sentAt);
   }
@@ -74,6 +93,38 @@ class ProbingCongestionControl final : public CongestionControl {
 
  private:
   size_t quota_;
+  uint32_t lastProbeId_{0};
+};
+
+// Error recovery that retransmits nothing and reports the queue pair failed
+// once the test sets `failed`.
+class FailingErrorRecovery final : public ErrorRecovery {
+ public:
+  PsnAction checkPsn(
+      uint32_t& /* expectedPsn */,
+      uint32_t /* receivedPsn */,
+      bool /* oooSupport */) override {
+    return PsnAction::ACCEPT;
+  }
+  void onPacketScheduled(const RoceSendInfo& /* info */) override {}
+  AckResult onAck(uint32_t /* psn */) override {
+    return {};
+  }
+  void onNack(
+      uint32_t /* expectedPsn */,
+      std::optional<uint8_t> /* rnrBackoffIdx */) override {}
+  RetransmitBatch getRetransmitBatch(uint64_t /* quota */) override {
+    return {};
+  }
+  bool hasRetransmitPending() const noexcept override {
+    return false;
+  }
+  bool isFailed() const noexcept override {
+    return failed;
+  }
+
+  // Whether the queue pair has failed.
+  bool failed{false};
 };
 
 class RoceRttProbeTest : public ::testing::Test {
@@ -106,8 +157,12 @@ class RoceRttProbeTest : public ::testing::Test {
     return transport;
   }
 
-  // Give the sender a socket whose congestion control is `cc`, or none.
-  void makeSenderSocket(std::unique_ptr<CongestionControl> cc) {
+  // Give the sender a socket whose congestion control is `cc`, or none, and
+  // whose error recovery `errorRecoveryFactory` builds, or none.
+  void makeSenderSocket(
+      std::unique_ptr<CongestionControl> cc,
+      const RoceSocketBase::ErrorRecoveryFactory& errorRecoveryFactory =
+          nullptr) {
     RoceSocketBase::CongestionControlFactory factory;
     if (cc != nullptr) {
       factory = [cc = std::make_shared<std::unique_ptr<CongestionControl>>(
@@ -124,15 +179,30 @@ class RoceRttProbeTest : public ::testing::Test {
         /*remoteQPN=*/kReceiverQpn,
         /*smtu=*/4200,
         /*workload=*/nullptr,
-        /*errorRecoveryFactory=*/nullptr,
+        errorRecoveryFactory,
         factory);
   }
 
-  // Give the sender a ProbingCongestionControl granting `quota`.
-  void makeProbingSenderSocket(const size_t quota = 65536) {
+  // Give the sender a ProbingCongestionControl granting `quota`, and the error
+  // recovery `errorRecoveryFactory` builds, or none.
+  void makeProbingSenderSocket(
+      const size_t quota = 65536,
+      const RoceSocketBase::ErrorRecoveryFactory& errorRecoveryFactory =
+          nullptr) {
     auto cc = std::make_unique<ProbingCongestionControl>(quota);
     probingCc_ = cc.get();
-    makeSenderSocket(std::move(cc));
+    makeSenderSocket(std::move(cc), errorRecoveryFactory);
+  }
+
+  // A factory for a FailingErrorRecovery, which failingRecovery_ then points
+  // to.
+  RoceSocketBase::ErrorRecoveryFactory failingRecoveryFactory() {
+    return
+        [this](RoceSocketBase&, SimContext&) -> std::unique_ptr<ErrorRecovery> {
+          auto recovery = std::make_unique<FailingErrorRecovery>();
+          failingRecovery_ = recovery.get();
+          return recovery;
+        };
   }
 
   // Post one message and run one send turn of it to the end.
@@ -149,6 +219,20 @@ class RoceRttProbeTest : public ::testing::Test {
     pkt.as<RoceRttProbePacket>()->probeId = probeId;
     sender_->sendRttProbePacket(senderSocket_.get(), pkt);
     return pkt;
+  }
+
+  // The RTT probe the sender sent, or nothing unless it sent exactly one.
+  std::optional<PacketPtr> sentProbe() const {
+    std::vector<PacketPtr> probes;
+    for (const auto& pkt : senderOut_) {
+      if (pkt.is<RoceRttProbePacket>()) {
+        probes.emplace_back(pkt);
+      }
+    }
+    if (probes.size() != 1) {
+      return std::nullopt;
+    }
+    return probes.front();
   }
 
   // Run `fn` when the simulation clock reaches `at`.
@@ -168,11 +252,84 @@ class RoceRttProbeTest : public ::testing::Test {
   std::unique_ptr<TestRoceTransport> sender_;
   std::unique_ptr<TestRoceSocket> senderSocket_;
   ProbingCongestionControl* probingCc_{nullptr};
+  FailingErrorRecovery* failingRecovery_{nullptr};
   Message message_{
       .sizeBytes = kMessageBytes,
       .srcIdx = senderId_,
       .dstIdx = receiverId_};
 };
+
+TEST_F(RoceRttProbeTest, TheProbeLeavesBehindTheTurnsPackets) {
+  makeProbingSenderSocket();
+
+  sendOneTurn();
+
+  std::vector<PacketType> types;
+  types.reserve(senderOut_.size());
+  for (const auto& pkt : senderOut_) {
+    types.emplace_back(pkt->pktType);
+  }
+  EXPECT_THAT(
+      types,
+      ElementsAre(
+          PacketType::ROCE,
+          PacketType::ROCE,
+          PacketType::ROCE,
+          PacketType::ROCE,
+          PacketType::ROCE_RTT_PROBE));
+}
+
+TEST_F(RoceRttProbeTest, TheProbeCarriesTheIdTheStrategyGaveIt) {
+  makeProbingSenderSocket();
+
+  sendOneTurn();
+
+  const auto sent = sentProbe();
+  ASSERT_TRUE(sent.has_value());
+  const auto* probe = sent->as<RoceRttProbePacket>();
+  EXPECT_FALSE(probe->isEcho);
+  EXPECT_EQ(1u, probe->probeId);
+}
+
+TEST_F(RoceRttProbeTest, TheProbeTakesNoPsnAndAsksForNoAck) {
+  makeProbingSenderSocket();
+
+  sendOneTurn();
+
+  const auto sent = sentProbe();
+  ASSERT_TRUE(sent.has_value());
+  const auto* probe = sent->as<RoceRttProbePacket>();
+  EXPECT_EQ(0u, probe->psn);
+  EXPECT_FALSE(probe->ackReq);
+}
+
+TEST_F(RoceRttProbeTest, TheProbeIsNotCountedInTheSendersDataStats) {
+  makeProbingSenderSocket();
+
+  sendOneTurn();
+
+  ASSERT_TRUE(sentProbe().has_value());
+  EXPECT_EQ(4, *senderSocket_->getStats().sentDataPkts());
+}
+
+// Another queue pair's turn, which the transport runs, holds a send slot until
+// its last packet leaves; the probe behind a turn takes no slot and frees none.
+TEST_F(RoceRttProbeTest, AProbeHoldsNoSendSlot) {
+  Message dataMessage{
+      .sizeBytes = kMessageBytes, .srcIdx = senderId_, .dstIdx = receiverId_};
+  sender_->connect(receiverId_, kUdpPort, /*localQPN=*/3, /*remoteQPN=*/4)
+      ->send(&dataMessage);
+  sender_->runSendTurns();
+  makeProbingSenderSocket();
+  sendOneTurn();
+  const auto probe = sentProbe();
+  ASSERT_TRUE(probe.has_value());
+  ASSERT_EQ(1u, sender_->activeSends());
+
+  runAt(Time::fromUs(10), [&] { sender_->onPacketSent(*probe, nullptr); });
+
+  EXPECT_EQ(1u, sender_->activeSends());
+}
 
 TEST_F(RoceRttProbeTest, AProbeIsStampedAndReportedAsItLeavesTheNic) {
   makeProbingSenderSocket();
@@ -257,6 +414,55 @@ TEST_F(RoceRttProbeTest, AnEchoIsBuiltForTheAckCos) {
   ack.setDscpFromCos(*nicCfg_.ackCos());
   EXPECT_TRUE(echo.as<RoceRttProbePacket>()->isEcho);
   EXPECT_EQ(ack.getDscpVal(), echo.as<Ipv6Packet>()->getDscpVal());
+}
+
+TEST_F(RoceRttProbeTest, ATurnThatSendsNothingAsksForNoProbe) {
+  makeProbingSenderSocket(/*quota=*/0);
+
+  sendOneTurn();
+
+  EXPECT_TRUE(senderOut_.empty());
+}
+
+// A turn the strategy grants quota can still send no data bytes: here the turn
+// of a message of no bytes, which sends one empty packet.
+TEST_F(RoceRttProbeTest, ATurnThatSendsNoDataBytesAsksForNoProbe) {
+  makeProbingSenderSocket();
+  message_.sizeBytes = 0;
+
+  sendOneTurn();
+
+  ASSERT_EQ(1u, senderOut_.size());
+  EXPECT_FALSE(senderOut_.front().is<RoceRttProbePacket>());
+}
+
+TEST_F(RoceRttProbeTest, NoProbeGoesOutWithoutCongestionControl) {
+  makeSenderSocket(nullptr);
+
+  sendOneTurn();
+
+  ASSERT_EQ(4u, senderOut_.size());
+  for (const auto& pkt : senderOut_) {
+    EXPECT_FALSE(pkt.is<RoceRttProbePacket>());
+  }
+}
+
+// The queue pair fails while the NIC reads the turn's payloads, before the
+// probe is built.
+TEST_F(RoceRttProbeTest, AQueuePairThatFailsDuringTheTurnSendsNoProbe) {
+  makeProbingSenderSocket(/*quota=*/65536, failingRecoveryFactory());
+  senderSocket_->send(&message_);
+  senderSocket_->sendBytes(kMessageBytes);
+  ASSERT_NE(nullptr, failingRecovery_);
+
+  failingRecovery_->failed = true;
+  scheduler_.run();
+
+  EXPECT_TRUE(
+      std::none_of(
+          senderOut_.begin(), senderOut_.end(), [](const PacketPtr& pkt) {
+            return pkt.is<RoceRttProbePacket>();
+          }));
 }
 
 } // namespace

@@ -105,6 +105,17 @@ class CongestionControl {
 
   // ---- RTT probes (override only in a delay-based strategy) ----
   /**
+   * Called after onBytesSent() at the end of every send turn that sent data:
+   * whether the socket should send an RTT probe behind the turn's packets.
+   *
+   * @return  The id of the probe to send, or nothing. Default: nothing, so the
+   *          socket never sends a probe.
+   */
+  virtual std::optional<uint32_t> takeRttProbeRequest() {
+    return std::nullopt;
+  }
+
+  /**
    * The probe takeRttProbeRequest() asked for has left the NIC. A probe the NIC
    * drops before it leaves is never reported, so a strategy that waits for it
    * times its request out. Default: ignore.

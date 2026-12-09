@@ -368,9 +368,15 @@ std::tuple<bool, uint32_t> RoceSocketBase::sendBytes(uint32_t quota) {
         /*endOfQuotaChunk=*/!moreToSend);
   }
 
-  // Consume DCQCN tokens for the bytes we sent.
+  // Consume DCQCN tokens for the bytes we sent, and send behind them the RTT
+  // probe a delay-based strategy asks for.
   if (congestionControl_) {
     congestionControl_->onBytesSent(sentBytes);
+    if (sentBytes > 0) {
+      if (const auto probeId = congestionControl_->takeRttProbeRequest()) {
+        scheduleRttProbe(*probeId);
+      }
+    }
   }
 
   return std::tuple(true, sentBytes);
@@ -1015,6 +1021,25 @@ uint64_t RoceSocketBase::executeRetransmit(const uint64_t quota) {
         maxPsn);
   }
   return batch.totalBytes;
+}
+
+void RoceSocketBase::scheduleRttProbe(const uint32_t probeId) {
+  // A read of no bytes reads nothing, but waits its turn behind the reads
+  // already reserved, the turn's packets included.
+  const Time delay = transport_->nicDatapath().reserveTx(
+      {.payloadRead = INicDatapath::PayloadAccess{.bytes = 0}});
+  simCtx_->schedule(delay, &RoceSocketBase::emitRttProbe, this, probeId);
+}
+
+void RoceSocketBase::emitRttProbe(const uint32_t probeId) {
+  // A failed queue pair sends nothing more, as its data packets show; the
+  // congestion control times the request out.
+  if (isQpFailed()) {
+    return;
+  }
+  const PacketPtr pkt = makeRttProbePacket(/*isEcho=*/false);
+  pkt.as<RoceRttProbePacket>()->probeId = probeId;
+  transport()->sendRttProbePacket(this, pkt);
 }
 
 PacketPtr RoceSocketBase::makeRttProbePacket(const bool isEcho) const {
