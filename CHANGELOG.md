@@ -275,6 +275,12 @@ on `main` has the detail.
   before allocating. Events still go back to the thread that runs them, so
   traffic that flows mostly one way, such as TCP with few ACKs, no longer
   grows memory with every event. Results do not change.
+- A congestion control may set its own TSO floor
+  (`TcpCongestionOps::getMinTsoSegs`), used in place of
+  `net.ipv4.tcp_min_tso_segs`. GLIDE sets it to one segment more than fits
+  in a 12,000-byte TSO frame (9 at a 1,428-byte MSS), so its bursts at low
+  per-connection rates match the kernel's; other algorithms keep the
+  sysctl floor.
 
 ### Deprecated
 
