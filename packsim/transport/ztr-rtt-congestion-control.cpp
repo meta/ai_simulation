@@ -7,7 +7,9 @@
 
 #include "packsim/transport/ztr-rtt-congestion-control.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <optional>
 
 #include <folly/memory/not_null.h>
 #include <thrift/lib/cpp2/FieldRef.h>
@@ -16,6 +18,7 @@
 #include "packsim/kernel/data-rate.h"
 #include "packsim/kernel/duration.h"
 #include "packsim/kernel/sim-context.h"
+#include "packsim/kernel/time.h"
 #include "packsim/transport/congestion-control.h"
 #include "packsim/transport/roce-constants.h"
 #include "packsim/transport/token-bucket-pacer.h"
@@ -43,6 +46,7 @@ ZtrRttCongestionControl::ZtrRttCongestionControl(
     : socket_(&socket),
       simCtx_(&simCtx),
       bandwidth_(resolveBandwidth(options.cfg, options.nicSpeed)),
+      rate_(decodeParams(options.cfg, bandwidth_)),
       pacer_(
           simCtx,
           options.dst,
@@ -58,6 +62,7 @@ ZtrRttCongestionControl::ZtrRttCongestionControl(
           [this] { socket_->wakeupForSend(); }) {}
 
 ZtrRttCongestionControl::~ZtrRttCongestionControl() {
+  probeTimeout_.cancel();
   pacer_.cancelRefresh();
 }
 
@@ -103,10 +108,56 @@ size_t ZtrRttCongestionControl::adjustQuota(const size_t requestedQuota) const {
 
 void ZtrRttCongestionControl::onBytesSent(const uint32_t dataBytes) {
   pacer_.onBytesSent(dataBytes);
+  if (dataBytes == 0) {
+    return;
+  }
+  const Time now = simCtx_->now();
+  const bool isDecreased = rate_.onTxEvent(now);
+  if (isDecreased) {
+    applyRate();
+  }
 }
 
 bool ZtrRttCongestionControl::isSendBlocked() const noexcept {
   return !pacer_.hasWakeupBytes();
+}
+
+void ZtrRttCongestionControl::onPacketReceived(const bool ecnCe) {
+  if (ecnCe) {
+    socket_->emitCongestionNotification();
+  }
+}
+
+std::optional<uint32_t> ZtrRttCongestionControl::takeRttProbeRequest() {
+  const Time now = simCtx_->now();
+  const auto request = rate_.takeProbeRequest(now);
+  if (!request) {
+    return std::nullopt;
+  }
+  armProbeTimeout(request->probeId, request->timeoutAt);
+  return request->probeId;
+}
+
+void ZtrRttCongestionControl::onRttProbeSent(
+    const uint32_t probeId,
+    const Time sentAt) {
+  const std::optional<Time> timeoutAt = rate_.onProbeSent(probeId, sentAt);
+  if (timeoutAt) {
+    armProbeTimeout(probeId, *timeoutAt);
+  }
+}
+
+void ZtrRttCongestionControl::onRttSample(
+    const uint32_t probeId,
+    const RttSample& sample) {
+  const Time now = simCtx_->now();
+  const bool isUsed = rate_.onRttSample(probeId, sample.rtt, now);
+  if (!isUsed) {
+    return;
+  }
+  ++rttSamples_;
+  probeTimeout_.cancel();
+  applyRate();
 }
 
 void ZtrRttCongestionControl::onSendBlocked() {
@@ -114,7 +165,31 @@ void ZtrRttCongestionControl::onSendBlocked() {
 }
 
 void ZtrRttCongestionControl::cancelTimers() {
+  // The probe timeout stays armed. It fires once at most, so the simulation
+  // still ends, and the probe's echo, normally on its way, cancels it. A socket
+  // that has work again before the bucket refills re-arms the wakeup when it is
+  // held back (onSendBlocked()).
   pacer_.cancelRefresh();
+}
+
+void ZtrRttCongestionControl::applyRate() {
+  const double rate = rate_.rate();
+  minRate_ = std::min(minRate_, rate);
+  pacer_.changeRate(DataRate(
+      static_cast<uint64_t>(rate * static_cast<double>(bandwidth_.getBps()))));
+}
+
+void ZtrRttCongestionControl::armProbeTimeout(
+    const uint32_t probeId,
+    const Time at) {
+  probeTimeout_.cancel();
+  probeTimeout_ = simCtx_->schedule(
+      Duration::between(simCtx_->now(), at),
+      [this, probeId] { onProbeTimeout(probeId); });
+}
+
+void ZtrRttCongestionControl::onProbeTimeout(const uint32_t probeId) {
+  rate_.onProbeTimeout(probeId);
 }
 
 } // namespace packsim

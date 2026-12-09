@@ -9,13 +9,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #include <folly/memory/not_null.h>
 
 #include "packsim/if/gen-cpp2/roce_v2_config_types.h"
 #include "packsim/kernel/data-rate.h"
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
+#include "packsim/kernel/time.h"
 #include "packsim/transport/congestion-control.h"
 #include "packsim/transport/token-bucket-pacer.h"
 #include "packsim/transport/ztr-rtt-rate.h"
@@ -30,7 +33,15 @@ namespace packsim {
  * The socket sends only when the bucket holds a full send turn, so that every
  * turn but the last of a message sends whole packets: the transport polls its
  * sockets whenever a send completes, and would otherwise send whatever tokens
- * have accrued since.
+ * have accrued since. Every send turn that sent data is a TX event, after
+ * which the controller asks for a probe unless one is requested or out. Each
+ * echo is an RTT sample.
+ * A probe that has not left probeTimeoutNs after it was requested, or whose
+ * echo has not arrived probeTimeoutNs after it left, times out, whether or not
+ * the socket still has work. A CNP changes
+ * nothing: under the public defaults the rate follows RTT alone. As a
+ * receiver, the controller answers a packet marked ECN-CE with a CNP, as DCQCN
+ * does.
  *
  * Example usage, as the RoCE transport builds it for each socket:
  *
@@ -116,7 +127,15 @@ class ZtrRttCongestionControl final : public CongestionControl {
 
   size_t adjustQuota(size_t requestedQuota) const override;
 
+  // Take the tokens of the turn's bytes; a turn that sent data is a TX event.
   void onBytesSent(uint32_t dataBytes) override;
+
+  // As a receiver, answer a packet marked ECN-CE with a CNP.
+  void onPacketReceived(bool ecnCe) override;
+
+  std::optional<uint32_t> takeRttProbeRequest() override;
+  void onRttProbeSent(uint32_t probeId, Time sentAt) override;
+  void onRttSample(uint32_t probeId, const RttSample& sample) override;
 
   // Hold the socket back while the bucket holds less than a full send turn.
   bool isSendBlocked() const noexcept override;
@@ -125,7 +144,29 @@ class ZtrRttCongestionControl final : public CongestionControl {
   // refilled, also after cancelTimers() withdrew the wakeup.
   void onSendBlocked() override;
 
+  // Withdraw the bucket's pending wakeup; the bucket still refills, and a
+  // later read counts those tokens. A probe requested or out still times out.
   void cancelTimers() override;
+
+  // r, as a fraction of BW_G.
+  double rate() const noexcept {
+    return rate_.rate();
+  }
+
+  // The lowest r so far.
+  double minRate() const noexcept {
+    return minRate_;
+  }
+
+  // How often each rule has run.
+  const ZtrRttRate::Counters& counters() const noexcept {
+    return rate_.counters();
+  }
+
+  // The RTT samples that updated the rate.
+  uint64_t rttSamples() const noexcept {
+    return rttSamples_;
+  }
 
   // The rate the bucket refills at.
   DataRate pacingRate() const {
@@ -133,11 +174,24 @@ class ZtrRttCongestionControl final : public CongestionControl {
   }
 
  private:
+  // Program the bucket for r * BW_G.
+  void applyRate();
+  // Time out probe `probeId` at `at`, replacing any earlier timeout.
+  void armProbeTimeout(uint32_t probeId, Time at);
+  void onProbeTimeout(uint32_t probeId);
+
   folly::not_null<CongestionControlSocket*> socket_;
   folly::not_null<SimContext*> simCtx_;
   // BW_G.
   DataRate bandwidth_;
+  ZtrRttRate rate_;
   TokenBucketPacer pacer_;
+  // The timeout of the probe requested or out.
+  Scheduler::EventHandle probeTimeout_;
+  // The lowest rate the controller has paced at.
+  double minRate_{1.0};
+  // The RTT samples that updated the rate.
+  uint64_t rttSamples_{0};
 };
 
 } // namespace packsim

@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -77,6 +78,24 @@ class ZtrRttCongestionControlTest : public ::testing::Test {
   // Run every event before `when`.
   void runUntil(const Time when) {
     scheduler_.runUntil(when);
+  }
+
+  // At `when`, ask for a probe and put it on the wire.
+  uint32_t sendProbe(const Time when) {
+    uint32_t probeId = 0;
+    runAt(when, [&] {
+      const auto request = cc_->takeRttProbeRequest();
+      ASSERT_TRUE(request.has_value());
+      probeId = *request;
+      cc_->onRttProbeSent(probeId, simCtx_.now());
+    });
+    return probeId;
+  }
+
+  // At `when`, deliver the echo of `probeId` with a sample of `rtt`.
+  void
+  receiveEcho(const Time when, const uint32_t probeId, const Duration rtt) {
+    runAt(when, [&] { cc_->onRttSample(probeId, RttSample{.rtt = rtt}); });
   }
 
   Scheduler scheduler_;
@@ -236,6 +255,174 @@ TEST_F(
   runUntil(Time::fromUs(3));
 
   EXPECT_EQ(wakeupsBefore + 1, socket_.wakeups);
+}
+
+TEST_F(ZtrRttCongestionControlTest, OnlyOneProbeIsAskedForAtATime) {
+  makeController();
+
+  runAt(Time::fromUs(1), [&] {
+    EXPECT_EQ(std::optional<uint32_t>{1}, cc_->takeRttProbeRequest());
+    EXPECT_EQ(std::nullopt, cc_->takeRttProbeRequest());
+  });
+}
+
+TEST_F(ZtrRttCongestionControlTest, ATurnThatSentNothingIsNoTxEvent) {
+  makeController();
+  sendProbe(Time::fromUs(1));
+
+  // 40 us after the probe left, past the target of 15 us.
+  runAt(Time::fromUs(41), [&] { cc_->onBytesSent(0); });
+  EXPECT_EQ(1.0, cc_->rate());
+
+  // A socket asks for its quota before every send.
+  runAt(Time::fromUs(42), [&] {
+    ASSERT_EQ(4096u, cc_->adjustQuota(4096));
+    cc_->onBytesSent(4096);
+  });
+  EXPECT_DOUBLE_EQ(Defaults::kMaxDec, cc_->rate());
+  EXPECT_EQ(1u, cc_->counters().txDec);
+}
+
+TEST_F(ZtrRttCongestionControlTest, ARequestedProbeThatNeverLeavesTimesOut) {
+  makeController();
+  runAt(Time::fromUs(1), [&] { (void)cc_->takeRttProbeRequest(); });
+
+  runUntil(Time::fromUs(1) + Duration::fromMs(1) + Duration(1));
+
+  EXPECT_EQ(1u, cc_->counters().probeTimeout);
+  runAt(Time::fromMs(2), [&] {
+    EXPECT_EQ(std::optional<uint32_t>{2}, cc_->takeRttProbeRequest());
+  });
+}
+
+TEST_F(
+    ZtrRttCongestionControlTest,
+    AProbeThatLeavesAfterItsRequestTimedOutArmsNoTimeout) {
+  makeController();
+  runAt(Time::fromUs(1), [&] { (void)cc_->takeRttProbeRequest(); });
+  runUntil(Time::fromUs(1) + Duration::fromMs(1) + Duration(1));
+  ASSERT_EQ(1u, cc_->counters().probeTimeout);
+
+  runAt(Time::fromUs(1500), [&] { cc_->onRttProbeSent(1, simCtx_.now()); });
+  runUntil(Time::fromMs(4));
+
+  EXPECT_EQ(1u, cc_->counters().probeTimeout);
+}
+
+TEST_F(ZtrRttCongestionControlTest, AProbeTimesOutOneTimeoutAfterItLeft) {
+  makeController();
+  uint32_t probeId = 0;
+  runAt(Time::fromUs(1), [&] { probeId = *cc_->takeRttProbeRequest(); });
+  runAt(
+      Time::fromUs(500), [&] { cc_->onRttProbeSent(probeId, simCtx_.now()); });
+
+  // Past one timeout from the request, short of one from the departure.
+  runUntil(Time::fromUs(1400));
+  EXPECT_EQ(0u, cc_->counters().probeTimeout);
+
+  runUntil(Time::fromUs(1501));
+  EXPECT_EQ(1u, cc_->counters().probeTimeout);
+}
+
+TEST_F(ZtrRttCongestionControlTest, AnEchoCancelsTheProbeTimeout) {
+  makeController();
+  const uint32_t probeId = sendProbe(Time::fromUs(1));
+  receiveEcho(Time::fromUs(6), probeId, Duration::fromUs(5));
+
+  runUntil(Time::fromMs(5));
+
+  EXPECT_EQ(0u, cc_->counters().probeTimeout);
+  EXPECT_EQ(1u, cc_->rttSamples());
+}
+
+TEST_F(ZtrRttCongestionControlTest, AProbeOutWhenTimersAreCancelledTimesOut) {
+  makeController();
+  sendProbe(Time::fromUs(1));
+  runAt(Time::fromUs(2), [&] { cc_->cancelTimers(); });
+
+  runUntil(Time::fromMs(2));
+
+  EXPECT_EQ(1u, cc_->counters().probeTimeout);
+}
+
+TEST_F(ZtrRttCongestionControlTest, AnEchoArrivingAfterALaterProbeIsIgnored) {
+  makeController();
+  const uint32_t first = sendProbe(Time::fromUs(1));
+  runUntil(Time::fromMs(2));
+  const uint32_t second = sendProbe(Time::fromMs(2));
+
+  receiveEcho(
+      Time::fromMs(2) + Duration::fromUs(5), second, Duration::fromUs(5));
+  receiveEcho(
+      Time::fromMs(2) + Duration::fromUs(6), first, Duration::fromUs(400));
+
+  EXPECT_EQ(1u, cc_->rttSamples());
+  EXPECT_EQ(1.0, cc_->rate());
+}
+
+TEST_F(ZtrRttCongestionControlTest, ASampleReprogramsTheBucketAtTheNewRate) {
+  makeController();
+  const uint32_t probeId = sendProbe(Time::fromUs(1));
+
+  receiveEcho(Time::fromUs(21), probeId, Duration::fromUs(20));
+
+  ASSERT_DOUBLE_EQ(Defaults::kMaxDec, cc_->rate());
+  EXPECT_EQ(
+      DataRate(static_cast<uint64_t>(Defaults::kMaxDec * 800e9)),
+      cc_->pacingRate());
+}
+
+TEST_F(ZtrRttCongestionControlTest, ASendTurnDecreaseReprogramsTheBucket) {
+  makeController();
+  sendProbe(Time::fromUs(1));
+
+  // 41 us after the probe left, past the target of 15 us.
+  runAt(Time::fromUs(42), [&] {
+    ASSERT_EQ(4096u, cc_->adjustQuota(4096));
+    cc_->onBytesSent(4096);
+  });
+
+  ASSERT_DOUBLE_EQ(Defaults::kMaxDec, cc_->rate());
+  EXPECT_EQ(
+      DataRate(static_cast<uint64_t>(Defaults::kMaxDec * 800e9)),
+      cc_->pacingRate());
+  EXPECT_DOUBLE_EQ(Defaults::kMaxDec, cc_->minRate());
+}
+
+TEST_F(ZtrRttCongestionControlTest, FirstCongestionPacesAtItsRateOfTheLine) {
+  makeController();
+  const uint32_t probeId = sendProbe(Time::fromUs(1));
+
+  receiveEcho(Time::fromUs(301), probeId, Duration::fromUs(300));
+
+  EXPECT_EQ(Defaults::kRateOnFirstCongestion, cc_->rate());
+  EXPECT_EQ(DataRate("50Gbps"), cc_->pacingRate());
+  EXPECT_EQ(Defaults::kRateOnFirstCongestion, cc_->minRate());
+}
+
+TEST_F(ZtrRttCongestionControlTest, ACnpLeavesTheRateAsItIs) {
+  makeController();
+
+  cc_->onCongestionSignal();
+
+  EXPECT_EQ(1.0, cc_->rate());
+  EXPECT_EQ(DataRate("800Gbps"), cc_->pacingRate());
+}
+
+TEST_F(ZtrRttCongestionControlTest, AnUnmarkedPacketGetsNoCnp) {
+  makeController();
+
+  cc_->onPacketReceived(/*ecnCe=*/false);
+
+  EXPECT_EQ(0, socket_.cnps);
+}
+
+TEST_F(ZtrRttCongestionControlTest, ACeMarkedPacketIsAnsweredWithACnp) {
+  makeController();
+
+  cc_->onPacketReceived(/*ecnCe=*/true);
+
+  EXPECT_EQ(1, socket_.cnps);
 }
 
 } // namespace packsim
