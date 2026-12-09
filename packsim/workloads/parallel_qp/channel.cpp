@@ -16,6 +16,7 @@
 
 #include <fmt/format.h>
 #include <folly/Conv.h>
+#include <folly/container/MapUtil.h>
 #include <folly/logging/xlog.h>
 
 #include "packsim/if/gen-cpp2/workload_constants.h"
@@ -119,9 +120,7 @@ Channel::TransferPlan Channel::planTransfer(
     const uint32_t toRank,
     const uint32_t sizeBytes) const {
   TransferPlan plan{.numNics = getNumNics(fromRank, toRank), .pieces = {}};
-  std::vector<uint32_t> weightsPct(
-      plan.numNics, kTotalNicWeightPct / plan.numNics);
-  weightsPct.back() += kTotalNicWeightPct % plan.numNics;
+  const auto weightsPct = getNicWeightsPct(fromRank, toRank, plan.numNics);
   const uint64_t stepBytes = uint64_t{plan.numNics} * messageSizeBytes_;
   plan.pieces.reserve((sizeBytes + stepBytes - 1) / stepBytes * plan.numNics);
   uint32_t pieceIdx = 0;
@@ -167,6 +166,26 @@ uint32_t Channel::getNumNics(const uint32_t fromRank, const uint32_t toRank)
             peerNumNics));
   }
   return folly::to<uint32_t>(numNics);
+}
+
+std::vector<uint32_t> Channel::getNicWeightsPct(
+    const uint32_t fromRank,
+    const uint32_t toRank,
+    const uint32_t numNics) const {
+  const auto* const pairWeightsPct = workload_ == nullptr
+      ? nullptr
+      : folly::get_ptr(*workload_->nicWeightsPctMap(), fromRank, toRank);
+  if (pairWeightsPct == nullptr) {
+    std::vector<uint32_t> weightsPct(numNics, kTotalNicWeightPct / numNics);
+    weightsPct.back() += kTotalNicWeightPct % numNics;
+    return weightsPct;
+  }
+  std::vector<uint32_t> weightsPct;
+  weightsPct.reserve(pairWeightsPct->size());
+  for (const int16_t weightPct : *pairWeightsPct) {
+    weightsPct.emplace_back(folly::to<uint32_t>(weightPct));
+  }
+  return weightsPct;
 }
 
 uint32_t Channel::getQpNum(const std::pair<uint32_t, uint32_t>& qpnPair) const {

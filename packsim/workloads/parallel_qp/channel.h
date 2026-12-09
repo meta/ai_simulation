@@ -72,8 +72,8 @@ class Channel {
    * Cut a transfer between two ranks into pieces, as NCCL's net_ib splits its
    * requests over the devices of a merged NIC. Every numNics pieces form a
    * step of numNics * messageSizeBytes_, the last step taking what is left,
-   * and the k-th piece of a step goes on NIC k, each NIC taking an even
-   * share of the step. Piece i takes QP i % numQPsPerChannel_, which
+   * and the k-th piece of a step goes on NIC k, its share being set by
+   * Workload.nicWeightsPctMap. Piece i takes QP i % numQPsPerChannel_, which
    * is on NIC k when numNics divides numQPsPerChannel_. A piece of 0 bytes is
    * left out.
    *
@@ -98,6 +98,21 @@ class Channel {
    *                  numbers of NIC addresses, or none.
    */
   uint32_t getNumNics(uint32_t fromRank, uint32_t toRank) const;
+
+  /**
+   * The share of each NIC in the transfers from one rank to another, in
+   * percent: the rank pair's Workload.nicWeightsPctMap entry, or else an even
+   * split, 100 / numNics per NIC, the last NIC also taking what that leaves of
+   * 100.
+   *
+   * @param fromRank  The rank that sends the data.
+   * @param toRank    The rank that receives it.
+   * @param numNics   The number of NICs of each rank.
+   *
+   * @return          One weight per NIC, by NIC index.
+   */
+  std::vector<uint32_t>
+  getNicWeightsPct(uint32_t fromRank, uint32_t toRank, uint32_t numNics) const;
 
   /**
    * The index in qpList_ of the QP with these local and remote QPNs.

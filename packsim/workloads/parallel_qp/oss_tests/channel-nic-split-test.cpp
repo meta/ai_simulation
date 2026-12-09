@@ -12,6 +12,7 @@
 #include <ostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -21,6 +22,7 @@
 #include "packsim/kernel/device-id.h"
 #include "packsim/transport/transport.h"
 #include "packsim/workloads/parallel_qp/channel.h"
+#include "packsim/workloads/parallel_qp/channel_manager.h"
 #include "packsim/workloads/parallel_qp/params.h"
 
 namespace packsim {
@@ -51,6 +53,9 @@ struct NicSplitCase {
   uint32_t sizeBytes;
   uint32_t numQPsPerChannel;
   uint32_t numNics;
+  // Workload.nicWeightsPctMap entry of rank pair (0, 1), as building the
+  // simulation fills it from nicWeightsPct; none for an even split.
+  std::optional<std::vector<int16_t>> weightsPct;
   // In the order a transfer is cut into them.
   std::vector<ChannelBlock> expected;
 };
@@ -87,6 +92,10 @@ class ChannelNicTest : public ::testing::Test {
     }
   }
 
+  void setNicWeightsPct(const std::vector<int16_t>& weightsPct) {
+    (*workload_.nicWeightsPctMap())[0][1] = weightsPct;
+  }
+
   Channel& makeChannel(const uint32_t numQPsPerChannel) {
     std::vector<workload::thrift::QPNPair> qpList;
     qpList.reserve(numQPsPerChannel);
@@ -110,10 +119,13 @@ class ChannelNicTest : public ::testing::Test {
     return channel_.emplace(params, qpList);
   }
 
-  // Arrange the case's ranks and channel.
+  // Arrange the case's ranks, weights and channel.
   Channel& makeChannelFor(const NicSplitCase& nicSplitCase) {
     setNumNics(/*rank=*/0, nicSplitCase.numNics);
     setNumNics(/*rank=*/1, nicSplitCase.numNics);
+    if (nicSplitCase.weightsPct.has_value()) {
+      setNicWeightsPct(*nicSplitCase.weightsPct);
+    }
     return makeChannel(nicSplitCase.numQPsPerChannel);
   }
 
@@ -239,6 +251,7 @@ INSTANTIATE_TEST_SUITE_P(
             .sizeBytes = 4 * 131072,
             .numQPsPerChannel = 2,
             .numNics = 2,
+            .weightsPct = std::nullopt,
             .expected =
                 {{0, 0, 131072},
                  {1, 1, 131072},
@@ -250,6 +263,7 @@ INSTANTIATE_TEST_SUITE_P(
             .sizeBytes = 2 * 262144 + 100000,
             .numQPsPerChannel = 2,
             .numNics = 2,
+            .weightsPct = std::nullopt,
             .expected =
                 {{0, 0, 131072},
                  {1, 1, 131072},
@@ -264,6 +278,7 @@ INSTANTIATE_TEST_SUITE_P(
             .sizeBytes = 262144 + 100,
             .numQPsPerChannel = 2,
             .numNics = 2,
+            .weightsPct = std::nullopt,
             .expected = {{0, 0, 131072}, {1, 1, 131072}, {0, 0, 100}}},
         // Even weights over 3 NICs are [33, 33, 34]: 33% of the 384 KiB step
         // is 129761.28 B, rounded up to 129792, and NIC 2 takes the rest.
@@ -272,12 +287,67 @@ INSTANTIATE_TEST_SUITE_P(
             .sizeBytes = 3 * 131072,
             .numQPsPerChannel = 3,
             .numNics = 3,
+            .weightsPct = std::nullopt,
             .expected = {{0, 0, 129792}, {1, 1, 129792}, {2, 2, 133632}}},
+        // 42% of a 256 KiB step is 110100.48 B, rounded up to 110208.
+        NicSplitCase{
+            .name = "Weights42To58TwoQpsWithAShortLastStep",
+            .sizeBytes = 2 * 262144 + 100000,
+            .numQPsPerChannel = 2,
+            .numNics = 2,
+            .weightsPct = std::vector<int16_t>{42, 58},
+            .expected =
+                {{0, 0, 110208},
+                 {1, 1, 151936},
+                 {0, 0, 110208},
+                 {1, 1, 151936},
+                 {0, 0, 42112},
+                 {1, 1, 57888}}},
+        NicSplitCase{
+            .name = "Weights33To67FourQpsWithAShortLastStep",
+            .sizeBytes = 3 * 262144 + 50000,
+            .numQPsPerChannel = 4,
+            .numNics = 2,
+            .weightsPct = std::vector<int16_t>{33, 67},
+            .expected =
+                {{0, 0, 86528},
+                 {1, 1, 175616},
+                 {0, 2, 86528},
+                 {1, 3, 175616},
+                 {0, 0, 86528},
+                 {1, 1, 175616},
+                 {0, 2, 16512},
+                 {1, 3, 33488}}},
+        NicSplitCase{
+            .name = "Weights42To58EightQps",
+            .sizeBytes = 4 * 262144,
+            .numQPsPerChannel = 8,
+            .numNics = 2,
+            .weightsPct = std::vector<int16_t>{42, 58},
+            .expected =
+                {{0, 0, 110208},
+                 {1, 1, 151936},
+                 {0, 2, 110208},
+                 {1, 3, 151936},
+                 {0, 4, 110208},
+                 {1, 5, 151936},
+                 {0, 6, 110208},
+                 {1, 7, 151936}}},
+        // NIC 0's share of the 100 B last step rounds up past the whole step,
+        // so NIC 1 gets nothing and sends nothing.
+        NicSplitCase{
+            .name = "TinyLastStepLeavesNicOneNothing",
+            .sizeBytes = 262144 + 100,
+            .numQPsPerChannel = 2,
+            .numNics = 2,
+            .weightsPct = std::vector<int16_t>{42, 58},
+            .expected = {{0, 0, 110208}, {1, 1, 151936}, {0, 0, 100}}},
         NicSplitCase{
             .name = "OneNicKeepsMessagesOfChannelMessageSize",
             .sizeBytes = 2 * 131072 + 65536,
             .numQPsPerChannel = 2,
             .numNics = 1,
+            .weightsPct = std::nullopt,
             .expected = {{0, 0, 131072}, {0, 1, 131072}, {0, 0, 65536}}}),
     [](const ::testing::TestParamInfo<NicSplitCase>& info) {
       return info.param.name;
@@ -390,6 +460,102 @@ TEST_F(ChannelNicTest, RanksWithoutNicAddressesAreRejected) {
       ThrowsMessage<std::invalid_argument>(HasSubstr(
           "Workload 0: rank 0 has 0 NIC addresses in rankToIdList and rank 1 "
           "has 0, but a channel needs at least one")));
+}
+
+// Weights are per rank pair: rank 0's weights toward rank 2 leave its
+// transfers to rank 1 split evenly.
+TEST_F(ChannelNicTest, ARankPairWithoutWeightsSplitsEvenly) {
+  // Arrange
+  setNumNics(/*rank=*/0, /*numNics=*/2);
+  setNumNics(/*rank=*/1, /*numNics=*/2);
+  (*workload_.nicWeightsPctMap())[0][2] = {30, 70};
+  Channel& channel = makeChannel(/*numQPsPerChannel=*/2);
+
+  // Act
+  sendAndAckAll(channel, /*sizeBytes=*/4 * kMessageSizeBytes);
+
+  // Assert
+  const std::map<uint32_t, std::vector<ChannelBlock>> expected{
+      {0, {{0, 0, 131072}, {0, 0, 131072}}},
+      {1, {{1, 1, 131072}, {1, 1, 131072}}}};
+  EXPECT_EQ(getSentByQp(), expected);
+}
+
+// ChannelManager gives each of its numChannels channels an equal share of a
+// message, the last channel the remainder, and each channel cuts its share
+// over the NICs on its own: QP q of every channel uses NIC q % M. The expected
+// blocks come from the same reference model, applied to each share.
+class ChannelManagerNicTest : public ChannelNicTest {
+ protected:
+  static constexpr uint32_t kNumChannels = 2;
+  static constexpr uint32_t kNumQPsPerChannel = 2;
+
+  // Give rank pair (0, 1) the QPs of all kNumChannels channels.
+  void addChannelQps() {
+    for (uint32_t qpNum = 0; qpNum < kNumChannels * kNumQPsPerChannel;
+         ++qpNum) {
+      auto& qpnPair = qpPairMap_[0][1].emplace_back();
+      qpnPair.local() = kFirstLocalQPN + qpNum;
+      qpnPair.remote() = kFirstRemoteQPN + qpNum;
+    }
+  }
+};
+
+TEST_F(ChannelManagerNicTest, EachChannelCutsItsShareOverTheNics) {
+  // Arrange: rank 0 sends rank 1 over 2 channels of 2 QPs, 2 NICs per rank.
+  setNumNics(/*rank=*/0, /*numNics=*/2);
+  setNumNics(/*rank=*/1, /*numNics=*/2);
+  setNicWeightsPct({42, 58});
+  addChannelQps();
+  // Blocks by (channel, QP of the channel), copied when sent: the manager
+  // frees each block once it is acknowledged, after rewriting the size of a
+  // message's last one.
+  std::map<std::pair<uint32_t, uint32_t>, std::vector<ChannelBlock>> sent;
+  std::vector<Message*> toAck;
+  smcb_ = [&](Message* msg) {
+    const uint32_t qpNum =
+        msg->localQPN - kFirstLocalQPN - msg->channelID * kNumQPsPerChannel;
+    sent[{msg->channelID, qpNum}].emplace_back(
+        msg->endpointId, qpNum, msg->sizeBytes);
+    toAck.emplace_back(msg);
+  };
+  ChannelManager manager(
+      ChannelParams{
+          .smcb = smcb_,
+          .rmcb = rmcb_,
+          .numChannels = kNumChannels,
+          .numQPsPerChannel = kNumQPsPerChannel,
+          .messageSizeBytes = kMessageSizeBytes,
+          .workloadId = 0,
+          .workload = &workload_,
+          .rankToIdList = rankToIdList_,
+          .qpPairMap = qpPairMap_,
+          .rank = 0});
+  manager.setOnRequestAckedCallback([](Message*) {});
+  manager.setOnRequestReceivedCallback([](Message*) {});
+
+  // Act: shares of 362144 and 362145 B, each a 256 KiB step and a short one.
+  manager.send(
+      /*fromRank=*/0,
+      /*toRank=*/1,
+      /*sizeBytes=*/2 * (262144 + 100000) + 1,
+      /*chunkId=*/0,
+      /*sendDelayNs=*/0,
+      /*writeImm=*/false,
+      /*write=*/false,
+      /*writeImmData=*/0);
+  for (size_t i = 0; i < toAck.size(); ++i) {
+    manager.requestAcked(toAck[i]);
+  }
+
+  // Assert
+  const std::map<std::pair<uint32_t, uint32_t>, std::vector<ChannelBlock>>
+      expected{
+          {{0, 0}, {{0, 0, 110208}, {0, 0, 42112}}},
+          {{0, 1}, {{1, 1, 151936}, {1, 1, 57888}}},
+          {{1, 0}, {{0, 0, 110208}, {0, 0, 42112}}},
+          {{1, 1}, {{1, 1, 151936}, {1, 1, 57889}}}};
+  EXPECT_EQ(sent, expected);
 }
 
 } // namespace packsim
