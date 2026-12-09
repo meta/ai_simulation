@@ -20,6 +20,7 @@
 #include "packsim/packet/llr-ctlos-types.h"
 #include "packsim/packet/ping.h"
 #include "packsim/packet/ptr/PacketPtr.h"
+#include "packsim/packet/roce-rtt-probe.h"
 #include "packsim/packet/roce.h"
 #include "packsim/packet/type_mapper.h"
 
@@ -362,6 +363,7 @@ void expectAgreesForEveryMappedBase() {
   expectAgreesWithDynamicCast<UdpPacket, Concrete>();
   expectAgreesWithDynamicCast<RocePacket, Concrete>();
   expectAgreesWithDynamicCast<RoceWritePacket, Concrete>();
+  expectAgreesWithDynamicCast<RoceRttProbePacket, Concrete>();
   expectAgreesWithDynamicCast<PingPacket, Concrete>();
 }
 
@@ -376,6 +378,7 @@ TEST(PacketTest, MatcherAgreesWithDynamicCast) {
   expectAgreesForEveryMappedBase<UdpPacket>();
   expectAgreesForEveryMappedBase<RocePacket>();
   expectAgreesForEveryMappedBase<RoceWritePacket>();
+  expectAgreesForEveryMappedBase<RoceRttProbePacket>();
   expectAgreesForEveryMappedBase<PingPacket>();
 }
 
@@ -384,6 +387,12 @@ TEST(PacketTest, MatcherAgreesWithDynamicCast) {
 TEST(PacketTest, RoceWritePacketsAreAddressedByPortLikeRocePackets) {
   EXPECT_TRUE(usesPortLevelAddressing(PacketType::ROCE));
   EXPECT_TRUE(usesPortLevelAddressing(PacketType::ROCE_WRITE));
+}
+
+// An RTT probe has to take the path of its queue pair's data, so it is
+// addressed as they are.
+TEST(PacketTest, RoceRttProbePacketsAreAddressedByPortLikeRocePackets) {
+  EXPECT_TRUE(usesPortLevelAddressing(PacketType::ROCE_RTT_PROBE));
 }
 
 TEST(PacketTest, CfUpdateFrameResetClearsThePayload) {

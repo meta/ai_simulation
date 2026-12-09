@@ -11,6 +11,7 @@
 
 #include "packsim/packet/base.h"
 #include "packsim/packet/ping.h"
+#include "packsim/packet/roce-rtt-probe.h"
 #include "packsim/packet/roce.h"
 
 namespace packsim {
@@ -165,6 +166,15 @@ struct PacketEnumMapper<RoceWritePacket> {
 };
 
 template <>
+struct PacketTypeMapper<PacketType::ROCE_RTT_PROBE> {
+  using type = RoceRttProbePacket;
+};
+template <>
+struct PacketEnumMapper<RoceRttProbePacket> {
+  static constexpr PacketType value = PacketType::ROCE_RTT_PROBE;
+};
+
+template <>
 struct PacketTypeMapper<PacketType::PING> {
   using type = PingPacket;
 };
@@ -261,11 +271,13 @@ struct PacketTypeMatcher<UdpPacket> {
   }
 };
 
-// `RoceWritePacket` is the one type derived from `RocePacket`.
+// `RoceWritePacket` and `RoceRttProbePacket` are the types derived from
+// `RocePacket`.
 template <>
 struct PacketTypeMatcher<RocePacket> {
   static constexpr bool matches(PacketType t) noexcept {
-    return t == PacketType::ROCE || t == PacketType::ROCE_WRITE;
+    return t == PacketType::ROCE || t == PacketType::ROCE_WRITE ||
+        t == PacketType::ROCE_RTT_PROBE;
   }
 };
 

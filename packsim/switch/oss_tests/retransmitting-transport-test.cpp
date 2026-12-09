@@ -32,6 +32,7 @@ TEST(IsAlwaysRetransmittingType, TypesWithoutUnconditionalRetransmitExcluded) {
       PacketType::UDP,
       PacketType::ROCE,
       PacketType::ROCE_WRITE,
+      PacketType::ROCE_RTT_PROBE,
       PacketType::PING,
       PacketType::ETHERNET_CC,
       PacketType::CTLOS,

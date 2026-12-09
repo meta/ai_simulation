@@ -13,7 +13,9 @@
 #include <gtest/gtest.h>
 
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/time.h"
 #include "packsim/packet/base.h"
+#include "packsim/packet/roce-rtt-probe.h"
 #include "packsim/packet/roce.h"
 
 namespace packsim {
@@ -157,6 +159,41 @@ TEST(RoceWritePacketReset, KeepsTheSizeOfAResetRocePacket) {
   writePkt.reset();
 
   EXPECT_EQ(writePkt.getSize(), rocePkt.getSize());
+}
+
+TEST(RoceRttProbePacketReset, RestoresTheProbeAndTheRoceFields) {
+  RoceRttProbePacket pkt;
+  pkt.psn = 5;
+  pkt.isEcho = true;
+  pkt.probeId = 7;
+  pkt.probeSentAt = Time::fromNs(1);
+  pkt.probeArrivedAt = Time::fromNs(2);
+  pkt.echoSentAt = Time::fromNs(3);
+  pkt.probeNicPort = 1;
+  pkt.echoNicPort = 2;
+
+  pkt.reset();
+
+  EXPECT_EQ(pkt.psn, 0u);
+  EXPECT_FALSE(pkt.isEcho);
+  EXPECT_EQ(pkt.probeId, 0u);
+  EXPECT_EQ(pkt.probeSentAt, Time());
+  EXPECT_EQ(pkt.probeArrivedAt, Time());
+  EXPECT_EQ(pkt.echoSentAt, Time());
+  EXPECT_FALSE(pkt.probeNicPort.has_value());
+  EXPECT_FALSE(pkt.echoNicPort.has_value());
+  EXPECT_EQ(pkt.pktType, PacketType::ROCE_RTT_PROBE);
+}
+
+// The stamps are simulator state, not header bytes, so a probe takes as long on
+// the wire as any other RoCE packet of its payload.
+TEST(RoceRttProbePacket, IsAsLargeOnTheWireAsARocePacket) {
+  RocePacket rocePkt;
+  RoceRttProbePacket probePkt;
+  rocePkt.payloadSize = 4;
+  probePkt.payloadSize = 4;
+
+  EXPECT_EQ(probePkt.getSize(), rocePkt.getSize());
 }
 
 } // namespace packsim
