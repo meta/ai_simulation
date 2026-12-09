@@ -196,4 +196,46 @@ TEST_F(ZtrRttCongestionControlTest, ALargerBucketLetsTheSocketSendAtAFullTurn) {
   EXPECT_EQ(1, socket_.wakeups);
 }
 
+TEST_F(
+    ZtrRttCongestionControlTest,
+    ASocketHeldBackAfterItsQueuePairDrainedIsWokenOnceItsTurnRefills) {
+  makeController();
+  // A turn at 1 us empties the bucket, which holds a turn again 672 ns later.
+  runAt(Time::fromUs(1), [&] {
+    ASSERT_EQ(65536u, cc_->adjustQuota(65536));
+    cc_->onBytesSent(65536);
+  });
+  const int wakeupsBefore = socket_.wakeups;
+  // The queue pair drains, then has work again before the bucket refills.
+  runAt(Time::fromNs(1100), [&] { cc_->cancelTimers(); });
+  runAt(Time::fromNs(1200), [&] {
+    ASSERT_TRUE(cc_->isSendBlocked());
+    cc_->onSendBlocked();
+  });
+
+  runUntil(Time::fromUs(3));
+
+  EXPECT_EQ(wakeupsBefore + 1, socket_.wakeups);
+}
+
+TEST_F(
+    ZtrRttCongestionControlTest,
+    HoldingBackASocketWhileItsWakeupIsPendingAddsNone) {
+  makeController();
+  runAt(Time::fromUs(1), [&] {
+    ASSERT_EQ(65536u, cc_->adjustQuota(65536));
+    cc_->onBytesSent(65536);
+  });
+  const int wakeupsBefore = socket_.wakeups;
+  runAt(Time::fromNs(1200), [&] {
+    ASSERT_TRUE(cc_->isSendBlocked());
+    cc_->onSendBlocked();
+    cc_->onSendBlocked();
+  });
+
+  runUntil(Time::fromUs(3));
+
+  EXPECT_EQ(wakeupsBefore + 1, socket_.wakeups);
+}
+
 } // namespace packsim

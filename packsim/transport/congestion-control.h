@@ -162,6 +162,12 @@ class CongestionControl {
     return false;
   }
 
+  /**
+   * Called each time isSendBlocked() holds back a socket that has work, so
+   * that the strategy can make sure it will wake the socket. Default: nothing.
+   */
+  virtual void onSendBlocked() {}
+
   /** Cancel recurring timers so the sim can quiesce. Default: none. */
   virtual void cancelTimers() {}
 

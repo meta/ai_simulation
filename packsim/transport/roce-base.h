@@ -181,6 +181,9 @@ class RoceSocketBase : public Socket,
   getCongestionControl() const noexcept {
     return congestionControl_.get();
   }
+  CongestionControl* FOLLY_NULLABLE getCongestionControl() noexcept {
+    return congestionControl_.get();
+  }
 
   // Helpers exposed for ErrorRecovery strategies to call back into the
   // socket. The strategy owns timer scheduling; the socket only handles

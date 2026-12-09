@@ -121,6 +121,12 @@ class ZtrRttCongestionControl final : public CongestionControl {
   // Hold the socket back while the bucket holds less than a full send turn.
   bool isSendBlocked() const noexcept override;
 
+  // Make sure the bucket wakes the socket it holds back once a full turn has
+  // refilled, also after cancelTimers() withdrew the wakeup.
+  void onSendBlocked() override;
+
+  void cancelTimers() override;
+
   // The rate the bucket refills at.
   DataRate pacingRate() const {
     return pacer_.rate();

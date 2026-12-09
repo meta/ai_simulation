@@ -8,17 +8,30 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
+#include <tuple>
 #include <vector>
 
+#include <folly/ConstexprMath.h>
+#include <folly/container/HeterogeneousAccess.h>
+#include <folly/lang/Hint.h>
 #include <gtest/gtest.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 
 #include "packsim/if/gen-cpp2/config_types.h"
+#include "packsim/if/gen-cpp2/nic_config_types.h"
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/scheduler.h"
+#include "packsim/kernel/sim-context.h"
+#include "packsim/kernel/trace.h"
+#include "packsim/packet/base.h"
 #include "packsim/packet/pfc.h"
+#include "packsim/packet/ptr/PacketPtr.h"
 #include "packsim/packet/roce.h"
 #include "packsim/transport/congestion-control.h"
 #include "packsim/transport/roce-base.h"
+#include "packsim/transport/transport.h"
 
 namespace packsim {
 namespace {
@@ -58,14 +71,22 @@ class StubCongestionControl final : public CongestionControl {
   bool isSendBlocked() const noexcept override {
     return sendBlocked_;
   }
+  void onSendBlocked() override {
+    ++sendBlockedCalls_;
+  }
   uint32_t bytesSent() const noexcept {
     return bytesSent_;
+  }
+  // How often the transport reported a blocked socket that has work.
+  int sendBlockedCalls() const noexcept {
+    return sendBlockedCalls_;
   }
 
  private:
   CongestionControlSocket& socket_;
   bool sendBlocked_{false};
   uint32_t bytesSent_{0};
+  int sendBlockedCalls_{0};
 };
 
 class CongestionControlSocketTest : public ::testing::Test {
@@ -236,6 +257,28 @@ TEST_F(CongestionControlSocketTest, SendBlockedStrategySkipsSend) {
   // with queued work; nothing is sent.
   EXPECT_FALSE(transport_->trySendOnSocket(socket.get()));
   EXPECT_TRUE(sentPackets_.empty());
+}
+
+TEST_F(
+    CongestionControlSocketTest,
+    ABlockedSocketWithWorkIsReportedToItsStrategy) {
+  auto socket = makeSocketWithStub(/*sendBlocked=*/true);
+  Message msg{.sizeBytes = 128, .srcIdx = srcId_, .dstIdx = dstId_};
+  socket->send(&msg);
+
+  EXPECT_FALSE(transport_->trySendOnSocket(socket.get()));
+
+  EXPECT_EQ(1, stubPtr_->sendBlockedCalls());
+}
+
+TEST_F(
+    CongestionControlSocketTest,
+    ABlockedSocketWithoutWorkIsNotReportedToItsStrategy) {
+  auto socket = makeSocketWithStub(/*sendBlocked=*/true);
+
+  EXPECT_FALSE(transport_->trySendOnSocket(socket.get()));
+
+  EXPECT_EQ(0, stubPtr_->sendBlockedCalls());
 }
 
 TEST_F(CongestionControlSocketTest, UnblockedStrategyAllowsSend) {

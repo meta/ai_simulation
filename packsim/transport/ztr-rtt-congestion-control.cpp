@@ -109,4 +109,12 @@ bool ZtrRttCongestionControl::isSendBlocked() const noexcept {
   return !pacer_.hasWakeupBytes();
 }
 
+void ZtrRttCongestionControl::onSendBlocked() {
+  pacer_.armWakeup();
+}
+
+void ZtrRttCongestionControl::cancelTimers() {
+  pacer_.cancelRefresh();
+}
+
 } // namespace packsim

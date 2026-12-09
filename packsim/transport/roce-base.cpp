@@ -1471,10 +1471,14 @@ bool RoceTransportBase::trySendOnSocket(RoceSocketBase* socket) {
   }
 
   // Skip sockets a congestion-control strategy is holding back (e.g. a
-  // window/back-off scheme). DCQCN leaves this at the default and throttles via
+  // window/back-off scheme), and tell it about one that has work, so that it
+  // wakes the socket later. DCQCN leaves this at the default and throttles via
   // adjustQuota() instead.
-  const auto* cc = socket->getCongestionControl();
+  auto* cc = socket->getCongestionControl();
   if (cc && cc->isSendBlocked()) {
+    if (socket->hasWork()) {
+      cc->onSendBlocked();
+    }
     return false;
   }
 
