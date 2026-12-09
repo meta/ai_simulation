@@ -7,12 +7,19 @@
 
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <folly/logging/LogCategory.h>
+#include <folly/logging/LogHandler.h>
+#include <folly/logging/LogHandlerConfig.h>
+#include <folly/logging/LogLevel.h>
+#include <folly/logging/LogMessage.h>
+#include <folly/logging/LoggerDB.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <thrift/lib/cpp2/protocol/Serializer.h>
@@ -24,6 +31,7 @@
 #include "packsim/util/oss_tests/sim-fix-test-fixture.h"
 #include "packsim/util/sim-fix.h"
 
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::ThrowsMessage;
@@ -83,6 +91,36 @@ packsim::workload::thrift::Workload& getOnlyWorkload(
     packsim::thrift::Simulation& simCfg) {
   return simCfg.newWorkloadSchedule()->workloads()->at(0);
 }
+
+/**
+ * Collects the text of every WARN message logged to the category it is
+ * attached to.
+ */
+class WarningCollector : public folly::LogHandler {
+ public:
+  void handleMessage(
+      const folly::LogMessage& message,
+      const folly::LogCategory* /* handlerCategory */) override {
+    if (message.getLevel() == folly::LogLevel::WARN) {
+      warnings_.emplace_back(message.getMessage());
+    }
+  }
+
+  void flush() override {}
+
+  folly::LogHandlerConfig getConfig() const override {
+    return folly::LogHandlerConfig("warning-collector");
+  }
+
+  // The text of each WARN message, oldest first.
+  const std::vector<std::string>& getWarnings() const noexcept {
+    return warnings_;
+  }
+
+ private:
+  // The text of each WARN message this handler received, oldest first.
+  std::vector<std::string> warnings_;
+};
 
 } // namespace
 
@@ -499,6 +537,149 @@ TEST(FixWorkloadsNicWeightsPct, RejectsWeightsOfARankOutsideARailSplit) {
       ThrowsMessage<std::invalid_argument>(HasSubstr(
           "Workload ag: nicWeightsPct has rank pair (0, 5), but rank 5 is not "
           "a rank of the workload")));
+}
+
+// ---------------------------------------------------------------------------
+// fixupSimCfg: the warning about a multi-NIC workload that uses NIC 0 alone
+// ---------------------------------------------------------------------------
+
+/**
+ * Attaches a WarningCollector to the root log category for one test.
+ */
+class FixupSimCfgNicZeroWarningTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    savedHandlers_ = getRootCategory().getHandlers();
+    getRootCategory().addHandler(collector_);
+  }
+
+  void TearDown() override {
+    getRootCategory().replaceHandlers(savedHandlers_);
+  }
+
+  /**
+   * The warnings fixupSimCfg logged about using NIC 0 alone.
+   *
+   * @return  The text of each such warning, oldest first.
+   */
+  std::vector<std::string> getNicZeroWarnings() const {
+    std::vector<std::string> nicZeroWarnings;
+    for (const auto& warning : collector_->getWarnings()) {
+      if (warning.find("sends on NIC 0 alone") != std::string::npos) {
+        nicZeroWarnings.emplace_back(warning);
+      }
+    }
+    return nicZeroWarnings;
+  }
+
+ private:
+  // The root log category, whose handlers see every warning.
+  static folly::LogCategory& getRootCategory() {
+    return *folly::LoggerDB::get().getCategory("");
+  }
+
+  // Collects the warnings of the test.
+  std::shared_ptr<WarningCollector> collector_{
+      std::make_shared<WarningCollector>()};
+  // The root category's handlers before the test, put back after it.
+  std::vector<std::shared_ptr<folly::LogHandler>> savedHandlers_;
+};
+
+TEST_F(FixupSimCfgNicZeroWarningTest, WarnsOfAMultiNicWorkloadOnNicZeroAlone) {
+  auto simCfg =
+      makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/std::nullopt);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(
+      getNicZeroWarnings(),
+      ElementsAre(
+          "Workload a2a: its ranks have up to 2 NIC addresses in "
+          "rankToIdList, but it sends on NIC 0 alone: all its queue pairs are "
+          "on NIC pair (0, 0) and it has no channelSettings"));
+}
+
+TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfAChannelWorkload) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getNicZeroWarnings(), IsEmpty());
+}
+
+TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfQpsOnAnotherNicPair) {
+  auto simCfg =
+      makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/std::nullopt);
+  auto& qpTemplates = *getOnlyWorkload(simCfg).qpTemplates();
+  for (const uint32_t nicIdx : {0U, 1U}) {
+    qpTemplates.emplace_back(
+        SimFixTestFixture::createQpTemplate(0, 1, nicIdx, nicIdx, {0}, {0}));
+    qpTemplates.emplace_back(
+        SimFixTestFixture::createQpTemplate(1, 0, nicIdx, nicIdx, {0}, {0}));
+  }
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getNicZeroWarnings(), IsEmpty());
+}
+
+// A RING over all NICs takes its NIC paths from nicQpnPairMap, which has only
+// NIC pair (0, 0) here, so each rail sends on NIC 0 alone.
+TEST_F(FixupSimCfgNicZeroWarningTest, WarnsOfARingOverAllNicsOnNicZeroAlone) {
+  auto simCfg = SimFixTestFixture::makeTwoRailAllGatherSimCfg({});
+  auto& wkld = getOnlyWorkload(simCfg);
+  wkld.config()->allGather()->nicSelectionMode() =
+      packsim::workload::thrift::RingNicSelectionMode::ALL_AVAILABLE_NICS;
+  setNumNics(wkld, /*numNics=*/2);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(
+      getNicZeroWarnings(),
+      ElementsAre(
+          HasSubstr("Workload ag-rail0: "), HasSubstr("Workload ag-rail1: ")));
+}
+
+TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfAOneNicWorkload) {
+  auto simCfg =
+      makeAllToAllSimCfg(/*numNics=*/1, /*numQPsPerChannel=*/std::nullopt);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getNicZeroWarnings(), IsEmpty());
+}
+
+TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfAWorkloadWithoutQueuePairs) {
+  auto simCfg =
+      makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/std::nullopt);
+  auto& wkld = getOnlyWorkload(simCfg);
+  wkld.numEndpoints() = 1;
+  wkld.rankToId()->erase(1);
+  wkld.rankToIdList()->erase(1);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getNicZeroWarnings(), IsEmpty());
+}
+
+// A workload that sets rankToNvDomain is not checked: here an AllToAll whose
+// two ranks share an NV domain, so they send nothing to each other over the
+// network.
+TEST_F(FixupSimCfgNicZeroWarningTest, DoesNotWarnOfAWorkloadWithinOneNvDomain) {
+  auto simCfg =
+      makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/std::nullopt);
+  getOnlyWorkload(simCfg).rankToNvDomain() = {{0, 0}, {1, 0}};
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getNicZeroWarnings(), IsEmpty());
 }
 
 } // namespace packsim

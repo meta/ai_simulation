@@ -1011,6 +1011,57 @@ void fixChannelNics(std::vector<Workload>& workloads) {
   }
 }
 
+/**
+ * Whether `w` has a queue pair on a NIC pair other than (0, 0).
+ *
+ * @param w  The workload, after buildNicQPNMap.
+ *
+ * @return   True if a rank pair has a queue pair on a NIC pair other than
+ *           (0, 0) in nicQpnPairMap.
+ */
+bool hasQpsOffFirstNics(const Workload& w) {
+  for (const auto& [rankPair, qpnsByNicPair] : *w.nicQpnPairMap()) {
+    for (const auto& [nicPair, qpnPairs] : qpnsByNicPair) {
+      if (*nicPair.srcNicIdx() != 0 || *nicPair.dstNicIdx() != 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Warn about each workload whose ranks have several NIC addresses in
+ * rankToIdList but that sends on NIC 0 alone: it has queue pairs, all of them
+ * on NIC pair (0, 0) in nicQpnPairMap, and no channelSettings. A RING
+ * collective with nicSelectionMode ALL_AVAILABLE_NICS is no exception: it
+ * takes its NIC paths from nicQpnPairMap too. Such a workload may mean to use
+ * NIC 0 alone, so it is not rejected. A workload that sets rankToNvDomain is
+ * not checked.
+ *
+ * @param workloads  The workloads, after buildNicQPNMap and fixRankToIdList.
+ */
+void warnOfWorkloadsOnFirstNicAlone(const std::vector<Workload>& workloads) {
+  for (const auto& w : workloads) {
+    size_t maxNumNics = 0;
+    for (const auto& [rank, nicIds] : *w.rankToIdList()) {
+      maxNumNics = std::max(maxNumNics, nicIds.size());
+    }
+    if (maxNumNics < 2 || w.nicQpnPairMap()->empty() ||
+        w.channelSettings().has_value() || w.rankToNvDomain().has_value() ||
+        hasQpsOffFirstNics(w)) {
+      continue;
+    }
+    XLOGF(
+        WARN,
+        "Workload {}: its ranks have up to {} NIC addresses in rankToIdList, "
+        "but it sends on NIC 0 alone: all its queue pairs are on NIC pair "
+        "(0, 0) and it has no channelSettings",
+        *w.name(),
+        maxNumNics);
+  }
+}
+
 } // namespace
 
 // Separate function to fix a single workload function so we can call it
@@ -1274,6 +1325,7 @@ void fixupSimCfg(packsim::thrift::Simulation& simCfg, Random& random) {
   validateNotifyQpsAreSeparate(*simCfg.newWorkloadSchedule()->workloads());
   fixRankToIdList(simCfg);
   fixChannelNics(*simCfg.newWorkloadSchedule()->workloads());
+  warnOfWorkloadsOnFirstNicAlone(*simCfg.newWorkloadSchedule()->workloads());
   // @oss-disable
       // @oss-disable
   // @oss-disable
