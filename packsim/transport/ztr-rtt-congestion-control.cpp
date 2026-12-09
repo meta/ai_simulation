@@ -9,8 +9,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
+#include <stdexcept>
+#include <string>
 
+#include <fmt/format.h>
 #include <folly/memory/not_null.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 
@@ -33,9 +37,80 @@ constexpr uint64_t kFxp16OneRaw = 1 << 16;
 constexpr uint64_t kFxp20OneRaw = 1 << 20;
 constexpr double kFxp16One = kFxp16OneRaw;
 constexpr double kFxp20One = kFxp20OneRaw;
+// The most bytes AI and HAI may add per 100 Gbps of BW_G (public range).
+constexpr uint64_t kMaxBytesPer100Gbps = 5000;
+// MAX_DELAY's public range ends at 2^20 ns.
+constexpr uint64_t kMaxDelayRangeEndNs = 1 << 20;
 constexpr uint64_t kBpsPerGbps = 1'000'000'000;
 constexpr double kBitsPerByte = 8;
 constexpr double kFsPerSecond = 1e15;
+// BW_G, in Gbps, when the config sets it rather than taking the line rate.
+constexpr uint64_t kMinBandwidthGbps = 100;
+constexpr uint64_t kMaxBandwidthGbps = 800;
+constexpr uint64_t kUint32Max = std::numeric_limits<uint32_t>::max();
+
+void checkRange(
+    const std::string& field,
+    const uint64_t value,
+    const uint64_t lo,
+    const uint64_t hi) {
+  if (value < lo || value > hi) {
+    throw std::invalid_argument(
+        fmt::format(
+            "ZtrRttCcConfig.{} is {}, outside [{}, {}]", field, value, lo, hi));
+  }
+}
+
+// Validate `options` before the controller builds anything from them.
+const ZtrRttCongestionControl::Options& validateOptions(
+    const ZtrRttCongestionControl::Options& options) {
+  ZtrRttCongestionControl::validateConfig(
+      options.cfg, options.nicSpeed, options.encapBytes);
+  return options;
+}
+
+// The socket sends only once the bucket holds a full send turn, so a bucket
+// that cannot hold one would never let it send.
+void checkBucket(
+    const packsim::thrift::ZtrRttCcConfig& cfg,
+    const uint32_t encapBytes) {
+  const uint32_t fullTurnTokens =
+      ZtrRttCongestionControl::fullTurnTokens(encapBytes);
+  if (*cfg.rateLimiterBucketSizeBytes() < fullTurnTokens) {
+    throw std::invalid_argument(
+        fmt::format(
+            "ZtrRttCcConfig.rateLimiterBucketSizeBytes is {}, below the {} bytes "
+            "of a full send turn with its headers: a socket sends only once the "
+            "bucket holds a full turn",
+            *cfg.rateLimiterBucketSizeBytes(),
+            fullTurnTokens));
+  }
+}
+
+// BW_G within the public range, whether set or taken from the line rate.
+void checkBandwidth(
+    const packsim::thrift::ZtrRttCcConfig& cfg,
+    const DataRate& nicSpeed) {
+  const uint64_t nicBps = nicSpeed.getBps();
+  if (*cfg.bandwidthGbps() != 0) {
+    checkRange(
+        "bandwidthGbps",
+        *cfg.bandwidthGbps(),
+        kMinBandwidthGbps,
+        std::min(kMaxBandwidthGbps, nicBps / kBpsPerGbps));
+    return;
+  }
+  if (nicBps < kMinBandwidthGbps * kBpsPerGbps ||
+      nicBps > kMaxBandwidthGbps * kBpsPerGbps) {
+    throw std::invalid_argument(
+        fmt::format(
+            "ZtrRttCcConfig.bandwidthGbps is 0, so BW_G is the NIC speed, {:g} "
+            "Gbps, outside [{}, {}]: set bandwidthGbps",
+            static_cast<double>(nicBps) / kBpsPerGbps,
+            kMinBandwidthGbps,
+            kMaxBandwidthGbps));
+  }
+}
 
 } // namespace
 
@@ -45,7 +120,8 @@ ZtrRttCongestionControl::ZtrRttCongestionControl(
     const Options& options)
     : socket_(&socket),
       simCtx_(&simCtx),
-      bandwidth_(resolveBandwidth(options.cfg, options.nicSpeed)),
+      bandwidth_(
+          resolveBandwidth(validateOptions(options).cfg, options.nicSpeed)),
       rate_(decodeParams(options.cfg, bandwidth_)),
       pacer_(
           simCtx,
@@ -64,6 +140,40 @@ ZtrRttCongestionControl::ZtrRttCongestionControl(
 ZtrRttCongestionControl::~ZtrRttCongestionControl() {
   probeTimeout_.cancel();
   pacer_.cancelRefresh();
+}
+
+void ZtrRttCongestionControl::validateConfig(
+    const packsim::thrift::ZtrRttCcConfig& cfg,
+    const DataRate& nicSpeed,
+    const uint32_t encapBytes) {
+  // The ranges of the public parameter definitions.
+  checkRange("alphaFxp16", *cfg.alphaFxp16(), 0, kFxp16OneRaw);
+  checkRange("maxDecFxp16", *cfg.maxDecFxp16(), 1, kFxp16OneRaw);
+  checkRange("maxIncFxp16", *cfg.maxIncFxp16(), kFxp16OneRaw, kFxp20OneRaw);
+  checkRange(
+      "aiBytesPer100Gbps", *cfg.aiBytesPer100Gbps(), 1, kMaxBytesPer100Gbps);
+  checkRange(
+      "haiBytesPer100Gbps", *cfg.haiBytesPer100Gbps(), 1, kMaxBytesPer100Gbps);
+  checkRange("haiPeriodNs", *cfg.haiPeriodNs(), 1, kUint32Max);
+  checkRange(
+      "congestionDelayThresholdNs",
+      *cfg.congestionDelayThresholdNs(),
+      1,
+      kUint32Max);
+  checkRange("maxDelayNs", *cfg.maxDelayNs(), 1, kMaxDelayRangeEndNs);
+  checkRange(
+      "rateOnFirstCongestionFxp20",
+      *cfg.rateOnFirstCongestionFxp20(),
+      1,
+      kFxp20OneRaw);
+  checkRange("probeTimeoutNs", *cfg.probeTimeoutNs(), 1, kUint32Max);
+  checkBucket(cfg, encapBytes);
+  checkRange(
+      "rateLimiterRefreshPeriodNs",
+      *cfg.rateLimiterRefreshPeriodNs(),
+      1,
+      kUint32Max);
+  checkBandwidth(cfg, nicSpeed);
 }
 
 uint32_t ZtrRttCongestionControl::fullTurnTokens(

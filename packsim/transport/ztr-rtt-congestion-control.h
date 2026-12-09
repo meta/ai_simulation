@@ -77,6 +77,8 @@ class ZtrRttCongestionControl final : public CongestionControl {
    * @param socket   The socket the controller paces and wakes.
    * @param simCtx   The socket's simulation context.
    * @param options  The parameters and the queue pair.
+   *
+   * @throw std::invalid_argument if validateConfig() rejects the parameters.
    */
   ZtrRttCongestionControl(
       CongestionControlSocket& socket,
@@ -88,6 +90,26 @@ class ZtrRttCongestionControl final : public CongestionControl {
   ZtrRttCongestionControl& operator=(const ZtrRttCongestionControl&) = delete;
   ZtrRttCongestionControl(ZtrRttCongestionControl&&) = delete;
   ZtrRttCongestionControl& operator=(ZtrRttCongestionControl&&) = delete;
+
+  /**
+   * Check the parameters a controller is built with. The RoCE transport calls
+   * it when it is built, so that a bad config fails when the simulation is
+   * built.
+   *
+   * @param cfg         The parameters.
+   * @param nicSpeed    The NIC's line rate.
+   * @param encapBytes  Encapsulation bytes each packet costs beyond its
+   * payload.
+   *
+   * @throw std::invalid_argument naming the field, if a field is outside the
+   *        range of its public definition, the bucket cannot hold a full send
+   *        turn with its headers, bandwidthGbps exceeds the line rate, or
+   *        BW_G is outside [100, 800] Gbps.
+   */
+  static void validateConfig(
+      const packsim::thrift::ZtrRttCcConfig& cfg,
+      const DataRate& nicSpeed,
+      uint32_t encapBytes);
 
   /**
    * BW_G: the bandwidth the rate is a fraction of.

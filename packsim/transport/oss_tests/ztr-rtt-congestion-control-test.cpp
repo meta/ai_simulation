@@ -10,9 +10,11 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 
@@ -28,6 +30,9 @@
 #include "packsim/transport/ztr-rtt-rate.h"
 
 namespace packsim {
+
+using ::testing::HasSubstr;
+using ::testing::ThrowsMessage;
 
 namespace {
 
@@ -173,6 +178,91 @@ TEST(ZtrRttCcConfigTest, BandwidthIsTheConfiguredRateWhenSet) {
   EXPECT_EQ(
       DataRate("400Gbps"),
       ZtrRttCongestionControl::resolveBandwidth(cfg, DataRate("800Gbps")));
+}
+
+TEST(ZtrRttCcConfigTest, ALineRateBelowThePublicRangeIsRejectedWhenUnset) {
+  EXPECT_THAT(
+      [&] {
+        ZtrRttCongestionControl::validateConfig(
+            packsim::thrift::ZtrRttCcConfig{}, DataRate("50Gbps"), kEncapBytes);
+      },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "BW_G is the NIC speed, 50 Gbps, outside [100, 800]: set "
+          "bandwidthGbps")));
+}
+
+TEST(
+    ZtrRttCcConfigTest,
+    ALineRateAFractionOfAGbpsAboveThePublicRangeIsRejectedWhenUnset) {
+  EXPECT_THAT(
+      [&] {
+        ZtrRttCongestionControl::validateConfig(
+            packsim::thrift::ZtrRttCcConfig{},
+            DataRate("800.5Gbps"),
+            kEncapBytes);
+      },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "BW_G is the NIC speed, 800.5 Gbps, outside [100, 800]: set "
+          "bandwidthGbps")));
+}
+
+TEST(ZtrRttCcConfigTest, TheDefaultsAreValid) {
+  EXPECT_NO_THROW(
+      ZtrRttCongestionControl::validateConfig(
+          packsim::thrift::ZtrRttCcConfig{}, DataRate("800Gbps"), kEncapBytes));
+}
+
+TEST(ZtrRttCcConfigTest, AFieldOutsideItsRangeIsNamed) {
+  packsim::thrift::ZtrRttCcConfig cfg;
+  cfg.maxDecFxp16() = 0;
+
+  EXPECT_THAT(
+      [&] {
+        ZtrRttCongestionControl::validateConfig(
+            cfg, DataRate("800Gbps"), kEncapBytes);
+      },
+      ThrowsMessage<std::invalid_argument>(
+          HasSubstr("ZtrRttCcConfig.maxDecFxp16 is 0, outside [1, 65536]")));
+}
+
+TEST(ZtrRttCcConfigTest, ABandwidthAboveTheLineRateIsRejected) {
+  packsim::thrift::ZtrRttCcConfig cfg;
+  cfg.bandwidthGbps() = 800;
+
+  EXPECT_THAT(
+      [&] {
+        ZtrRttCongestionControl::validateConfig(
+            cfg, DataRate("400Gbps"), kEncapBytes);
+      },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "ZtrRttCcConfig.bandwidthGbps is 800, outside [100, 400]")));
+}
+
+TEST(ZtrRttCcConfigTest, ABucketThatCannotHoldAFullTurnIsRejected) {
+  packsim::thrift::ZtrRttCcConfig cfg;
+  // One byte short of 16 packets of 4096 bytes, each with its headers.
+  cfg.rateLimiterBucketSizeBytes() = 16 * (4096 + kEncapBytes) - 1;
+
+  EXPECT_THAT(
+      [&] {
+        ZtrRttCongestionControl::validateConfig(
+            cfg, DataRate("800Gbps"), kEncapBytes);
+      },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "ZtrRttCcConfig.rateLimiterBucketSizeBytes is 67167, below the "
+          "67168 bytes of a full send turn")));
+}
+
+TEST_F(
+    ZtrRttCongestionControlTest,
+    TheConstructorRejectsAFieldOutsideItsRange) {
+  packsim::thrift::ZtrRttCcConfig cfg;
+  cfg.maxDecFxp16() = 0;
+
+  EXPECT_THAT(
+      [&] { makeController(cfg); },
+      ThrowsMessage<std::invalid_argument>(
+          HasSubstr("ZtrRttCcConfig.maxDecFxp16 is 0, outside [1, 65536]")));
 }
 
 TEST_F(ZtrRttCongestionControlTest, ASocketWaitsForAFullTurnOfTokens) {
