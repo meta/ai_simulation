@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <iterator>
 #include <numeric>
@@ -28,6 +29,7 @@
 
 #include "packsim/if/gen-cpp2/qp_pair_config_types.h"
 #include "packsim/if/gen-cpp2/topology_constants.h"
+#include "packsim/if/gen-cpp2/workload_constants.h"
 #include "packsim/if/gen-cpp2/workload_types.h"
 // @oss-disable
 // @oss-disable
@@ -41,6 +43,16 @@ using packsim::workload::thrift::WorkloadSpecificConfig;
 namespace packsim {
 
 namespace {
+
+// A nicWeightsPct weight is a whole percent of at least kMinNicWeightPct, and
+// a rank pair's weights sum to the IDL's kTotalNicWeightPct, as NCCL's net_ib
+// weighs the devices of a merged NIC (ncclIbComputeLbWeights,
+// transport/net_ib/common.h).
+constexpr int kMinNicWeightPct = 1;
+constexpr int kTotalNicWeightPct =
+    packsim::workload::thrift::workload_constants::kTotalNicWeightPct();
+// Splitting data over NICs takes at least this many.
+constexpr size_t kMinNumWeightedNics = 2;
 
 // Build a RankPair from a source and destination rank.
 packsim::thrift::RankPair makeRankPair(
@@ -771,6 +783,80 @@ void validateNicWeightsPctRanks(
 }
 
 /**
+ * Check the weights of a nicWeightsPct entry: one per NIC of srcRank, which
+ * needs at least 2, each in [1, 100], summing to 100.
+ *
+ * @param w           The workload.
+ * @param srcRank     The rank the entry's data leaves.
+ * @param dstRank     The rank it goes to.
+ * @param weightsPct  The entry's weights, by NIC index.
+ *
+ * @throw std::invalid_argument  If srcRank has fewer than 2 NIC addresses, or
+ *                               the weights are not one per NIC, each in
+ *                               [1, 100], summing to 100.
+ */
+void validateNicWeightsPctValues(
+    const Workload& w,
+    const uint32_t srcRank,
+    const uint32_t dstRank,
+    const std::vector<int16_t>& weightsPct) {
+  const size_t numNics = getNumNicAddresses(w, srcRank);
+  if (numNics < kMinNumWeightedNics) {
+    throw std::invalid_argument(
+        fmt::format(
+            "Workload {}: nicWeightsPct has rank pair ({}, {}), whose ranks "
+            "have {} NIC address(es) each in rankToIdList, but splitting data "
+            "over NICs takes at least {}",
+            *w.name(),
+            srcRank,
+            dstRank,
+            numNics,
+            kMinNumWeightedNics));
+  }
+  if (weightsPct.size() != numNics) {
+    throw std::invalid_argument(
+        fmt::format(
+            "Workload {}: nicWeightsPct of rank pair ({}, {}) has {} weights, "
+            "but its ranks have {} NIC addresses each in rankToIdList, and "
+            "each NIC needs one",
+            *w.name(),
+            srcRank,
+            dstRank,
+            weightsPct.size(),
+            numNics));
+  }
+  int sumPct = 0;
+  for (size_t nicIdx = 0; nicIdx < weightsPct.size(); ++nicIdx) {
+    if (weightsPct[nicIdx] < kMinNicWeightPct ||
+        weightsPct[nicIdx] > kTotalNicWeightPct) {
+      throw std::invalid_argument(
+          fmt::format(
+              "Workload {}: nicWeightsPct of rank pair ({}, {}) gives NIC {} "
+              "a weight of {}, but each weight must be in [{}, {}]",
+              *w.name(),
+              srcRank,
+              dstRank,
+              nicIdx,
+              weightsPct[nicIdx],
+              kMinNicWeightPct,
+              kTotalNicWeightPct));
+    }
+    sumPct += weightsPct[nicIdx];
+  }
+  if (sumPct != kTotalNicWeightPct) {
+    throw std::invalid_argument(
+        fmt::format(
+            "Workload {}: nicWeightsPct of rank pair ({}, {}) sums to {}, but "
+            "the weights must sum to {}",
+            *w.name(),
+            srcRank,
+            dstRank,
+            sumPct,
+            kTotalNicWeightPct));
+  }
+}
+
+/**
  * Reject nicWeightsPct on a batch child: a child's sends go through the
  * channels of the top-level workload, which read only its own weights.
  *
@@ -801,8 +887,8 @@ void rejectBatchChildNicWeightsPct(const Workload& w) {
  * channels read, from it, replacing what the config held: a result echoes the
  * built config, map included, and must run again. Only channels read the
  * weights, so the workload needs channelSettings; a rank pair can have one
- * entry, and each entry's ranks are checked as validateNicWeightsPctRanks
- * does. Runs after buildQPNMap and fixRankToIdList.
+ * entry, and each entry is checked as validateNicWeightsPctRanks and
+ * validateNicWeightsPctValues do. Runs after buildQPNMap and fixRankToIdList.
  *
  * @param w  The workload.
  *
@@ -840,6 +926,7 @@ void fixNicWeightsPct(Workload& w) {
               srcRank,
               dstRank));
     }
+    validateNicWeightsPctValues(w, srcRank, dstRank, *entry.weightsPct());
     weightsByDstRank.emplace(dstRank, *entry.weightsPct());
   }
 }

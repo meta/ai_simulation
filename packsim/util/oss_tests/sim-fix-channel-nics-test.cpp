@@ -166,6 +166,96 @@ TEST(FixupSimCfgChannelNics, AcceptsDifferentNicCountsWithoutChannels) {
   EXPECT_NO_THROW(fixupSimCfg(simCfg, random));
 }
 
+TEST(FixupSimCfgChannelNics, RejectsWeightsOfTheWrongLength) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 1, {30, 30, 40}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload a2a: nicWeightsPct of rank pair (0, 1) has 3 weights, but "
+          "its ranks have 2 NIC addresses each in rankToIdList")));
+}
+
+TEST(FixupSimCfgChannelNics, RejectsAWeightOfZero) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 1, {0, 100}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload a2a: nicWeightsPct of rank pair (0, 1) gives NIC 0 a "
+          "weight of 0, but each weight must be in [1, 100]")));
+}
+
+TEST(FixupSimCfgChannelNics, RejectsTooFewWeights) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 1, {100}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload a2a: nicWeightsPct of rank pair (0, 1) has 1 weights, "
+          "but its ranks have 2 NIC addresses each")));
+}
+
+TEST(FixupSimCfgChannelNics, RejectsWeightsSummingAbove100) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 1, {60, 50}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload a2a: nicWeightsPct of rank pair (0, 1) sums to 110")));
+}
+
+TEST(FixupSimCfgChannelNics, AcceptsAWeightOf1) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 1, {1, 99}));
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  const packsim::workload::thrift::NicWeightsPctMapMap expected{
+      {0, {{1, {1, 99}}}}};
+  EXPECT_EQ(*getOnlyWorkload(simCfg).nicWeightsPctMap(), expected);
+}
+
+TEST(FixupSimCfgChannelNics, RejectsAWeightAbove100) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(1, 0, {101, -1}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload a2a: nicWeightsPct of rank pair (1, 0) gives NIC 0 a "
+          "weight of 101")));
+}
+
+TEST(FixupSimCfgChannelNics, RejectsWeightsNotSummingTo100) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 1, {40, 50}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload a2a: nicWeightsPct of rank pair (0, 1) sums to 90, but "
+          "the weights must sum to 100")));
+}
+
 TEST(FixupSimCfgChannelNics, RejectsWeightsOfARankPairWithoutQueuePairs) {
   auto simCfg = makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/2);
   getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
@@ -324,6 +414,19 @@ TEST(FixupSimCfgChannelNics, RejectsWeightsWithoutChannelSettings) {
           "Workload a2a: nicWeightsPct has rank pair (0, 1), but only "
           "channels read nicWeightsPct and the workload has no "
           "channelSettings")));
+}
+
+TEST(FixupSimCfgChannelNics, RejectsWeightsOfRanksWithOneNicAddress) {
+  auto simCfg = makeAllToAllSimCfg(/*numNics=*/1, /*numQPsPerChannel=*/2);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 1, {100}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload a2a: nicWeightsPct has rank pair (0, 1), whose ranks have "
+          "1 NIC address(es) each in rankToIdList")));
 }
 
 } // namespace packsim
