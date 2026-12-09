@@ -41,6 +41,8 @@ constexpr uint32_t kSenderQpn = 1;
 constexpr uint32_t kReceiverQpn = 2;
 // Four packets of the largest RoCE payload.
 constexpr uint32_t kMessageBytes = 4 * 4096;
+// How long a probe or echo takes from leaving one NIC to reaching the other.
+constexpr Duration kWireDelay = Duration::fromNs(100);
 
 using ::testing::ElementsAre;
 
@@ -87,9 +89,14 @@ class ProbingCongestionControl final : public CongestionControl {
   void onRttProbeSent(const uint32_t probeId, const Time sentAt) override {
     sent.emplace_back(probeId, sentAt);
   }
+  void onRttSample(const uint32_t probeId, const RttSample& sample) override {
+    samples.emplace_back(probeId, sample);
+  }
 
   // Every onRttProbeSent(), in order.
   std::vector<std::pair<uint32_t, Time>> sent;
+  // Every onRttSample(), in order.
+  std::vector<std::pair<uint32_t, RttSample>> samples;
 
  private:
   size_t quota_;
@@ -140,6 +147,14 @@ class RoceRttProbeTest : public ::testing::Test {
     nicCfg_.dataCos() = 0;
     nicCfg_.ackCos() = 1;
     sender_ = makeTransport(senderId_, senderOut_);
+    receiver_ = makeTransport(receiverId_, receiverOut_);
+    receiverSocket_ = std::make_unique<RoceSocketBase>(
+        receiver_.get(),
+        receiverId_,
+        senderId_,
+        kUdpPort,
+        /*localQPN=*/kReceiverQpn,
+        /*remoteQPN=*/kSenderQpn);
   }
 
  protected:
@@ -235,6 +250,44 @@ class RoceRttProbeTest : public ::testing::Test {
     return probes.front();
   }
 
+  /**
+   * Carry the sender's probes to the receiver's socket, and its echoes back:
+   * each leaves its NIC some time after it is handed over, then takes
+   * kWireDelay to the other end. Every packet is also collected as before.
+   *
+   * @param probeLeavesAfter  How long a probe waits to leave the sender's NIC.
+   * @param echoLeavesAfter   How long an echo waits to leave the receiver's.
+   */
+  void wireProbes(
+      const Duration probeLeavesAfter,
+      const Duration echoLeavesAfter) {
+    sender_->setSendPacketFn([this, probeLeavesAfter](const PacketPtr& pkt) {
+      return carry(
+          pkt, *sender_, *receiverSocket_, probeLeavesAfter, senderOut_);
+    });
+    receiver_->setSendPacketFn([this, echoLeavesAfter](const PacketPtr& pkt) {
+      return carry(
+          pkt, *receiver_, *senderSocket_, echoLeavesAfter, receiverOut_);
+    });
+  }
+
+  bool carry(
+      const PacketPtr& pkt,
+      RoceTransportBase& from,
+      RoceSocketBase& to,
+      const Duration leavesAfter,
+      std::vector<PacketPtr>& out) {
+    out.emplace_back(pkt);
+    if (!pkt.is<RoceRttProbePacket>()) {
+      return true;
+    }
+    simCtx_.schedule(
+        leavesAfter, [&from, pkt] { from.onPacketSent(pkt, nullptr); });
+    simCtx_.schedule(
+        leavesAfter + kWireDelay, [&to, pkt] { to.onPacketRcvd(pkt); });
+    return true;
+  }
+
   // Run `fn` when the simulation clock reaches `at`.
   template <typename TFunc>
   void runAt(const Time at, TFunc fn) {
@@ -249,8 +302,11 @@ class RoceRttProbeTest : public ::testing::Test {
   FlexDeviceId receiverId_{{1, 0, 0, 2}};
   packsim::thrift::NicConfig nicCfg_;
   std::vector<PacketPtr> senderOut_;
+  std::vector<PacketPtr> receiverOut_;
   std::unique_ptr<TestRoceTransport> sender_;
+  std::unique_ptr<TestRoceTransport> receiver_;
   std::unique_ptr<TestRoceSocket> senderSocket_;
+  std::unique_ptr<RoceSocketBase> receiverSocket_;
   ProbingCongestionControl* probingCc_{nullptr};
   FailingErrorRecovery* failingRecovery_{nullptr};
   Message message_{
@@ -353,6 +409,13 @@ TEST_F(RoceRttProbeTest, TheDefaultProbeSentHookIgnoresTheReport) {
   EXPECT_TRUE(probingCc_->sent.empty());
 }
 
+// The default, for a strategy that does not override it, ignores the sample.
+TEST_F(RoceRttProbeTest, TheDefaultSampleHookIgnoresTheSample) {
+  makeProbingSenderSocket();
+  probingCc_->CongestionControl::onRttSample(/*probeId=*/1, RttSample{});
+  EXPECT_TRUE(probingCc_->samples.empty());
+}
+
 TEST_F(RoceRttProbeTest, AProbeTheNicDropsIsForgottenAndNotReported) {
   makeProbingSenderSocket();
   const PacketPtr probe = sendProbe(/*probeId=*/1);
@@ -414,6 +477,203 @@ TEST_F(RoceRttProbeTest, AnEchoIsBuiltForTheAckCos) {
   ack.setDscpFromCos(*nicCfg_.ackCos());
   EXPECT_TRUE(echo.as<RoceRttProbePacket>()->isEcho);
   EXPECT_EQ(ack.getDscpVal(), echo.as<Ipv6Packet>()->getDscpVal());
+}
+
+TEST_F(RoceRttProbeTest, TheReceiverAnswersWithAnEchoOfTheProbe) {
+  makeProbingSenderSocket();
+  sendOneTurn();
+  const auto sent = sentProbe();
+  ASSERT_TRUE(sent.has_value());
+  const PacketPtr probe = *sent;
+  runAt(Time::fromUs(10), [&] { sender_->onPacketSent(probe, nullptr); });
+
+  runAt(Time::fromUs(11), [&] { receiverSocket_->onPacketRcvd(probe); });
+
+  ASSERT_EQ(1u, receiverOut_.size());
+  const auto* echo = receiverOut_.front().tryAs<RoceRttProbePacket>();
+  ASSERT_NE(nullptr, echo);
+  EXPECT_TRUE(echo->isEcho);
+  EXPECT_EQ(1u, echo->probeId);
+  EXPECT_EQ(Time::fromUs(10), echo->probeSentAt);
+  EXPECT_EQ(Time::fromUs(11), echo->probeArrivedAt);
+}
+
+TEST_F(RoceRttProbeTest, TheProbeIsNotCountedInTheReceiversDataStats) {
+  makeProbingSenderSocket();
+  sendOneTurn();
+  const auto sent = sentProbe();
+  ASSERT_TRUE(sent.has_value());
+
+  receiverSocket_->onPacketRcvd(*sent);
+
+  EXPECT_EQ(0, *receiverSocket_->getStats().recvdDataPkts());
+}
+
+TEST_F(RoceRttProbeTest, AnEchoTheNicDropsIsForgottenAndNotStamped) {
+  makeProbingSenderSocket();
+  sendOneTurn();
+  const auto sent = sentProbe();
+  ASSERT_TRUE(sent.has_value());
+  receiverSocket_->onPacketRcvd(*sent);
+  ASSERT_EQ(1u, receiverOut_.size());
+  const PacketPtr echo = receiverOut_.front();
+
+  runAt(Time::fromUs(10), [&] { receiver_->onPacketDropped(echo); });
+  // Had the drop left the echo registered, this would stamp it.
+  runAt(Time::fromUs(20), [&] { receiver_->onPacketSent(echo, nullptr); });
+
+  EXPECT_EQ(Time(), echo.as<RoceRttProbePacket>()->echoSentAt);
+}
+
+TEST_F(RoceRttProbeTest, TheEchoRidesWithTheAcksAndTheProbeWithTheData) {
+  makeProbingSenderSocket();
+  sendOneTurn();
+  const auto sent = sentProbe();
+  ASSERT_TRUE(sent.has_value());
+  const PacketPtr probe = *sent;
+
+  receiverSocket_->onPacketRcvd(probe);
+
+  ASSERT_EQ(1u, receiverOut_.size());
+  const auto* echo = receiverOut_.front().as<Ipv6Packet>();
+  Ipv6Packet ack;
+  ack.setDscpFromCos(*nicCfg_.ackCos());
+  Ipv6Packet data;
+  data.setDscpFromCos(*nicCfg_.dataCos());
+  EXPECT_EQ(ack.getDscpVal(), echo->getDscpVal());
+  EXPECT_EQ(data.getDscpVal(), probe.as<Ipv6Packet>()->getDscpVal());
+}
+
+// The NIC counts an echo that leaves CE-marked under the CoS it sends echoes
+// on, the ACKs'.
+TEST_F(RoceRttProbeTest, ACeMarkedEchoIsCountedUnderTheAckCos) {
+  makeProbingSenderSocket();
+  sendOneTurn();
+  const auto sent = sentProbe();
+  ASSERT_TRUE(sent.has_value());
+  receiverSocket_->onPacketRcvd(*sent);
+  ASSERT_EQ(1u, receiverOut_.size());
+  const PacketPtr echo = receiverOut_.front();
+  echo.as<Ipv6Packet>()->ecn = Ipv6Packet::EcnType::ECN_CE;
+
+  receiver_->onPacketSent(echo, nullptr);
+
+  const auto cosStats = [this](const uint8_t cos) {
+    return receiver_->getNicStatsSummaryResults().nicStats()->perCosStats()->at(
+        cos);
+  };
+  EXPECT_EQ(1, *cosStats(*nicCfg_.ackCos()).sentEcnPkts());
+  EXPECT_EQ(0, *cosStats(*nicCfg_.dataCos()).sentEcnPkts());
+}
+
+TEST_F(RoceRttProbeTest, TheSampleLeavesOutTheTimeTheProbeSpentAtTheReceiver) {
+  makeProbingSenderSocket();
+  sendOneTurn();
+  const auto sent = sentProbe();
+  ASSERT_TRUE(sent.has_value());
+  const PacketPtr probe = *sent;
+  runAt(Time::fromUs(10), [&] { sender_->onPacketSent(probe, nullptr); });
+  runAt(Time::fromUs(11), [&] { receiverSocket_->onPacketRcvd(probe); });
+  ASSERT_EQ(1u, receiverOut_.size());
+  const PacketPtr echo = receiverOut_.front();
+
+  // The echo waits 4 us at the receiver, then takes 1 us back.
+  runAt(Time::fromUs(15), [&] { receiver_->onPacketSent(echo, nullptr); });
+  runAt(Time::fromUs(16), [&] { senderSocket_->onPacketRcvd(echo); });
+
+  ASSERT_EQ(1u, probingCc_->samples.size());
+  EXPECT_EQ(1u, probingCc_->samples.front().first);
+  EXPECT_EQ(
+      (RttSample{.rtt = Duration::fromUs(2)}),
+      probingCc_->samples.front().second);
+}
+
+// The probe and its echo each leave their NIC a while after they are handed
+// over, as behind other packets. Stamping either when it is handed over rather
+// than when it leaves would add that wait to the sample.
+TEST_F(
+    RoceRttProbeTest,
+    TheSampleIsTheWireTimeHoweverLongThePacketsWaitToLeave) {
+  makeProbingSenderSocket();
+  wireProbes(
+      /*probeLeavesAfter=*/Duration::fromNs(700),
+      /*echoLeavesAfter=*/Duration::fromNs(1900));
+
+  sendOneTurn();
+
+  ASSERT_EQ(1u, probingCc_->samples.size());
+  EXPECT_EQ(
+      (RttSample{.rtt = kWireDelay + kWireDelay}),
+      probingCc_->samples.front().second);
+}
+
+TEST_F(RoceRttProbeTest, ThePlanesAreThePortsTheProbeAndItsEchoLeftOn) {
+  // Registering two ports makes the sender stamp its packets with port 0 or 1,
+  // neither of which is the port the probe is made to leave on.
+  const auto collect = [this](const PacketPtr& pkt) {
+    senderOut_.emplace_back(pkt);
+    return true;
+  };
+  sender_->addPort(/*egressPort=*/0, /*ethPort=*/nullptr, collect);
+  sender_->addPort(/*egressPort=*/1, /*ethPort=*/nullptr, collect);
+  EthernetPort probePort(&simCtx_, "400Gbps");
+  probePort.setPortNum(3);
+  EthernetPort echoPort(&simCtx_, "400Gbps");
+  echoPort.setPortNum(5);
+  makeProbingSenderSocket();
+  sendOneTurn();
+  const auto sent = sentProbe();
+  ASSERT_TRUE(sent.has_value());
+  const PacketPtr probe = *sent;
+  ASSERT_NE(std::optional<uint16_t>{3}, probe.as<RocePacket>()->egressNicPort);
+
+  runAt(Time::fromUs(10), [&] { sender_->onPacketSent(probe, &probePort); });
+  runAt(Time::fromUs(11), [&] { receiverSocket_->onPacketRcvd(probe); });
+  ASSERT_EQ(1u, receiverOut_.size());
+  const PacketPtr echo = receiverOut_.front();
+  runAt(Time::fromUs(12), [&] { receiver_->onPacketSent(echo, &echoPort); });
+  runAt(Time::fromUs(13), [&] { senderSocket_->onPacketRcvd(echo); });
+
+  ASSERT_EQ(1u, probingCc_->samples.size());
+  EXPECT_EQ(
+      (RttSample{
+          .rtt = Duration::fromUs(2), .probeNicPort = 3, .echoNicPort = 5}),
+      probingCc_->samples.front().second);
+}
+
+TEST_F(RoceRttProbeTest, AFailedQueuePairDoesNotEchoAProbe) {
+  makeProbingSenderSocket();
+  sendOneTurn();
+  const auto sent = sentProbe();
+  ASSERT_TRUE(sent.has_value());
+  RoceSocketBase failedReceiver(
+      receiver_.get(),
+      receiverId_,
+      senderId_,
+      kUdpPort,
+      /*localQPN=*/kReceiverQpn,
+      /*remoteQPN=*/kSenderQpn,
+      /*smtu=*/4200,
+      /*workload=*/nullptr,
+      failingRecoveryFactory());
+  ASSERT_NE(nullptr, failingRecovery_);
+  failingRecovery_->failed = true;
+
+  failedReceiver.onPacketRcvd(*sent);
+
+  EXPECT_TRUE(receiverOut_.empty());
+}
+
+TEST_F(RoceRttProbeTest, AnEchoToASocketWithoutCongestionControlIsIgnored) {
+  makeSenderSocket(nullptr);
+  receiverSocket_->onPacketRcvd(sendProbe(/*probeId=*/1));
+  ASSERT_EQ(1u, receiverOut_.size());
+
+  senderSocket_->onPacketRcvd(receiverOut_.front());
+
+  // Nothing answers the echo, and it is not counted as data.
+  EXPECT_EQ(1u, senderOut_.size());
+  EXPECT_EQ(0, *senderSocket_->getStats().recvdDataPkts());
 }
 
 TEST_F(RoceRttProbeTest, ATurnThatSendsNothingAsksForNoProbe) {

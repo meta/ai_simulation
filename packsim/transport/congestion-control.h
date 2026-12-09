@@ -52,6 +52,21 @@ class CongestionControlSocket {
   CongestionControlSocket() = default;
 };
 
+/** What the echo of an RTT (round-trip time) probe tells the probe's sender. */
+struct RttSample {
+  // The round trip less the time the probe spent at the receiver, between the
+  // probe's arrival and its echo's departure.
+  Duration rtt;
+  // The NIC port the probe left on, e.g. 0; empty for a transport driven
+  // without ports.
+  std::optional<uint16_t> probeNicPort;
+  // The receiver's NIC port the echo left on, e.g. 0; empty for a transport
+  // driven without ports.
+  std::optional<uint16_t> echoNicPort;
+
+  bool operator==(const RttSample&) const = default;
+};
+
 /**
  * Abstract base for RoCE congestion-control strategies.
  *
@@ -124,6 +139,17 @@ class CongestionControl {
    * @param sentAt   When its last bit left the NIC.
    */
   virtual void onRttProbeSent(uint32_t /* probeId */, Time /* sentAt */) {}
+
+  /**
+   * The echo of a probe this strategy asked for arrived. It may answer a probe
+   * the strategy has given up on. Default: ignore.
+   *
+   * @param probeId  The id of the probe the echo answers.
+   * @param sample   What the echo measured.
+   */
+  virtual void onRttSample(
+      uint32_t /* probeId */,
+      const RttSample& /* sample */) {}
 
   // ---- Scheduler / lifecycle ----
   /**

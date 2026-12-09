@@ -407,16 +407,24 @@ class RoceSocketBase : public Socket,
    */
   void emitRttProbe(uint32_t probeId);
   /**
-   * Stamp an RTT probe of this socket with the time its last bit leaves the
-   * NIC and the port it leaves on, and tell the congestion control the time.
+   * Stamp an RTT probe or echo of this socket as its last bit leaves the NIC:
+   * a probe with that time and its port, which the congestion control learns
+   * too; an echo with that time and its port.
    *
-   * @param pkt      The probe.
+   * @param pkt      The probe or echo.
    * @param nicPort  The NIC port it left on; empty for a transport driven
    *                 without ports.
    */
   void onRttProbePacketSent(
       RoceRttProbePacket& pkt,
       std::optional<uint16_t> nicPort);
+  /**
+   * Answer an arriving RTT probe with its echo, or hand the congestion control
+   * the sample an arriving echo carries.
+   *
+   * @param pkt  The probe or echo.
+   */
+  void rttProbePacketRcvd(const RoceRttProbePacket& pkt);
   /**
    * Build an RTT probe or echo of this socket, addressed as its other packets
    * are: a probe on the data class of service, an echo on the ACKs'.
@@ -652,7 +660,8 @@ class RoceTransportBase : public Transport {
    *
    * @param pkt  The packet whose type decides the CoS.
    *
-   * @return     ackCos_ for an ACK or NACK, cnpCos_ for a CNP, else dataCos_.
+   * @return     ackCos_ for an ACK, a NACK or an RTT echo, cnpCos_ for a CNP,
+   *             else dataCos_.
    */
   uint8_t getCosForPacketType(const RocePacket& pkt) const noexcept;
 

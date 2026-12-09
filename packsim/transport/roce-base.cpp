@@ -24,6 +24,7 @@
 #include "packsim/if/gen-cpp2/roce_v2_config_constants.h"
 #include "packsim/if/gen-cpp2/transport_stats_types.h"
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/duration.h"
 #include "packsim/kernel/time.h"
 #include "packsim/link-layer/cbfc/nic-rx-credit-bridge.h"
 #include "packsim/link-layer/eth-port.h"
@@ -58,6 +59,12 @@ constexpr uint8_t kDefaultHopLimit = 64;
 
 // DCQCN uses a higher maxActiveSends to accommodate rate-limited sockets.
 constexpr uint32_t kDcqcnMaxActiveSends = 256;
+
+// Whether `pkt` is a receiver's echo of an RTT probe.
+bool isRttEcho(const RocePacket& pkt) noexcept {
+  return packetIs<RoceRttProbePacket>(pkt) &&
+      static_cast<const RoceRttProbePacket&>(pkt).isEcho;
+}
 
 /**
  * Reject a Go-Back-N RNR (receiver not ready) timer index outside the RNR
@@ -586,6 +593,10 @@ void RoceSocketBase::onPacketRcvd(const PacketPtr& pktPtr) {
     countEcnRcvd(*pkt);
   }
 
+  if (const auto* rttProbePkt = pktPtr.tryAs<RoceRttProbePacket>()) {
+    return rttProbePacketRcvd(*rttProbePkt);
+  }
+
   const auto sendSeqNum = pkt->sequenceNum;
   const bool isLastPkt = pkt->isLastPkt();
 
@@ -1065,11 +1076,43 @@ void RoceSocketBase::onRttProbePacketSent(
   // after this event, so no other thread touches the packet while it is
   // stamped. Only the far end reads the stamps.
   const Time now = simCtx_->now();
+  if (pkt.isEcho) {
+    pkt.echoSentAt = now;
+    pkt.echoNicPort = nicPort;
+    return;
+  }
   pkt.probeSentAt = now;
   pkt.probeNicPort = nicPort;
   if (congestionControl_) {
     congestionControl_->onRttProbeSent(pkt.probeId, now);
   }
+}
+
+void RoceSocketBase::rttProbePacketRcvd(const RoceRttProbePacket& pkt) {
+  if (isQpFailed()) {
+    return;
+  }
+  const Time now = simCtx_->now();
+  if (!pkt.isEcho) {
+    const PacketPtr echoPtr = makeRttProbePacket(/*isEcho=*/true);
+    auto* const echo = echoPtr.as<RoceRttProbePacket>();
+    echo->probeId = pkt.probeId;
+    echo->probeSentAt = pkt.probeSentAt;
+    echo->probeArrivedAt = now;
+    echo->probeNicPort = pkt.probeNicPort;
+    transport()->sendRttProbePacket(this, echoPtr);
+    return;
+  }
+  if (!congestionControl_) {
+    return;
+  }
+  const Duration timeAtReceiver =
+      Duration::between(pkt.probeArrivedAt, pkt.echoSentAt);
+  congestionControl_->onRttSample(
+      pkt.probeId,
+      {.rtt = Duration::between(pkt.probeSentAt, now) - timeAtReceiver,
+       .probeNicPort = pkt.probeNicPort,
+       .echoNicPort = pkt.echoNicPort});
 }
 
 void RoceSocketBase::cancelTimersIfComplete() {
@@ -1606,7 +1649,7 @@ void RoceTransportBase::onPacketWrittenToMemory(const PacketPtr& pkt) {
 
 uint8_t RoceTransportBase::getCosForPacketType(
     const RocePacket& pkt) const noexcept {
-  if (pkt.isAck || pkt.isNack) {
+  if (pkt.isAck || pkt.isNack || isRttEcho(pkt)) {
     return ackCos_;
   }
   return pkt.isCnp ? cnpCos_ : dataCos_;
