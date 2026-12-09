@@ -7,6 +7,7 @@
 
 #include "packsim/transport/ztr-rtt-rate.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "packsim/kernel/duration.h"
@@ -15,6 +16,13 @@
 namespace packsim {
 
 namespace {
+
+constexpr double kMaxRate = 1.0;
+
+// `value` within [lo, hi], taking `lo` when the two bounds cross.
+double clampToRange(const double value, const double lo, const double hi) {
+  return std::max(lo, std::min(hi, value));
+}
 
 double toFs(const Duration duration) {
   return static_cast<double>(duration.getFs());
@@ -53,6 +61,21 @@ void ZtrRttRate::onProbeTimeout(const uint32_t probeId) noexcept {
   probeState_ = ProbeState::IDLE;
 }
 
+bool ZtrRttRate::onRttSample(
+    const uint32_t probeId,
+    const Duration rtt,
+    const Time now) {
+  if (!isOutstanding(probeId)) {
+    return false;
+  }
+  probeState_ = ProbeState::IDLE;
+  initializeOnFirstUpdate(rtt, now);
+  updateFromRttSample(rtt, now);
+  rate_ = clampToRange(rate_, ZtrRttRate::kMinRate, kMaxRate);
+  lastDelay_ = rtt;
+  return true;
+}
+
 double ZtrRttRate::targetRttFs(const double rate) const noexcept {
   return toFs(params_.congestionDelayThreshold) *
       (1.0 + params_.alpha * (1.0 / std::sqrt(rate) - 1.0));
@@ -60,6 +83,49 @@ double ZtrRttRate::targetRttFs(const double rate) const noexcept {
 
 bool ZtrRttRate::isOutstanding(const uint32_t probeId) const noexcept {
   return probeState_ == ProbeState::OUTSTANDING && probeId == probeId_;
+}
+
+void ZtrRttRate::initializeOnFirstUpdate(
+    const Duration delay,
+    const Time now) noexcept {
+  if (lastDelay_.has_value()) {
+    return;
+  }
+  lastDelay_ = delay;
+  lastDecreaseAt_ = now;
+}
+
+void ZtrRttRate::updateFromRttSample(const Duration rtt, const Time now) {
+  const double rate = rate_;
+  const double window = windowBytes();
+  const bool isCongested = rtt > params_.congestionDelayThreshold;
+  if (isCongested && toFs(rtt) > targetRttFs(rate)) {
+    rate_ = clampToRange(
+        decreasedRate(window, rtt),
+        params_.maxDec * rate,
+        params_.maxInc * rate);
+    ++counters_.dec;
+    lastDecreaseAt_ = now;
+    return;
+  }
+  const bool isHai =
+      Duration::between(*lastDecreaseAt_, now) >= params_.haiPeriod;
+  ++(isHai ? counters_.hai : counters_.ai);
+  const double increaseBytes = isHai ? params_.haiBytes : params_.aiBytes;
+  rate_ = clampToRange(
+      (window + increaseBytes) / (toFs(rtt) * params_.bandwidthBytesPerFs),
+      params_.maxDec * rate,
+      params_.maxInc * rate);
+}
+
+double ZtrRttRate::windowBytes() const noexcept {
+  return rate_ * toFs(*lastDelay_) * params_.bandwidthBytesPerFs;
+}
+
+double ZtrRttRate::decreasedRate(const double windowBytes, const Duration delay)
+    const noexcept {
+  return params_.maxDec * windowBytes /
+      (toFs(delay) * params_.bandwidthBytesPerFs);
 }
 
 } // namespace packsim

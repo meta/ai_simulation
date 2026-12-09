@@ -21,6 +21,19 @@ namespace packsim {
  * no packets: the caller reports each event with its time and reads the rate
  * back.
  *
+ * The state is the rate r, as a fraction of the bandwidth BW_G, and the delay D
+ * that the last update used, so that the window is W = r * D * BW_G. An RTT
+ * sample d sets, by the first rule that applies:
+ *
+ *   3. d > targetRtt(r): r = maxDec * W / (d * BW_G).
+ *   4. Otherwise r = (W + ai) / (d * BW_G), where ai becomes hai once
+ *      haiPeriod has passed without a decrease.
+ *
+ * Rules 1 to 3 apply only while d is above congestionDelayThreshold, and rules
+ * 3 and 4 keep r within [maxDec * r, maxInc * r]. Then r is kept within
+ * [2^-20, 1] and D becomes d. The target grows as r falls:
+ * targetRtt(r) = congestionDelayThreshold * (1 + alpha * (1 / sqrt(r) - 1)).
+ *
  * A probe times out probeTimeout after it was requested if it has not left by
  * then, and probeTimeout after it left if its echo has not arrived: either way
  * the next send turn asks for a new one.
@@ -38,6 +51,20 @@ class ZtrRttRate {
     // How far the target delay rises above congestionDelayThreshold as the
     // rate falls, e.g. 6553 / 65536.
     double alpha{};
+    // The smallest factor rules 3 and 4 multiply the rate by, e.g.
+    // 63570 / 65536; rules 1 and 2 can lower the rate further.
+    double maxDec{};
+    // The largest factor rules 2 to 4 multiply the rate by, e.g.
+    // 69468 / 65536; rule 1 on an RTT sample can raise the rate further.
+    double maxInc{};
+    // Bytes rule 4 adds to the window, e.g. 72 at 800 Gbps.
+    double aiBytes{};
+    // Bytes rule 4 adds once haiPeriod has passed without a decrease, e.g.
+    // 2400 at 800 Gbps.
+    double haiBytes{};
+    // How long the rate must go without a decrease before rule 4 adds haiBytes
+    // instead of aiBytes, e.g. 7 ms.
+    Duration haiPeriod;
     // The delay above which a sample takes rules 1 to 3, and the target delay
     // at full rate, e.g. 15 us. A sample at or below it takes rule 4, which
     // still lowers the rate when the delay has grown since the last update.
@@ -45,10 +72,19 @@ class ZtrRttRate {
     // How long a probe may wait to leave once requested, and then for its echo,
     // before it times out, e.g. 1 ms.
     Duration probeTimeout;
+    // BW_G in bytes per femtosecond, e.g. 1e-4 at 800 Gbps.
+    double bandwidthBytesPerFs{};
   };
 
   /** How often each rule has run, counted by the branch that ran. */
   struct Counters {
+    // Rule 3, from an RTT sample, also when it raised the rate, which it does
+    // when D is above d / maxDec.
+    uint64_t dec{0};
+    // Rule 4 adding aiBytes.
+    uint64_t ai{0};
+    // Rule 4 adding haiBytes.
+    uint64_t hai{0};
     // Probes dropped by their timeout.
     uint64_t probeTimeout{0};
 
@@ -64,6 +100,10 @@ class ZtrRttRate {
 
     bool operator==(const ProbeRequest&) const = default;
   };
+
+  // The lowest rate, as a fraction of BW_G: one step of a 20-bit fraction, the
+  // resolution of rateOnFirstCongestion's encoding.
+  static constexpr double kMinRate = 1.0 / (1 << 20);
 
   /**
    * @param params  The parameters; the rate starts at 1.
@@ -103,9 +143,30 @@ class ZtrRttRate {
    */
   void onProbeTimeout(uint32_t probeId) noexcept;
 
+  /**
+   * Update the rate from the RTT sample of probe `probeId`. A sample of any
+   * other probe than the one waiting for its echo changes nothing.
+   *
+   * @param probeId  The probe the echo answers.
+   * @param rtt      The round trip less the time the probe spent at the
+   *                 receiver.
+   * @param now      When the echo arrived.
+   *
+   * @return         True when the sample was the outstanding probe's, and so
+   *                 updated the rate.
+   *
+   * @throw std::runtime_error if `now` is before the last decrease.
+   */
+  bool onRttSample(uint32_t probeId, Duration rtt, Time now);
+
   // The rate as a fraction of BW_G, within [2^-20, 1].
   double rate() const noexcept {
     return rate_;
+  }
+
+  // The delay the last update used, or nothing before the first update.
+  std::optional<Duration> lastDelay() const noexcept {
+    return lastDelay_;
   }
 
   // How often each rule has run.
@@ -136,9 +197,26 @@ class ZtrRttRate {
   // Whether probe `probeId` is the one waiting for its echo.
   bool isOutstanding(uint32_t probeId) const noexcept;
 
+  // Start the update state at the first event that applies a rule.
+  void initializeOnFirstUpdate(Duration delay, Time now) noexcept;
+
+  // Rules 1 to 4 for RTT sample `rtt`.
+  void updateFromRttSample(Duration rtt, Time now);
+
+  // W = r * D * BW_G, before the update that reads it changes r or D.
+  double windowBytes() const noexcept;
+
+  // Rules 2 and 3: maxDec * W / (delay * BW_G).
+  double decreasedRate(double windowBytes, Duration delay) const noexcept;
+
   Params params_;
   // r, as a fraction of BW_G.
   double rate_{1.0};
+  // D; nothing until the first event that applies a rule.
+  std::optional<Duration> lastDelay_;
+  // When rules 1 to 3 last ran, which restarts the HAI period; the first event
+  // that applies a rule also sets it.
+  std::optional<Time> lastDecreaseAt_;
   ProbeState probeState_{ProbeState::IDLE};
   // The id of the probe last requested; ids count from 1.
   uint32_t probeId_{0};

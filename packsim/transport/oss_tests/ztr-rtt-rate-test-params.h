@@ -22,13 +22,29 @@ class ZtrRttRateTestParams {
  public:
   // ALPHA, 6553 / 2^16.
   static constexpr double kAlpha = 6553.0 / 65536;
+  // MAX_DEC, 63570 / 2^16.
+  static constexpr double kMaxDec = 63570.0 / 65536;
+  // MAX_INC, 69468 / 2^16.
+  static constexpr double kMaxInc = 69468.0 / 65536;
+  static constexpr double kBandwidthGbps = 800;
+  // AI and HAI add 9 and 300 bytes per 100 Gbps of BW_G.
+  static constexpr double kAiBytes = 9 * kBandwidthGbps / 100;
+  static constexpr double kHaiBytes = 300 * kBandwidthGbps / 100;
+  static constexpr double kBandwidthBytesPerFs =
+      kBandwidthGbps * 1e9 / 8 / 1e15;
 
   // The defaults, with TX_DEC on.
   static ZtrRttRate::Params defaults() noexcept {
     return {
         .alpha = kAlpha,
+        .maxDec = kMaxDec,
+        .maxInc = kMaxInc,
+        .aiBytes = kAiBytes,
+        .haiBytes = kHaiBytes,
+        .haiPeriod = Duration::fromMs(7),
         .congestionDelayThreshold = Duration::fromUs(15),
         .probeTimeout = Duration::fromMs(1),
+        .bandwidthBytesPerFs = kBandwidthBytesPerFs,
     };
   }
 };
