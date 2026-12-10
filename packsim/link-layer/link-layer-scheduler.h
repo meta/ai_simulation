@@ -37,11 +37,10 @@ namespace packsim::wire {
  * pull API and pushes it onto the wire. A CtlOS, and a PFC or data frame on a
  * port with no CtlOS producer (neither LLR nor CBFC), cannot be preempted, so
  * the driver transmits it inline: `beginTx`, a delay for the serialization
- * time, `endTx`, then a delay for the frame's inter-frame gap. On a port with a
- * CtlOS producer a PFC or data frame goes through `sendDataFrame`, which
- * handles PCS splice: when a CtlOS arrives mid-frame, the wire stopwatch
- * pauses, the CtlOS is drained via `nextCtlosFrame()` and transmitted, then the
- * stopwatch resumes.
+ * time, `endTx`. On a port with a CtlOS producer a PFC or data frame goes
+ * through `sendDataFrame`, which handles PCS splice: when a CtlOS arrives
+ * mid-frame, the wire stopwatch pauses, the CtlOS is drained via
+ * `nextCtlosFrame()` and transmitted, then the stopwatch resumes.
  *
  * Priority is encoded inside `nextOutboundFrame()` — the scheduler is
  * deliberately ignorant of priority tiers, allowing the port to evolve
@@ -162,12 +161,8 @@ class LinkLayerScheduler final {
 
   // One frame's serialization, as `beginTx` started it.
   struct TxTiming {
-    // Wire-serialization time, preamble through FCS: when the last bit has
-    // left, the frame is handed to the far end and reported sent.
+    // Wire-serialization time: how long the transmitter stays busy.
     Time txComplete;
-    // Inter-frame gap after it, before the transmitter may start the next
-    // frame.
-    Time interFrameGap;
     // Propagation delay sampled at serialization start, handed to `endTx`.
     Time propDelay;
   };
@@ -175,8 +170,8 @@ class LinkLayerScheduler final {
   /**
    * Put `frame` on the wire: compute its serialization time and start
    * serializing it on the channel. The caller waits `txComplete` (or, in
-   * `sendDataFrame`, runs it down on a pausable stopwatch), calls `endTx`,
-   * and then idles for `interFrameGap` before the next frame.
+   * `sendDataFrame`, runs it down on a pausable stopwatch) and then calls
+   * `endTx`.
    *
    * @param frame  The frame to transmit.
    * @param kind   Its transmit path.
@@ -208,19 +203,9 @@ class LinkLayerScheduler final {
    * is left.
    *
    * @param frame  The data or PFC frame to transmit
-   * @return       Awaitable task that completes when serialization finishes,
-   *               with the frame's timing (for its inter-frame gap)
+   * @return       Awaitable task that completes when serialization finishes
    */
-  coro::SimResultTask<TxTiming> sendDataFrame(const EthernetFrame& frame);
-
-  /**
-   * Hold the wire idle for the inter-frame gap after a frame, so the next one
-   * cannot start until the gap has passed.
-   *
-   * @param tx  The finished frame's timing.
-   * @return    Awaitable task that completes when the gap has passed.
-   */
-  coro::SimResultTask<void> idleForInterFrameGap(const TxTiming& tx);
+  coro::SimResultTask<void> sendDataFrame(const EthernetFrame& frame);
 
   const folly::not_null<SimContext*> ctx_;
 

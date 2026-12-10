@@ -383,10 +383,9 @@ TEST_F(
 }
 
 // On a port with neither LLR nor CBFC the driver transmits without the CtlOS
-// splice race. Each frame must still arrive one serialization time (preamble
-// through FCS) plus the channel's propagation delay after it starts, and a
-// queued frame must start only once the one ahead of it has left the wire and
-// its inter-frame gap has passed.
+// splice race. Each frame must still arrive one serialization time (frame plus
+// inter-frame gap) plus the channel's propagation delay after it starts, and a
+// queued frame must start only when the one ahead of it has left the wire.
 TEST_F(
     LinkLayerSchedulerTest,
     PlainPortFramesArriveAfterSerializationAndPropagation) {
@@ -419,15 +418,14 @@ TEST_F(
   scheduler().run(Time::fromNs(kRunHorizonNs));
 
   const auto rate = packsim::DataRate("100Gbps");
-  const auto frameTime = [&rate](const packsim::PacketPtr& pkt) {
-    return rate.bytesToTime(pkt->getPhyFrameSize());
+  const auto wireTime = [&rate](const packsim::PacketPtr& pkt) {
+    return rate.bytesToTime(pkt->getPhyFrameSize()) +
+        rate.bytesToTime(pkt->getInterFrameGapSize());
   };
-  const Time gap = rate.bytesToTime(first->getInterFrameGapSize());
-  ASSERT_FALSE(gap.isZero()) << "an Ethernet frame is followed by a gap";
   const Time propDelay = Time::fromNs(kPropDelayNs);
   const std::vector<Time> expected = {
-      frameTime(first) + propDelay,
-      frameTime(first) + gap + frameTime(second) + propDelay};
+      wireTime(first) + propDelay,
+      wireTime(first) + wireTime(second) + propDelay};
   EXPECT_EQ(expected, arrivals);
 }
 
