@@ -416,6 +416,10 @@ on `main` has the detail.
 
 ### Fixed
 
+- With both `DcqcnConfig.byteCntEnable` and `rpTimersRunWhileLimited`, a DCQCN
+  queue pair that went idle below the line rate kept its timers running to the
+  end of the run; they now stop once it is back at the line rate, as with
+  `byteCntEnable` false.
 - Runs where workloads with and without `qpTemplates` share a NIC no longer
   abort: `fixupSimCfg` renumbers the generated queue pair numbers they repeat.
 - A switch queue that shares its buffer dynamically with an `alpha` above 1

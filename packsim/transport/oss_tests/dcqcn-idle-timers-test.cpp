@@ -239,6 +239,48 @@ TEST_F(DcqcnIdleTimersTest, CnpAfterTheStopStartsTheTimersAgain) {
       rateAfterTicks(cutRate(rateAtStop, alphaAtStop), rateAtStop, 2));
 }
 
+// With byteCntEnable, every rate-increase tick goes through the byte counter's
+// increase; an idle QP's timers still stop once it is back at the line rate.
+// Expected values from an independent model of the reaction point with
+// NVIDIA's defaults, integer rates and the timers running while limited (the
+// diff's test plan gives the model and the run): the window cut at 4 us, then
+// 38 increases, the last at 11,404 us, 1 bps short of 400 Gb/s, where both
+// timers stop with alpha 5.746354457740256e-25. At 11,404 us an alpha tick and
+// the rate tick fall together: the model takes the alpha tick first, the
+// controller the rate tick, so the controller stops one alpha decay earlier.
+TEST_F(DcqcnIdleTimersTest, TimersStopWithTheByteCounterOn) {
+  packsim::thrift::DcqcnConfig cfg;
+  cfg.dcqcnEnable() = true;
+  cfg.byteCntEnable() = true;
+  cfg.rpTimersRunWhileLimited() = true;
+  cfg.rpAlphaFromFirstCnp() = true;
+  cfg.rpCutAtPeriodEnd() = true;
+  cfg.rpAiRate() = 5;
+  cfg.rpMinRate() = 1;
+  cc_ = std::make_unique<DcqcnCongestionControl>(
+      socket_,
+      simCtx_,
+      cfg,
+      /*src=*/FlexDeviceId({1, 10}),
+      /*dst=*/FlexDeviceId({1, 20}),
+      lineRate_,
+      /*smtu=*/kSmtuBytes,
+      /*encapBytes=*/kEncapBytes);
+  cc_->onCongestionSignal();
+  scheduler_.runUntil(Time::fromUs(5));
+  cc_->cancelTimers();
+
+  scheduler_.runUntil(Time::fromUs(20'000));
+  const double alphaAtStop = cc_->alpha();
+  scheduler_.runUntil(Time::fromUs(21'000));
+
+  EXPECT_EQ(cc_->numRateIncreaseEvents(), 38u);
+  EXPECT_EQ(cc_->currentRate().getBps(), lineRate_.getBps() - 1);
+  const double expectedAlphaAtStop = 5.746354457740256e-25 / kG;
+  EXPECT_NEAR(alphaAtStop, expectedAlphaAtStop, expectedAlphaAtStop * 1e-9);
+  EXPECT_EQ(cc_->alpha(), alphaAtStop);
+}
+
 TEST(DcqcnIdleTimersConfigTest, RejectsNoActiveIncrease) {
   packsim::thrift::DcqcnConfig cfg;
   cfg.rpTimersRunWhileLimited() = true;

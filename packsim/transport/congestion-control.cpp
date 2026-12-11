@@ -521,13 +521,13 @@ void DcqcnCongestionControl::rateIncreaseTimer() {
       numTimeBasedRateIncrEvents_);
   if (byteCounterEnabled_) {
     increaseRate(/*isTimerEvent=*/true);
-    return;
-  }
-  numTimeBasedRateIncrEvents_++;
-  if (rpStage_ == RpStageType::FAST_RECOVERY) {
-    fastRecoveryTime();
   } else {
-    activeIncreaseTime();
+    numTimeBasedRateIncrEvents_++;
+    if (rpStage_ == RpStageType::FAST_RECOVERY) {
+      fastRecoveryTime();
+    } else {
+      activeIncreaseTime();
+    }
   }
   if (isIdle_ && isAtLineRate()) {
     cancelRateTimers();
