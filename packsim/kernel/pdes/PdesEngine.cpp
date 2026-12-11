@@ -584,6 +584,9 @@ void PdesEngine::drainEventBacklog(detail::WorkerThread& worker) {
 }
 
 void PdesEngine::queueNewEvents(std::vector<RawEvent*>& events) {
+  // Events of other workers are rarely in this worker's cache. Loading a few
+  // ahead keeps several of those loads in flight instead of one at a time.
+  constexpr std::ptrdiff_t kPrefetchDistance = 8;
   // `next` moves past each event before it is queued, and the guard erases
   // every event before `next` on any exit, so an event whose queueing runs out
   // of memory never stays here for a later drain or a destructor to queue or
@@ -593,6 +596,9 @@ void PdesEngine::queueNewEvents(std::vector<RawEvent*>& events) {
     events.erase(events.begin(), next);
   };
   while (next != events.end()) {
+    if (events.end() - next > kPrefetchDistance) {
+      RawEvent::prefetch(next[kPrefetchDistance]);
+    }
     RawEvent* event = *next++;
     if (event->queueIndex == RawEvent::kCancelled) {
       EventPool::get().push(event);
@@ -658,6 +664,10 @@ void PdesEngine::runContextFrame(
       // here runs.
       event = eventQ.top();
       eventQ.pop();
+      // The new front event usually runs next, and the callback of the event
+      // popped above takes far longer than a load from memory, so the load
+      // completes first.
+      eventQ.prefetchFront();
       if (event->context != context) {
         // Safety check to ensure rebalancing worked correctly
         throw std::runtime_error(

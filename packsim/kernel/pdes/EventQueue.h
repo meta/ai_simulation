@@ -79,6 +79,16 @@ class EventQueue {
   }
 
   /**
+   * Start loading the front event into the cache, so that it is there if it
+   * runs next. Reads nothing from the event itself.
+   */
+  void prefetchFront() const noexcept {
+    if (!heap_.empty()) {
+      RawEvent::prefetch(heap_.front());
+    }
+  }
+
+  /**
    * Remove `event`, which must be in this queue.
    *
    * @param event  Queued event to remove.

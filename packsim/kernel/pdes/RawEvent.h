@@ -11,8 +11,10 @@
 #include <cstdint>
 
 #include <folly/CPortability.h>
+#include <folly/CppAttributes.h>
 #include <folly/Function.h>
 #include <folly/Likely.h>
+#include <folly/lang/Align.h>
 
 namespace packsim::pdes {
 
@@ -69,6 +71,26 @@ struct RawEvent {
 
   inline void setSortId(uint64_t ctxIdx, uint64_t eventId) noexcept {
     sortId = (ctxIdx << kSortIdEventIdBits) | eventId;
+  }
+
+  /**
+   * Start loading every cache line of `event` into the cache. A prefetch never
+   * faults, so `event` need not be a live event.
+   *
+   * @param event  Event to load.
+   */
+  static FOLLY_ALWAYS_INLINE void prefetch(
+      const RawEvent* FOLLY_NONNULL event) noexcept {
+    // An event is not aligned to a cache line, so it may span three lines: its
+    // first and last bytes alone would miss the middle one.
+    static_assert(
+        sizeof(RawEvent) <=
+            2 * folly::hardware_constructive_interference_size + 1,
+        "three prefetches no longer reach every cache line of an event");
+    const auto* const bytes = reinterpret_cast<const char*>(event);
+    __builtin_prefetch(bytes);
+    __builtin_prefetch(bytes + folly::hardware_constructive_interference_size);
+    __builtin_prefetch(bytes + sizeof(RawEvent) - 1);
   }
 
   // Every access to `version` is relaxed. One thread at a time uses an event:
