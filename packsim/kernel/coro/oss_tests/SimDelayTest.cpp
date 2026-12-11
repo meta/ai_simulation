@@ -323,7 +323,7 @@ TEST_F(SimDelayTest, CancelMidLoopStopsLoop) {
 //
 // Companion to CancellableZeroDelayCancelAfterTaskArmsIt below, which
 // exercises the reverse same-tick ordering (task armed first, cancel runs
-// after, in time to remove the queued resume).
+// after, in time to cancel the queued resume).
 TEST_F(SimDelayTest, CancellableZeroDelayCancelScheduledBeforeTaskIsNoOp) {
   Scheduler scheduler;
   SimContext ctx(&scheduler, "zero-cancel", 0, nullptr);
@@ -350,10 +350,10 @@ TEST_F(SimDelayTest, CancellableZeroDelayCancelScheduledBeforeTaskIsNoOp) {
 // SimCancellableDelay: same-tick zero-delay cancel-after-arm. The cancel
 // is scheduled BEFORE the task in the same in-running PDES tick, so by the
 // time the cancel callback runs, the handle has an in-flight zero-delay
-// resume queued at the same logical tick. cancel() must remove the queued
-// resume from PDES AND destroy the suspended frame, even though both the
-// cancel and the resume are at t=0 — the harder "cancel races a same-tick
-// zero-delay resume" case.
+// resume queued at the same logical tick. cancel() must cancel the queued
+// resume, so that it never runs, AND destroy the suspended frame, even though
+// both the cancel and the resume are at t=0 — the harder "cancel races a
+// same-tick zero-delay resume" case.
 //
 // CancelBeforeFirePreventsResume covers the easier different-tick case
 // (cancel at t=50 vs resume at t=100); this test covers the same-tick

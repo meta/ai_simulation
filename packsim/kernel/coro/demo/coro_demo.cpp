@@ -626,8 +626,8 @@ SimTask example13Controller(
   // Run for 175ns (3 ticks should fire at 50, 100, 150).
   co_await simDelay(ctx, Time::fromNs(175));
 
-  // Synchronous cancellation: the pending resume at t=200 is removed from
-  // the PDES queue (semantically equivalent to Scheduler::EventHandle::cancel;
+  // Synchronous cancellation: the pending resume at t=200 is cancelled and
+  // never runs (semantically equivalent to Scheduler::EventHandle::cancel;
   // implementation in SimCancellableDelay::cancel) AND the coroutine frame
   // is destroyed. Verified indirectly via the Final sim time printed below
   // — the loop halts at the cancel rather than running to its next tick.

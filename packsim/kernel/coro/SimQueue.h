@@ -177,7 +177,7 @@ class SimQueue {
 
   /**
    * Tear down the suspended consumer (if any) without delivering an item.
-   * Removes any pending deferred resume from the PDES queue, then destroys
+   * Cancels any pending deferred resume, so that it never runs, then destroys
    * the suspended coroutine frame. Safe to call multiple times and safe
    * when no consumer is suspended (no-op).
    *

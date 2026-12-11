@@ -23,8 +23,8 @@ namespace packsim::coro {
  * Long-lived primitive whose `awaitDelay(ctx, delay)` method returns a
  * cancellable awaitable. The primitive holds the PDES (Parallel Discrete
  * Event Simulation) event handle of the scheduled resume callback AND the
- * suspended coroutine handle, so cancel() can synchronously remove the
- * resume from the PDES queue AND destroy the suspended frame.
+ * suspended coroutine handle, so that cancel() can cancel the resume
+ * synchronously, which then never runs, AND destroy the suspended frame.
  *
  * Use this for periodic-timer patterns where callback code holds a
  * `Scheduler::EventHandle` and calls `cancel()` on it (e.g., the alpha-update
@@ -54,9 +54,10 @@ namespace packsim::coro {
  *
  * cancel() semantics match the existing PDES `Event.cancel()` semantic
  * exactly (see packsim/kernel/pdes/Event.h `Scheduler::EventHandle::cancel`) —
- * the scheduled callback never runs, and the PDES queue is in the same
- * state as if the delay had never been scheduled. As with `Event.cancel()`,
- * call it only on the context passed to awaitDelay(), or between runs.
+ * the scheduled callback never runs, and its event no longer counts as
+ * pending (`EventQueue::size()`), as if the delay had never been scheduled.
+ * As with `Event.cancel()`, call it only on the context passed to
+ * awaitDelay(), or between runs.
  *
  * Non-copyable AND non-movable: owns a `coroutine_handle` whose frame
  * address is fixed, so it must be stored as a long-lived member of the
@@ -105,8 +106,8 @@ class SimCancellableDelay {
   }
 
   /**
-   * Cancel the in-flight delay synchronously. Removes the scheduled resume
-   * from PDES via Scheduler::EventHandle::cancel() (see
+   * Cancel the in-flight delay synchronously. Cancels the scheduled resume
+   * via Scheduler::EventHandle::cancel(), so that it never runs (see
    * packsim/kernel/pdes/Event.h), then destroys the suspended coroutine frame.
    * Safe on a default-constructed instance and safe to call multiple times.
    *
@@ -266,8 +267,8 @@ class SimCancellableDelay {
   // once the toolchain catches up.
 
   // PDES event handle of the scheduled resume callback. Default-constructed =
-  // no in-flight delay. cancel() removes the event from the scheduler's
-  // queue synchronously.
+  // no in-flight delay. cancel() cancels the event synchronously, so that it
+  // never runs.
   Scheduler::EventHandle scheduledResume_;
 
   // Suspended coroutine handle; valid iff a delay is in flight. Cleared

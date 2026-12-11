@@ -115,9 +115,9 @@ namespace packsim::coro {
  *         which must keep counting). The owner must therefore still `cancel()`
  *         / `stop()` the stopwatch — its destructor XCHECKs that no scheduled
  *         resume is in flight (`!scheduledResume_.isActive()`).
- *   - stop() does NOT wake the consumer — it just removes the scheduled resume
- *     from the PDES queue. The consumer stays suspended; future start() or
- *     reset() will re-schedule a resume that eventually wakes them.
+ *   - stop() does NOT wake the consumer — it just cancels the scheduled
+ *     resume, so that it never runs. The consumer stays suspended; future
+ *     start() or reset() will re-schedule a resume that eventually wakes them.
  *
  * Example — implementing replay_timer rule 4 (LLR_ACK frees buffer → reset):
  *
@@ -302,7 +302,7 @@ class SimStopwatch {
 
   /**
    * Stop counting; on the next start() the elapsed counter restarts from
-   * zero. The scheduled resume (if any) is removed from the PDES queue. A
+   * zero. The scheduled resume (if any) is cancelled and never runs. A
    * suspended waiter on `expiration()` is NOT woken — it stays installed;
    * future start() or reset() will re-arm a resume that eventually wakes
    * it.
@@ -321,9 +321,9 @@ class SimStopwatch {
 
   /**
    * Full shutdown teardown: tear down the suspended waiter (destroying its
-   * frame), remove any scheduled resume from PDES, and reset state to
-   * STOPPED. Distinct from stop() — cancel() destroys the waiter; stop()
-   * leaves it suspended.
+   * frame), cancel any scheduled resume, and reset state to STOPPED.
+   * Distinct from stop() — cancel() destroys the waiter; stop() leaves it
+   * suspended.
    *
    * Use this when the stopwatch is being torn down (e.g., owner shutdown),
    * NOT for the SimWaitFirst loser-cancel contract — the Awaitable::cancel
@@ -611,9 +611,8 @@ class SimStopwatch {
   }
 
   /**
-   * Remove any in-flight scheduled resume from the PDES queue. After this,
-   * the lambda will not fire. Safe to call multiple times and safe when no
-   * resume is scheduled.
+   * Cancel any in-flight scheduled resume. After this, the lambda will not
+   * fire. Safe to call multiple times and safe when no resume is scheduled.
    */
   void cancelScheduledResume() noexcept {
     scheduledResume_.cancel();

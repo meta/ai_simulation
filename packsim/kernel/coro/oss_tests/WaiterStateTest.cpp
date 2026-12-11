@@ -163,10 +163,10 @@ TEST_F(WaiterStateTest, CancelDestroysSuspendedFrameAndClearsState) {
   EXPECT_FALSE(resumed) << "cancel must not resume the coroutine";
 }
 
-// cancel() during the deferred-resume pending window removes the queued
-// event from PDES. Without this race-safe removal, the queued lambda would
-// fire against a destroyed coroutine frame (UAF).
-TEST_F(WaiterStateTest, CancelRemovesQueuedDeferredResumeFromPdes) {
+// cancel() during the deferred-resume pending window cancels the queued
+// event, so that it never runs. Otherwise the queued lambda would fire
+// against a destroyed coroutine frame (UAF).
+TEST_F(WaiterStateTest, CancelSkipsQueuedDeferredResume) {
   Scheduler scheduler;
   SimContext ctx(&scheduler, "cancel-deferred", 0, nullptr);
   WaiterState waiter(&ctx, ResumeMode::DEFERRED);
@@ -182,13 +182,13 @@ TEST_F(WaiterStateTest, CancelRemovesQueuedDeferredResumeFromPdes) {
     waiter.notify(); // queues a deferred resume
     EXPECT_TRUE(waiter.has())
         << "deferred resume queued; waiter still installed";
-    waiter.cancel(); // must remove the queued event AND destroy the frame
+    waiter.cancel(); // must cancel the queued event AND destroy the frame
     EXPECT_FALSE(waiter.has());
   });
   scheduler.run();
 
   EXPECT_FALSE(resumed) << "cancel must skip the queued deferred resume";
-  // Only the wrapper event ran; the deferred resume was dequeued by cancel.
+  // Only the wrapper event ran; the cancelled deferred resume never ran.
   EXPECT_EQ(scheduler.getTotalEvents() - baselineEvents, 1u);
 }
 

@@ -909,7 +909,7 @@ TEST(PdesEngine, SameTimeEventsRunInSortIdOrderRatherThanQueueOrder) {
       ElementsAre("scheduled by the context", "scheduled between runs"));
 }
 
-TEST(PdesEngine, CancelFromTheSameContextRemovesTheEventAtOnce) {
+TEST(PdesEngine, CancelFromTheSameContextSkipsTheEventAndEndsItsHandle) {
   auto pdes = PdesEngine(/* lookaheadTimeFs= */ 100, /* numThreads= */ 1);
   SimulationContext context;
   std::vector<std::string> ranEvents;
@@ -951,7 +951,7 @@ TEST(PdesEngine, CancelFromItsOwnCallbackDoesNotStopTheRun) {
   EXPECT_TRUE(finished);
 }
 
-TEST(PdesEngine, CancelBetweenRunsRemovesTheEventAtOnce) {
+TEST(PdesEngine, CancelBetweenRunsUncountsTheEventAndEndsItsHandle) {
   auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
   SimulationContext context;
   const Event event = pdes.scheduleAt(&context, /* timeFs= */ 100, []() {});
@@ -980,7 +980,9 @@ TEST(PdesEngine, CancelBeforeAnyFrameDropsTheEventFromTheBacklog) {
   EXPECT_FALSE(event.isValid());
 }
 
-TEST(PdesEngine, CancelFromTheSameContextRecyclesTheEventForTheNextSchedule) {
+TEST(
+    PdesEngine,
+    CancelFromTheSameContextRecyclesTheEventOnceItReachesTheFront) {
   auto pdes = PdesEngine(/* lookaheadTimeFs= */ 100, /* numThreads= */ 1);
   SimulationContext context;
   Event cancelledEvent;
@@ -988,16 +990,46 @@ TEST(PdesEngine, CancelFromTheSameContextRecyclesTheEventForTheNextSchedule) {
   pdes.scheduleAt(&context, /* timeFs= */ 10, [&]() {
     cancelledEvent = pdes.schedule(/* delayFs= */ 10, []() {});
     cancelledEvent.cancel();
-    nextEvent = pdes.schedule(/* delayFs= */ 10, []() {});
+    // Runs after the cancelled event's time, by which that event has reached
+    // the front of the queue and gone back to the pool.
+    pdes.schedule(/* delayFs= */ 20, [&]() {
+      nextEvent = pdes.schedule(/* delayFs= */ 10, []() {});
+    });
   });
 
   pdes.run();
 
   ASSERT_NE(cancelledEvent.rawEvent, nullptr);
   EXPECT_EQ(nextEvent.rawEvent, cancelledEvent.rawEvent);
-  // Recycling bumps the version; an event freed and allocated again at the
-  // same address would start over at 0.
-  EXPECT_EQ(nextEvent.rawEventVersion, cancelledEvent.rawEventVersion + 1);
+  // Cancelling bumps the version to end the handles, and recycling bumps it
+  // again; an event freed and allocated again at the same address would start
+  // over at 0.
+  EXPECT_EQ(nextEvent.rawEventVersion, cancelledEvent.rawEventVersion + 2);
+}
+
+// A context's frame starts by recycling its cancelled events once they
+// outnumber the rest: the next event scheduled reuses one of them, the last the
+// pool received. Without the compaction they would still be queued, and the
+// next event would reuse the one that ran at time 5.
+TEST(PdesEngine, AFrameStartsByRecyclingCancelledEventsThatOutnumberTheRest) {
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
+  SimulationContext context;
+  std::vector<RawEvent*> cancelled;
+  RawEvent* reused = nullptr;
+  pdes.scheduleAt(&context, /* timeFs= */ 5, [&]() {
+    for (int i = 0; i < 64; ++i) {
+      const Event event = pdes.schedule(/* delayFs= */ 1'000, []() {});
+      cancelled.emplace_back(event.rawEvent);
+      event.cancel();
+    }
+    pdes.schedule(/* delayFs= */ 10, [&]() {
+      reused = pdes.schedule(/* delayFs= */ 1, []() {}).rawEvent;
+    });
+  });
+
+  pdes.run();
+
+  EXPECT_THAT(cancelled, ::testing::Contains(reused));
 }
 
 TEST(PdesEngine, PdesEngineCheckTimeAdvancementDurationZero) {

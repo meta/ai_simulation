@@ -655,19 +655,24 @@ void PdesEngine::runContextFrame(
     }
     // Execute all events that fall within time range.
     worker.currentContext = context;
+    if (UNLIKELY(eventQ.shouldCompact())) {
+      eventQ.compact(
+          [](RawEvent* cancelled) { EventPool::get().push(cancelled); });
+    }
     for (;;) {
       // If no events, we end this frame.
-      if (eventQ.empty() || (eventQ.top()->timeFs >= nextFrameTimeFs_)) {
+      if (eventQ.empty() || (eventQ.frontTimeFs() >= nextFrameTimeFs_)) {
         break;
       }
-      // A cancelled event has already left the queue, so every event popped
-      // here runs.
-      event = eventQ.top();
-      eventQ.pop();
+      event = eventQ.popFront();
       // The new front event usually runs next, and the callback of the event
       // popped above takes far longer than a load from memory, so the load
       // completes first.
       eventQ.prefetchFront();
+      if (event->queueIndex == RawEvent::kCancelled) {
+        EventPool::get().push(event);
+        continue;
+      }
       if (event->context != context) {
         // Safety check to ensure rebalancing worked correctly
         throw std::runtime_error(

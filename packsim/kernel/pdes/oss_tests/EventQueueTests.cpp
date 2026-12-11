@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -34,6 +35,18 @@ std::vector<std::unique_ptr<RawEvent>> makeEvents(
   return events;
 }
 
+// `count` events at distinct times, each with its index as sort id.
+std::vector<std::unique_ptr<RawEvent>> makeEventsAtDistinctTimes(
+    const size_t count) {
+  std::vector<uint64_t> timesFs;
+  timesFs.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    // Queued in an order unrelated to their times.
+    timesFs.emplace_back((i * 37) % count);
+  }
+  return makeEvents(timesFs);
+}
+
 void pushAll(
     EventQueue& queue,
     const std::vector<std::unique_ptr<RawEvent>>& events) {
@@ -42,18 +55,26 @@ void pushAll(
   }
 }
 
-// Empties the queue, returning its events in the order popped.
+// Pops every event still to run, returning the events in the order popped.
+// Cancelled entries after the last of them stay queued.
 std::vector<RawEvent*> popAll(EventQueue& queue) {
   std::vector<RawEvent*> popped;
   while (!queue.empty()) {
-    popped.emplace_back(queue.top());
-    queue.pop();
+    popped.emplace_back(queue.popFront());
   }
   return popped;
 }
 
 std::pair<uint64_t, uint64_t> sortKey(const RawEvent* event) {
   return {event->timeFs, event->sortId};
+}
+
+// The events in run order: by time, then by sort id.
+std::vector<RawEvent*> sortedByKey(std::vector<RawEvent*> events) {
+  std::sort(events.begin(), events.end(), [](RawEvent* lhs, RawEvent* rhs) {
+    return sortKey(lhs) < sortKey(rhs);
+  });
+  return events;
 }
 } // namespace
 
@@ -67,59 +88,155 @@ TEST(EventQueue, PopsByTimeThenSortId) {
   EXPECT_EQ(popAll(queue), expected);
 }
 
-TEST(EventQueue, EraseRemovesOnlyThatEvent) {
+TEST(EventQueue, CancelledEventsComeBackMarkedAndAreNotCounted) {
   const auto events = makeEvents({50, 10, 40, 20, 30});
   EventQueue queue;
   pushAll(queue, events);
 
-  queue.erase(events[1].get()); // the earliest
-  queue.erase(events[2].get()); // one in the middle
-  queue.erase(events[0].get()); // the latest
+  queue.markCancelled(events[1].get()); // the earliest
+  queue.markCancelled(events[2].get()); // one in the middle
+  queue.markCancelled(events[0].get()); // the latest
 
-  EXPECT_EQ(events[1]->queueIndex, RawEvent::kNotQueued);
-  const std::vector<RawEvent*> expected{events[3].get(), events[4].get()};
-  EXPECT_EQ(popAll(queue), expected);
+  EXPECT_EQ(queue.size(), 2);
+  std::vector<RawEvent*> popped;
+  std::vector<uint32_t> states;
+  // The front entry is the cancelled earliest event, so the queue is not empty
+  // while the two live events remain behind it.
+  while (!queue.empty()) {
+    RawEvent* const event = queue.popFront();
+    popped.emplace_back(event);
+    states.emplace_back(event->queueIndex);
+  }
+  const std::vector<RawEvent*> expectedPopped{
+      events[1].get(), events[3].get(), events[4].get()};
+  const std::vector<uint32_t> expectedStates{
+      RawEvent::kCancelled, RawEvent::kNotQueued, RawEvent::kNotQueued};
+  EXPECT_EQ(popped, expectedPopped);
+  EXPECT_EQ(states, expectedStates);
 }
 
-TEST(EventQueue, MatchesASortedSetUnderRandomPushesPopsAndErases) {
+TEST(EventQueue, EmptyWhenOnlyCancelledEventsRemain) {
+  const auto events = makeEvents({10, 20});
+  EventQueue queue;
+  pushAll(queue, events);
+
+  queue.markCancelled(events[0].get());
+  queue.markCancelled(events[1].get());
+
+  EXPECT_TRUE(queue.empty());
+  EXPECT_EQ(queue.size(), 0);
+}
+
+TEST(EventQueue, ShouldCompactOnceCancelledEventsOutnumberTheRest) {
+  constexpr size_t kLive = 100;
+  const auto events = makeEventsAtDistinctTimes(2 * kLive);
+  EventQueue queue;
+  pushAll(queue, events);
+
+  for (size_t i = 0; i < kLive; ++i) {
+    queue.markCancelled(events[i].get());
+  }
+  // As many cancelled as live: not yet.
+  EXPECT_FALSE(queue.shouldCompact());
+  queue.markCancelled(events[kLive].get());
+  EXPECT_TRUE(queue.shouldCompact());
+}
+
+TEST(EventQueue, ShouldNotCompactBelowTheMinimumCancelledCount) {
+  const auto events = makeEventsAtDistinctTimes(10);
+  EventQueue queue;
+  pushAll(queue, events);
+
+  // Nine of ten cancelled, but too few to be worth a pass over the heap.
+  for (size_t i = 0; i < 9; ++i) {
+    queue.markCancelled(events[i].get());
+  }
+  EXPECT_FALSE(queue.shouldCompact());
+}
+
+TEST(EventQueue, CompactReleasesCancelledEventsAndKeepsTheOrder) {
+  const auto events = makeEventsAtDistinctTimes(300);
+  EventQueue queue;
+  pushAll(queue, events);
+  std::vector<RawEvent*> cancelled;
+  std::vector<RawEvent*> live;
+  for (size_t i = 0; i < events.size(); ++i) {
+    if (i % 3 == 0) {
+      live.emplace_back(events[i].get());
+    } else {
+      queue.markCancelled(events[i].get());
+      cancelled.emplace_back(events[i].get());
+    }
+  }
+
+  std::vector<RawEvent*> released;
+  queue.compact([&released](RawEvent* event) { released.emplace_back(event); });
+
+  EXPECT_EQ(sortedByKey(released), sortedByKey(cancelled));
+  EXPECT_EQ(queue.size(), live.size());
+  EXPECT_FALSE(queue.shouldCompact());
+  EXPECT_EQ(popAll(queue), sortedByKey(live));
+}
+
+TEST(EventQueue, ClearReleasesEveryEvent) {
+  const auto events = makeEvents({30, 10, 20});
+  EventQueue queue;
+  pushAll(queue, events);
+  queue.markCancelled(events[1].get());
+
+  std::vector<RawEvent*> released;
+  queue.clear([&released](RawEvent* event) { released.emplace_back(event); });
+
+  const std::vector<RawEvent*> expected{
+      events[0].get(), events[1].get(), events[2].get()};
+  EXPECT_EQ(sortedByKey(released), sortedByKey(expected));
+  EXPECT_TRUE(queue.empty());
+}
+
+TEST(EventQueue, MatchesASortedSetUnderRandomPushesPopsCancelsAndCompacts) {
   // Any fixed seed keeps the operations, and so the test, the same every run.
   constexpr uint32_t kSeed = 7;
   std::mt19937 rng(kSeed);
   std::vector<std::unique_ptr<RawEvent>> events;
-  std::vector<RawEvent*> queued;
-  std::set<std::pair<uint64_t, uint64_t>> expectedKeys;
+  // The queued events still to run, and their keys in run order.
+  std::vector<RawEvent*> live;
+  std::set<std::pair<uint64_t, uint64_t>> liveKeys;
   EventQueue queue;
 
-  for (int step = 0; step < 10'000; ++step) {
-    // Push on half the steps, so the queue grows to dozens of events and many
-    // erases have to move the last event above the erased one.
-    const auto action = rng() % 4;
-    if (action <= 1 || queued.empty()) {
+  for (int step = 0; step < 20'000; ++step) {
+    // Push on half the steps, so the queue grows to dozens of events, and
+    // cancel on a quarter, so compaction has entries to drop.
+    const auto action = rng() % 8;
+    if (action <= 3 || live.empty()) {
       auto& event = events.emplace_back(std::make_unique<RawEvent>());
       // Few distinct times, so the sort id often decides.
       event->timeFs = rng() % 100;
       event->sortId = events.size();
       queue.push(event.get());
-      queued.emplace_back(event.get());
-      expectedKeys.emplace(sortKey(event.get()));
-    } else if (action == 2) {
-      RawEvent* const top = queue.top();
-      ASSERT_EQ(sortKey(top), *expectedKeys.begin());
-      queue.pop();
-      expectedKeys.erase(expectedKeys.begin());
-      std::erase(queued, top);
+      live.emplace_back(event.get());
+      liveKeys.emplace(sortKey(event.get()));
+    } else if (action <= 5) {
+      RawEvent* popped = queue.popFront();
+      while (popped->queueIndex == RawEvent::kCancelled) {
+        popped = queue.popFront();
+      }
+      ASSERT_EQ(sortKey(popped), *liveKeys.begin());
+      liveKeys.erase(liveKeys.begin());
+      std::erase(live, popped);
     } else {
-      const size_t pick = rng() % queued.size();
-      RawEvent* const erased = queued[pick];
-      queue.erase(erased);
-      expectedKeys.erase(sortKey(erased));
-      queued[pick] = queued.back();
-      queued.pop_back();
+      const size_t pick = rng() % live.size();
+      RawEvent* const cancelled = live[pick];
+      queue.markCancelled(cancelled);
+      liveKeys.erase(sortKey(cancelled));
+      live[pick] = live.back();
+      live.pop_back();
     }
-    ASSERT_EQ(queue.size(), expectedKeys.size());
-    if (!expectedKeys.empty()) {
-      ASSERT_EQ(sortKey(queue.top()), *expectedKeys.begin());
+    if (queue.shouldCompact()) {
+      queue.compact([](RawEvent* event) {
+        ASSERT_EQ(event->queueIndex, RawEvent::kCancelled);
+      });
     }
+    ASSERT_EQ(queue.size(), liveKeys.size());
   }
 }
 

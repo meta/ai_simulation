@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <folly/CPortability.h>
+#include <folly/Likely.h>
 #include <folly/logging/xlog.h>
 
 #include "packsim/kernel/pdes/RawEvent.h"
@@ -19,16 +20,23 @@
 namespace packsim::pdes {
 
 /**
- * A context's pending events, earliest first: by time, then by sort id (see
- * EventComparator). A binary heap like std::priority_queue's, which can also
- * remove any queued event: each queued event holds its position in the heap
- * (RawEvent::queueIndex), and the queue rewrites it whenever the event moves.
+ * A context's pending events, earliest first: by time, then by sort id. A heap
+ * of four children per node, whose entries hold each event's time and sort id
+ * beside the event: ordering the heap reads only the heap's own array, never
+ * the events, which lie scattered in memory.
+ *
+ * A cancelled event stays in the heap until it reaches the front: cancelling
+ * marks it (markCancelled), and popFront() hands it back for recycling instead
+ * of running. empty() and size() count only the events still to run. Once
+ * cancelled entries outnumber the rest, compact() drops them all; the engine
+ * checks at the start of each frame of the context (see shouldCompact).
  *
  * Example usage:
  *
  *      EventQueue queue;
  *      queue.push(event);
- *      queue.erase(event); // the event was cancelled
+ *      queue.markCancelled(event); // the event was cancelled
+ *      RawEvent* front = queue.popFront(); // cancelled: recycle, do not run
  *
  * NOTE: Not thread-safe. Only the worker that runs the context touches its
  * queue during a frame; between frames, the thread driving the engine does.
@@ -44,19 +52,20 @@ class EventQueue {
 
   ~EventQueue() = default;
 
-  // True if no event is queued.
+  // True if no queued event is still to run.
   bool empty() const noexcept {
-    return heap_.empty();
+    return heap_.size() == numCancelled_;
   }
 
-  // Number of queued events.
+  // Number of queued events still to run.
   size_t size() const noexcept {
-    return heap_.size();
+    return heap_.size() - numCancelled_;
   }
 
-  // The earliest queued event; the queue must not be empty.
-  RawEvent* top() const noexcept {
-    return heap_.front();
+  // Time of the front entry, which may be a cancelled event; the queue must
+  // not be empty.
+  uint64_t frontTimeFs() const noexcept {
+    return heap_.front().timeFs;
   }
 
   /**
@@ -66,16 +75,84 @@ class EventQueue {
    */
   void push(RawEvent* const event) {
     XDCHECK_EQ(event->queueIndex, RawEvent::kNotQueued);
-    XDCHECK_LT(heap_.size(), RawEvent::kCancelled);
-    heap_.emplace_back(event);
-    siftUp(heap_.size() - 1, event);
+    // The entry is built from these separate values, never from a local Entry:
+    // one passed by reference would be stored to memory field by field and
+    // then copied with a wider load, which cannot take its bytes from several
+    // pending stores and waits for them to reach the cache.
+    const uint64_t timeFs = event->timeFs;
+    const uint64_t sortId = event->sortId;
+    heap_.emplace_back(timeFs, sortId, event);
+    // Marked only once the append, which can throw, has succeeded: an event
+    // left out of the heap must not read as queued, or a cancel would count
+    // an entry the heap does not hold.
+    event->queueIndex = RawEvent::kQueued;
+    siftUp(heap_.size() - 1, timeFs, sortId, event);
   }
 
   /**
-   * Remove the earliest event; the queue must not be empty.
+   * Remove the front entry and hand its event to the caller: to run, or, if it
+   * was cancelled (RawEvent::kCancelled), to recycle. The queue must hold an
+   * entry, which it does whenever it is not empty().
+   *
+   * @return  The event of the front entry.
    */
-  void pop() noexcept {
-    removeAt(0);
+  RawEvent* popFront() noexcept {
+    RawEvent* const event = heap_.front().event;
+    removeFront();
+    if (event->queueIndex == RawEvent::kCancelled) {
+      --numCancelled_;
+    } else {
+      event->queueIndex = RawEvent::kNotQueued;
+    }
+    return event;
+  }
+
+  /**
+   * Mark `event`, queued here, cancelled. It stays in the heap, no longer
+   * counted, until popFront() returns it or compact() drops it.
+   *
+   * @param event  Queued event to cancel.
+   */
+  void markCancelled(RawEvent* const event) noexcept {
+    XDCHECK_EQ(event->queueIndex, RawEvent::kQueued);
+    event->queueIndex = RawEvent::kCancelled;
+    ++numCancelled_;
+  }
+
+  // True if cancelled entries outnumber the events still to run and number
+  // at least kMinCancelledToCompact: a model that restarts a timer by
+  // cancelling and rescheduling it leaves one such entry per restart.
+  bool shouldCompact() const noexcept {
+    return numCancelled_ >= kMinCancelledToCompact && numCancelled_ > size();
+  }
+
+  /**
+   * Drop every cancelled entry and hand its event to `release`. The events
+   * still to run keep their order.
+   *
+   * @param release  Called with each cancelled event. An exception from it
+   *                 would leave some entries both moved and in place, so it
+   *                 terminates the process (noexcept).
+   */
+  template <typename TRelease>
+  void compact(TRelease&& release) noexcept {
+    size_t kept = 0;
+    for (const Entry& entry : heap_) {
+      if (entry.event->queueIndex == RawEvent::kCancelled) {
+        release(entry.event);
+      } else {
+        heap_[kept++] = entry;
+      }
+    }
+    heap_.resize(kept);
+    numCancelled_ = 0;
+    // Floyd's method: restore the order of each subtree, the last parent
+    // first.
+    for (size_t index = kept / kArity + 1; index-- > 0;) {
+      if (index < kept) {
+        siftDownFrom(index);
+      }
+    }
   }
 
   /**
@@ -84,98 +161,206 @@ class EventQueue {
    */
   void prefetchFront() const noexcept {
     if (!heap_.empty()) {
-      RawEvent::prefetch(heap_.front());
+      RawEvent::prefetch(heap_.front().event);
     }
   }
 
   /**
-   * Remove `event`, which must be in this queue.
+   * Remove every entry, cancelled or not, and hand each event to `release`, in
+   * no particular order.
    *
-   * @param event  Queued event to remove.
+   * @param release  Called with each event the queue held.
    */
-  void erase(RawEvent* const event) noexcept {
-    const size_t index = event->queueIndex;
-    XDCHECK_LT(index, heap_.size());
-    XDCHECK_EQ(heap_[index], event);
-    removeAt(index);
+  template <typename TRelease>
+  void clear(TRelease&& release) {
+    for (const Entry& entry : heap_) {
+      release(entry.event);
+    }
+    heap_.clear();
+    numCancelled_ = 0;
   }
 
  private:
+  // An event with the two fields that order it, copied from it when queued.
+  struct Entry {
+    uint64_t timeFs;
+    uint64_t sortId;
+    RawEvent* event;
+  };
+
   /**
-   * Compare two events by when they run: by time, then by sort id.
+   * Compare two entries by when their events run: by time, then by sort id.
    *
-   * @param lhs  Event to compare.
-   * @param rhs  Event to compare it with.
+   * @param lhs  Entry to compare.
+   * @param rhs  Entry to compare it with.
    *
-   * @return     True if `lhs` runs before `rhs`.
+   * @return     True if the event of `lhs` runs before that of `rhs`.
    */
   static FOLLY_ALWAYS_INLINE bool runsBefore(
-      RawEvent* const lhs,
-      RawEvent* const rhs) noexcept {
-    return EventComparator{}(rhs, lhs);
+      const Entry& lhs,
+      const Entry& rhs) noexcept {
+    return runsBefore(lhs.timeFs, lhs.sortId, rhs);
   }
 
   /**
-   * Put `event` at `index` and record the position in the event.
+   * Compare an event, given by its time and sort id, with an entry.
    *
-   * @param index  Position in the heap.
-   * @param event  Event to put there.
+   * @param timeFs  Time of the event.
+   * @param sortId  Sort id of the event.
+   * @param rhs     Entry to compare it with.
+   *
+   * @return        True if the event runs before that of `rhs`.
    */
-  FOLLY_ALWAYS_INLINE void place(
-      const size_t index,
-      RawEvent* const event) noexcept {
-    heap_[index] = event;
-    event->queueIndex = static_cast<uint32_t>(index);
+  static FOLLY_ALWAYS_INLINE bool runsBefore(
+      const uint64_t timeFs,
+      const uint64_t sortId,
+      const Entry& rhs) noexcept {
+    if (LIKELY(timeFs != rhs.timeFs)) {
+      return timeFs < rhs.timeFs;
+    }
+    return sortId < rhs.sortId;
+  }
+
+  // Children per heap node.
+  static constexpr size_t kArity = 4;
+
+  // Cancelled entries below which compact() is not worth its pass over the
+  // heap.
+  static constexpr size_t kMinCancelledToCompact = 64;
+
+  /**
+   * Compare two entries without a branch: a branch on which child runs first
+   * goes either way at random, and each wrong guess costs a pipeline flush.
+   *
+   * @param lhs  Entry to compare.
+   * @param rhs  Entry to compare it with.
+   *
+   * @return     True if the event of `lhs` runs before that of `rhs`.
+   */
+  static FOLLY_ALWAYS_INLINE bool runsBeforeNoBranch(
+      const Entry& lhs,
+      const Entry& rhs) noexcept {
+    const auto lhsKey = (static_cast<unsigned __int128>(lhs.timeFs) << 64) |
+        static_cast<unsigned __int128>(lhs.sortId);
+    const auto rhsKey = (static_cast<unsigned __int128>(rhs.timeFs) << 64) |
+        static_cast<unsigned __int128>(rhs.sortId);
+    return lhsKey < rhsKey;
   }
 
   /**
-   * Remove the event at `index`, which must be a queued position.
+   * Position of the earliest child among the `kArity` children starting at
+   * `first`, all within the heap.
    *
-   * @param index  Position of the event to remove.
+   * @param first  Position of the first child.
+   *
+   * @return       Position of the earliest child.
    */
-  FOLLY_ALWAYS_INLINE void removeAt(const size_t index) noexcept {
-    RawEvent* const last = heap_.back();
-    heap_[index]->queueIndex = RawEvent::kNotQueued;
+  FOLLY_ALWAYS_INLINE size_t
+  earliestOfFullGroup(const size_t first) const noexcept {
+    const size_t left =
+        first + size_t{runsBeforeNoBranch(heap_[first + 1], heap_[first])};
+    const size_t right = first + 2 +
+        size_t{runsBeforeNoBranch(heap_[first + 3], heap_[first + 2])};
+    return runsBeforeNoBranch(heap_[right], heap_[left]) ? right : left;
+  }
+
+  /**
+   * Remove the front entry and restore the heap order. The heap must not be
+   * empty.
+   */
+  FOLLY_ALWAYS_INLINE void removeFront() noexcept {
+    const uint64_t lastTimeFs = heap_.back().timeFs;
+    const uint64_t lastSortId = heap_.back().sortId;
+    RawEvent* const lastEvent = heap_.back().event;
     heap_.pop_back();
-    if (index == heap_.size()) {
+    const size_t size = heap_.size();
+    if (size == 0) {
       return;
     }
-    // Move the hole down to a leaf along the earlier child, then bring the last
-    // event up from there, past `index` if the order needs it: one comparison
-    // per level on the way down, as std::pop_heap does, where a plain sift-down
-    // needs two.
-    size_t hole = index;
-    const size_t size = heap_.size();
-    for (size_t child = 2 * hole + 1; child < size; child = 2 * hole + 1) {
-      if (child + 1 < size && runsBefore(heap_[child + 1], heap_[child])) {
-        ++child;
+    // Move the hole down to a leaf along the earliest child, then bring the
+    // last entry up from there, as std::pop_heap does.
+    size_t hole = 0;
+    for (size_t first = 1; first < size; first = kArity * hole + 1) {
+      size_t earliest = first;
+      if (first + kArity <= size) {
+        earliest = earliestOfFullGroup(first);
+      } else {
+        for (size_t child = first + 1; child < size; ++child) {
+          if (runsBefore(heap_[child], heap_[earliest])) {
+            earliest = child;
+          }
+        }
       }
-      place(hole, heap_[child]);
-      hole = child;
+      heap_[hole] = heap_[earliest];
+      hole = earliest;
     }
-    siftUp(hole, last);
+    siftUp(hole, lastTimeFs, lastSortId, lastEvent);
   }
 
   /**
-   * Place `event`, now in a hole at `index`, by moving later parents down.
+   * Place an event, given field by field (see push()), in a hole at `index`,
+   * by moving later parents down.
    *
-   * @param index  Position of the hole.
-   * @param event  Event to place.
+   * @param index   Position of the hole.
+   * @param timeFs  Time of the event.
+   * @param sortId  Sort id of the event.
+   * @param event   The event.
    */
-  void siftUp(size_t index, RawEvent* const event) noexcept {
+  void siftUp(
+      size_t index,
+      const uint64_t timeFs,
+      const uint64_t sortId,
+      RawEvent* const event) noexcept {
     while (index > 0) {
-      const size_t parent = (index - 1) / 2;
-      if (!runsBefore(event, heap_[parent])) {
+      const size_t parent = (index - 1) / kArity;
+      if (!runsBefore(timeFs, sortId, heap_[parent])) {
         break;
       }
-      place(index, heap_[parent]);
+      heap_[index] = heap_[parent];
       index = parent;
     }
-    place(index, event);
+    Entry& entry = heap_[index];
+    entry.timeFs = timeFs;
+    entry.sortId = sortId;
+    entry.event = event;
   }
 
-  // Binary heap, earliest event at the front.
-  std::vector<RawEvent*> heap_;
+  /**
+   * Move the entry at `index` down past every earlier child, so that its
+   * subtree is a heap if its children's subtrees are.
+   *
+   * @param index  Position of the entry.
+   */
+  void siftDownFrom(const size_t index) noexcept {
+    const Entry entry = heap_[index];
+    const size_t size = heap_.size();
+    size_t hole = index;
+    for (size_t first = kArity * hole + 1; first < size;
+         first = kArity * hole + 1) {
+      size_t earliest = first;
+      if (first + kArity <= size) {
+        earliest = earliestOfFullGroup(first);
+      } else {
+        for (size_t child = first + 1; child < size; ++child) {
+          if (runsBefore(heap_[child], heap_[earliest])) {
+            earliest = child;
+          }
+        }
+      }
+      if (runsBefore(entry, heap_[earliest])) {
+        break;
+      }
+      heap_[hole] = heap_[earliest];
+      hole = earliest;
+    }
+    heap_[hole] = entry;
+  }
+
+  // Heap of kArity children per node, earliest entry at the front.
+  std::vector<Entry> heap_;
+
+  // Entries of cancelled events still in the heap.
+  size_t numCancelled_ = 0;
 };
 
 } // namespace packsim::pdes

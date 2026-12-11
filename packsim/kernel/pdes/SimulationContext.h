@@ -31,11 +31,7 @@ struct SimulationContext {
   SimulationContext& operator=(SimulationContext&&) = delete;
 
   ~SimulationContext() {
-    while (!eventQ.empty()) {
-      auto* event = eventQ.top();
-      eventQ.pop();
-      delete event;
-    }
+    eventQ.clear([](RawEvent* event) { delete event; });
   }
 
   uint64_t nowFs() const noexcept {

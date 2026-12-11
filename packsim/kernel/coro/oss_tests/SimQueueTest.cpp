@@ -248,8 +248,8 @@ TEST_F(SimQueueTest, PushWithoutConsumerAccumulates) {
   EXPECT_FALSE(q.hasWaiter());
 }
 
-// With ResumeMode::DEFERRED, cancel() must remove the in-flight deferred
-// resume from PDES AND destroy the suspended consumer.
+// With ResumeMode::DEFERRED, cancel() must cancel the in-flight deferred
+// resume, so that it never runs, AND destroy the suspended consumer.
 TEST_F(SimQueueTest, CancelDuringInFlightDeferredResume) {
   Scheduler scheduler;
   SimContext ctx(&scheduler, "cancel-in-flight", 0, nullptr);

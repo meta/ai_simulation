@@ -12,9 +12,7 @@
 #include <fmt/format.h>
 #include <folly/logging/xlog.h>
 
-#include "packsim/kernel/pdes/EventPool.h"
 #include "packsim/kernel/pdes/EventQueue.h"
-#include "packsim/kernel/pdes/ObjectAllocator.h"
 #include "packsim/kernel/pdes/RawEvent.h"
 #include "packsim/kernel/pdes/RunningContext.h"
 #include "packsim/kernel/pdes/SimulationContext.h"
@@ -23,11 +21,11 @@ namespace packsim::pdes {
 
 namespace {
 /**
- * Cancel `event` at once: remove it from its context's queue and recycle it,
- * or, while it is outside the queue, mark it cancelled. Call it only on the
- * thread that runs the event's context, or between runs: the workers fill
- * their queues between frames. Recycling can run out of memory, which
- * terminates the process.
+ * Cancel `event` at once by marking it cancelled. A queued event's handles end
+ * and its callback is destroyed now; the event stays in its context's queue
+ * until it reaches the front or the queue drops cancelled entries
+ * (EventQueue::compact()). Call it only on the thread that runs the event's
+ * context, or between runs: the workers fill their queues between frames.
  *
  * @param event  Event to cancel, still under the version of the handle used.
  */
@@ -43,9 +41,13 @@ void cancelNow(RawEvent& event) noexcept {
       event.queueIndex = RawEvent::kCancelled;
       return;
     default:
-      event.context->eventQ.erase(&event);
-      RawEvent* cancelled = &event;
-      EventPool::get().push(cancelled);
+      // The event stays in its context's queue until it reaches the front,
+      // where its worker recycles it, or until the queue drops cancelled
+      // entries (EventQueue::compact()). As recycling would, end the handles
+      // now and destroy what the callback holds.
+      event.context->eventQ.markCancelled(&event);
+      event.endHandles();
+      event.func = nullptr;
   }
 }
 } // namespace
@@ -57,7 +59,7 @@ void Event::cancel() const noexcept {
   // terminating from inside a noexcept call.
   static_assert(noexcept(std::declval<const Event&>().isValid()));
   if (isValid()) {
-    // From another context, removing the event would change a queue that
+    // From another context, marking the event would change a queue that
     // another worker may be using (see the NOTE on Event).
     XDCHECK(
         RunningContext::get() == nullptr ||

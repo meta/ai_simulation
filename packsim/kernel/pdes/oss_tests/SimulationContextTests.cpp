@@ -6,7 +6,9 @@
  */
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -63,6 +65,24 @@ TEST(SimulationContext, DestructorDrainsPendingEvents) {
   // drain; the destructor then frees it (any leak/use-after-free is caught by
   // ASAN).
   EXPECT_EQ(ctx.eventQ.size(), 1u);
+}
+
+TEST(SimulationContext, DestructorFreesACancelledEventStillQueued) {
+  auto owned = std::make_shared<int>(0);
+  const std::weak_ptr<int> watch = owned;
+  {
+    SimulationContext ctx("drain-cancelled");
+    auto* const event = new RawEvent();
+    // Marking the event cancelled leaves its callable in place, so the
+    // callable's state lives exactly as long as the event.
+    event->func = [held = std::move(owned)]() {};
+    ctx.eventQ.push(event);
+    ctx.eventQ.markCancelled(event);
+    // Not counted, but still queued: the destructor must free it as well.
+    EXPECT_EQ(ctx.eventQ.size(), 0u);
+  }
+
+  EXPECT_TRUE(watch.expired());
 }
 
 } // namespace packsim::pdes

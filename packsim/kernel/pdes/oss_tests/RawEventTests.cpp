@@ -6,8 +6,6 @@
  */
 
 #include <cstdint>
-#include <queue>
-#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -40,41 +38,6 @@ TEST(RawEvent, ResetClearsFieldsAndBumpsVersion) {
   EXPECT_FALSE(static_cast<bool>(event.func));
   EXPECT_EQ(event.context, nullptr);
   EXPECT_EQ(event.version.load(), versionBefore + 1);
-}
-
-TEST(EventComparator, OrdersByAscendingTime) {
-  RawEvent late;
-  late.timeFs = 30;
-  RawEvent early;
-  early.timeFs = 10;
-  RawEvent mid;
-  mid.timeFs = 20;
-
-  std::priority_queue<RawEvent*, std::vector<RawEvent*>, EventComparator> pq;
-  pq.push(&late);
-  pq.push(&early);
-  pq.push(&mid);
-
-  EXPECT_EQ(pq.top(), &early);
-  pq.pop();
-  EXPECT_EQ(pq.top(), &mid);
-  pq.pop();
-  EXPECT_EQ(pq.top(), &late);
-}
-
-TEST(EventComparator, BreaksTiesByAscendingSortId) {
-  RawEvent higherSortId;
-  higherSortId.timeFs = 5;
-  higherSortId.sortId = 100;
-  RawEvent lowerSortId;
-  lowerSortId.timeFs = 5;
-  lowerSortId.sortId = 50;
-
-  std::priority_queue<RawEvent*, std::vector<RawEvent*>, EventComparator> pq;
-  pq.push(&higherSortId);
-  pq.push(&lowerSortId);
-
-  EXPECT_EQ(pq.top(), &lowerSortId);
 }
 
 } // namespace packsim::pdes

@@ -105,7 +105,7 @@ TEST_F(SimStopwatchTest, ResetWhileRunningRezerosElapsed) {
   EXPECT_EQ(*wakeNs, 150);
 }
 
-// stop() while RUNNING removes the scheduled resume. The waiter stays
+// stop() while RUNNING cancels the scheduled resume. The waiter stays
 // suspended (no resume fires). To verify, race the expiration against a
 // timeout: the timeout wins because the stopwatch never expires.
 TEST_F(SimStopwatchTest, StopWhileRunningPreventsExpiration) {
@@ -120,7 +120,7 @@ TEST_F(SimStopwatchTest, StopWhileRunningPreventsExpiration) {
   };
 
   ctx_->scheduleNow([&]() { task(); });
-  // At t=50, stop the stopwatch — its scheduled resume at t=100 is removed.
+  // At t=50, stop the stopwatch — its scheduled resume at t=100 is cancelled.
   // The race resolves on the timeout(200) instead.
   ctx_->schedule(Time::fromNs(50), [&]() { sw.stop(); });
 
@@ -427,7 +427,7 @@ TEST_F(SimStopwatchTest, StopBeforeDestructionIsClean) {
   EXPECT_NO_FATAL_FAILURE({
     SimStopwatch sw(ctx_.get(), Time::fromNs(100));
     sw.start();
-    sw.stop(); // remove scheduled resume; clean for destruction
+    sw.stop(); // cancel the scheduled resume; clean for destruction
     // Destructor's XCHECKs see no waiter and no queued resume.
   });
   // Scheduler had a queued resume that was cancelled before scheduler.run();

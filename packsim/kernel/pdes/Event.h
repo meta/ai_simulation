@@ -45,8 +45,8 @@ namespace packsim::pdes {
  * runs a context: rebalancing reassigns contexts between frames, and work
  * sharing lets another worker run a context's frame once every worker has
  * queued that frame's events. The accessors rely on this rule and use relaxed
- * atomics (see RawEvent::reset()); a handle used from another worker during a
- * frame races the event under any memory order.
+ * atomics (see RawEvent::endHandles()); a handle used from another worker
+ * during a frame races the event under any memory order.
  */
 struct Event {
   Event() = default;
@@ -56,15 +56,17 @@ struct Event {
         rawEventVersion(rawEventPtr->version.load(std::memory_order_relaxed)) {}
 
   /**
-   * Stop the event's callback from running: remove the event from its
-   * context's queue and recycle it at once, which destroys the callback and
-   * everything it holds. An event still waiting in a backlog or an outbox is
-   * only marked, and recycled when it is moved out of there. No-op on a
-   * default-constructed handle, on a stale handle (the event already ran or
-   * was cancelled and its slot was recycled), and on an already-cancelled
-   * event, so callers need not check isActive() first. Called from the event's
-   * own callback, it does not stop that run; it only makes isActive() return
-   * false.
+   * Stop the event's callback from running. A queued event's callback, and
+   * everything it holds, is destroyed at once; the event stays in its
+   * context's queue, no longer counted, until it reaches the front, where its
+   * worker recycles it, or until the queue drops cancelled entries
+   * (EventQueue::compact()). An event still waiting in a backlog or an outbox
+   * is only marked, and recycled, callback and all, when it is moved out of
+   * there. No-op on a default-constructed handle, on a stale handle (the event
+   * already ran or was cancelled and its slot was recycled), and on an
+   * already-cancelled event, so callers need not check isActive() first.
+   * Called from the event's own callback, it does not stop that run; it only
+   * makes isActive() return false.
    */
   void cancel() const noexcept;
 

@@ -13,7 +13,6 @@
 #include <folly/CPortability.h>
 #include <folly/CppAttributes.h>
 #include <folly/Function.h>
-#include <folly/Likely.h>
 #include <folly/lang/Align.h>
 
 namespace packsim::pdes {
@@ -51,18 +50,23 @@ struct RawEvent {
   // 4 bytes
   std::atomic_uint32_t version{0};
 
-  // Position of this event in its context's queue (see EventQueue). Outside
-  // the queue, while the event waits in a backlog or an outbox, or runs, it is
-  // kNotQueued, or kCancelled once the event is cancelled there.
+  // Where the event is: kQueued in its context's queue, kNotQueued while it
+  // waits in a backlog or an outbox, or runs, and kCancelled once it is
+  // cancelled, wherever it is (see EventQueue::markCancelled).
   // 4 bytes
   uint32_t queueIndex = kNotQueued;
 
   // queueIndex of an active event outside its context's queue.
   static constexpr uint32_t kNotQueued = UINT32_MAX;
 
-  // queueIndex of an event cancelled outside its context's queue: the thread
-  // that moves new events into their queues recycles it instead of queueing
-  // it, and one already running finishes that run.
+  // queueIndex of an active event in its context's queue.
+  static constexpr uint32_t kQueued = 0;
+
+  // queueIndex of a cancelled event. One in its context's queue stays there
+  // until it reaches the front, where its worker recycles it, or until the
+  // queue drops cancelled entries (EventQueue::compact()); the thread that
+  // moves new events into their queues recycles one it finds instead of
+  // queueing it; one already running finishes that run.
   static constexpr uint32_t kCancelled = kNotQueued - 1;
 
   // Number of low-order bits of sortId reserved for the per-context event id;
@@ -107,9 +111,14 @@ struct RawEvent {
   // same rule, and no thread reads it while another may write it, so it is a
   // plain field. A handle used from another thread within a frame races the
   // event under any memory order.
-  void reset() {
+  void endHandles() noexcept {
     version.store(
         version.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  }
+
+  // End the handles and clear the event for reuse.
+  void reset() {
+    endHandles();
     sortId = 0;
     timeFs = 0;
     func = nullptr;
@@ -122,16 +131,5 @@ static_assert(
     sizeof(RawEvent) <= 96,
     "RawEvent outgrew 96 bytes; keep func first so that its 16-byte alignment "
     "adds no padding");
-
-struct EventComparator {
-  FOLLY_ALWAYS_INLINE bool operator()(
-      RawEvent* const& lhs,
-      RawEvent* const& rhs) const noexcept {
-    if (LIKELY(lhs->timeFs != rhs->timeFs)) {
-      return lhs->timeFs > rhs->timeFs;
-    }
-    return lhs->sortId > rhs->sortId;
-  }
-};
 
 } // namespace packsim::pdes

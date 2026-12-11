@@ -202,8 +202,8 @@ class SimSignal {
   }
 
   /**
-   * Tear down the suspended waiter (if any) without resuming it. Removes
-   * any pending deferred resume from the PDES queue, then destroys the
+   * Tear down the suspended waiter (if any) without resuming it. Cancels
+   * any pending deferred resume, so that it never runs, then destroys the
    * suspended coroutine frame. Safe to call multiple times and safe when
    * no waiter is suspended (no-op).
    *

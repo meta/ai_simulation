@@ -238,7 +238,7 @@ TEST_F(SimWaitFirstTest, LoserDelayDoesNotFireAfterResolution) {
   // Resolved at delayA's expiration (50ns), NOT delayB's.
   EXPECT_EQ(*resolvedAtNs, 50);
   // Final sim-time should also not have advanced to delayB's expiration —
-  // confirms delayB's event was actually removed from PDES.
+  // confirms delayB's event was cancelled and never ran.
   EXPECT_LT(ctx_->nowNs(), 5000);
   EXPECT_FALSE(delayA.hasInFlight());
   EXPECT_FALSE(delayB.hasInFlight());

@@ -381,13 +381,15 @@ on `main` has the detail.
 - `RoceSocketBase::fetchDataAndSend` takes the `Message` instead of its
   sequence number and WRITE fields, and whether the bytes start the message;
   an override must change with it.
-- `Scheduler::EventHandle::cancel()` now removes the event from its context's
-  queue at once, instead of leaving it queued until its time. A timer re-armed
-  by cancelling and rescheduling its event no longer leaves one dead event per
-  re-arm, so such runs need less memory; results do not change. For an event in
-  its context's queue, the handle reads as stale at once, so `getEventTimeFs()`
-  returns 0. Debug builds abort when a context cancels another context's event
-  during a run.
+- `Scheduler::EventHandle::cancel()` of an event in its context's queue now
+  destroys the event's callback and ends its handles at once, so
+  `getEventTimeFs()` returns 0. The event stays queued, marked cancelled, until
+  it reaches the front, or until the context's cancelled events number at least
+  64 and outnumber the rest, when the engine drops them all at the start of a
+  frame. This bounds the dead events that a timer leaves behind when it is
+  restarted by cancelling and rescheduling its event. Results do not change.
+  Debug builds abort when a context cancels another context's event during a
+  run.
 - `SimpleNicDatapath` can no longer be copied or moved, since it may hold the
   event that ends a busy period; hold it by pointer.
 - `RoceSocketBase::ackRcvd` takes the receive credit the ACK carries, and
@@ -428,14 +430,19 @@ on `main` has the detail.
   nothing in PackSim calls any more. A pending event's due time is still on its
   handle, `Scheduler::EventHandle::getEventTimeFs()`.
 - `RawEvent::isActive` in `packsim/kernel/pdes/Event.h`. `RawEvent::queueIndex`
-  records the event's position in its context's queue, or that it was cancelled
-  outside it.
+  records whether the event is in its context's queue, and whether it was
+  cancelled.
 - `PdesEngine::eventPool()` in `packsim/kernel/pdes/PdesEngine.h`.
   `EventPool::get()`, in `packsim/kernel/pdes/EventPool.h`, returns the same
   per-thread pool.
 - `SimpleMemory::getReadDelayNs`, both forms. `SimpleMemory::getReadTiming`
   times a read instead, with the fixed latency the caller gives, and returns its
   transfer time beside its delay.
+- `EventComparator` in `packsim/kernel/pdes/RawEvent.h`, and `EventQueue::top()`,
+  `pop()` and `erase()` in `packsim/kernel/pdes/EventQueue.h`. `frontTimeFs()`
+  and `popFront()` read and take a queue's earliest event, and a cancelled event
+  stays queued, marked by `markCancelled()`, until it reaches the front or
+  `compact()` drops it.
 
 ### Fixed
 

@@ -49,8 +49,8 @@ static_assert(
  * (ResumeMode::DEFERRED) — bounding stack depth on long producer chains.
  *
  * The deferred path is the one with subtle invariants:
- *   - We track the scheduled event handle so cancel() can synchronously remove
- *     the in-flight resume from the PDES queue, closing the race where
+ *   - We track the scheduled event handle so cancel() can synchronously cancel
+ *     the in-flight resume, which then never runs, closing the race where
  *     the queued lambda still captures a coroutine handle that cancel()
  *     would otherwise destroy.
  *   - Multiple notify() calls before the lambda fires schedule ONE resume
@@ -222,8 +222,8 @@ class WaiterState {
   }
 
   /**
-   * Tear down the suspended waiter (if any) without resuming it. Removes
-   * any pending deferred resume from the PDES queue, then destroys the
+   * Tear down the suspended waiter (if any) without resuming it. Cancels
+   * any pending deferred resume, so that it never runs, then destroys the
    * suspended coroutine frame. Safe to call multiple times and safe when
    * no waiter is suspended (no-op).
    *

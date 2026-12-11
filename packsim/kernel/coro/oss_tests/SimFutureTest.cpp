@@ -225,8 +225,8 @@ TEST_F(SimFutureTest, DefaultDirectResumeIsTrue) {
   scheduler.run();
 }
 
-// With ResumeMode::DEFERRED, cancel() must remove the in-flight deferred
-// resume from PDES AND destroy the suspended frame.
+// With ResumeMode::DEFERRED, cancel() must cancel the in-flight deferred
+// resume, so that it never runs, AND destroy the suspended frame.
 TEST_F(SimFutureTest, CancelDuringInFlightDeferredResume) {
   Scheduler scheduler;
   SimContext ctx(&scheduler, "cancel-in-flight", 0, nullptr);

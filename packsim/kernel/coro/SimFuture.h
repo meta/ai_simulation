@@ -42,8 +42,8 @@ namespace packsim::coro {
  *     }
  *
  * Teardown: if the producer never resolves and the future owner needs to
- * destroy the primitive, call `cancel()` first — it synchronously removes
- * any pending deferred resume from the PDES queue and destroys the
+ * destroy the primitive, call `cancel()` first — it synchronously cancels
+ * any pending deferred resume, which then never runs, and destroys the
  * suspended coroutine frame. The awaitable does not detach itself if that
  * frame is destroyed any other way (e.g. `SimScopedTask::reset()`), so the
  * future would keep the freed handle; see "Teardown contract" in
@@ -176,8 +176,8 @@ class SimFuture<void> {
   }
 
   /**
-   * Tear down the suspended waiter (if any) without resuming it. Removes
-   * any pending deferred resume from the PDES queue, then destroys the
+   * Tear down the suspended waiter (if any) without resuming it. Cancels
+   * any pending deferred resume, so that it never runs, then destroys the
    * suspended coroutine frame. Safe to call multiple times and safe when
    * no waiter is suspended (no-op).
    *

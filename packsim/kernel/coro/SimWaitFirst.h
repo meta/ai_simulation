@@ -166,7 +166,7 @@ struct WaitFirstState {
     //   1. If we resumed parent first, parent could destruct the
     //      SimWaitFirstAwaitable (and this state) before we got to cancel
     //      losers — leaving cancellers[] dangling.
-    //   2. Synchronous cancel guarantees losers' PDES events are removed
+    //   2. Synchronous cancel guarantees losers' PDES events never run
     //      and loser child frames are destroyed before the parent runs;
     //      no chance of a stale resume firing into a destroyed state.
     for (std::size_t i = 0; i < N; ++i) {
@@ -442,7 +442,7 @@ class SimWaitFirstAwaitable {
  *
  * On the winner's resolution, each loser's primitive is cancelled via
  * `simWaitFirstCancel(operand)` (ADL free function). The cancel call:
- *   1. Removes any in-flight scheduled resume from the PDES queue.
+ *   1. Cancels any in-flight scheduled resume, so that it never runs.
  *   2. Destroys the suspended child coroutine frame for that operand.
  *
  * Supported operand types (built-in adapters):
