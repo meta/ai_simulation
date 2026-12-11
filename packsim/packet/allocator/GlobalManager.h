@@ -9,15 +9,14 @@
 
 #include <cstddef>
 #include <type_traits>
-#include <typeindex>
-#include <typeinfo>
 #include <utility>
 #include <vector>
 
 #include <folly/CppAttributes.h>
-#include <folly/container/F14Map.h>
-#include <folly/container/HeterogeneousAccess.h>
+#include <folly/Likely.h>
+#include <folly/Utility.h>
 #include <folly/lang/Hint.h>
+#include <folly/logging/xlog.h>
 
 #include "packsim/packet/base.h"
 #include "packsim/packet/type_mapper.h"
@@ -54,9 +53,20 @@ class PacketAllocator {
 
   template <typename T>
   T* FOLLY_NONNULL pop() {
-    auto& pool = objects_[typeid(T)];
+    constexpr PacketType kType = PacketEnumMapper<T>::value;
+    // Two classes mapped to one type would share a pool, and pop() would hand
+    // out a packet of one class as the other.
+    static_assert(
+        std::is_same_v<typename PacketTypeMapper<kType>::type, T>,
+        "the type mapper must map a class's type back to that class");
+    auto& pool = sparesOf(kType);
     if (pool.empty()) {
-      return new T();
+      T* const packet = new T();
+      // push() files a packet by its type, so a class whose constructor set
+      // another type would land in another class's pool.
+      XCHECK(packet->pktType == kType)
+          << "a packet class's constructor must set its own type";
+      return packet;
     }
     auto ret = static_cast<T*>(pool.back());
     pool.pop_back();
@@ -64,17 +74,18 @@ class PacketAllocator {
   }
 
   /**
-   * File a packet under its most-derived type.
+   * File a packet under its type.
    *
-   * Keying on `typeid(*ptr)` rather than on a caller-supplied type is what
-   * makes `pop<T>()`'s `static_cast<T*>` sound: a pointer only ever lands in
-   * T's pool if the object it points at really is a T. A pool that already
-   * holds `maxSparePerType` packets of that type deletes `ptr` instead.
+   * `pktType` names the packet's class: the class's constructor sets it, and
+   * nothing can change it. That is what makes `pop<T>()`'s `static_cast<T*>`
+   * sound: a pointer only lands in T's pool if the object it points at really
+   * is a T. A pool that already holds `maxSparePerType` packets of that type
+   * deletes `ptr` instead.
    *
    * @param ptr  Packet to return to the pool.
    */
   void push(Packet* FOLLY_NONNULL ptr) {
-    auto& pool = objects_[typeid(*ptr)];
+    auto& pool = sparesOf(ptr->pktType);
     if (pool.size() >= maxSparePerType_) {
       delete ptr;
       return;
@@ -83,7 +94,7 @@ class PacketAllocator {
   }
 
   ~PacketAllocator() {
-    for (auto& [_, pool] : objects_) {
+    for (auto& pool : pools_) {
       for (auto& p : pool) {
         delete p;
       }
@@ -91,9 +102,26 @@ class PacketAllocator {
   }
 
  private:
+  /**
+   * The spares of packets of `type`, at the index of the type's value in
+   * `pools_`, which grows to hold it on its first use.
+   *
+   * @param type  Type of the packets.
+   *
+   * @return      The spares, valid until the next call.
+   */
+  std::vector<Packet*>& sparesOf(const PacketType type) {
+    const size_t index = folly::to_underlying(type);
+    if (FOLLY_UNLIKELY(index >= pools_.size())) {
+      pools_.resize(index + 1);
+    }
+    return pools_[index];
+  }
+
   // Most spares kept of each packet type.
   const size_t maxSparePerType_;
-  folly::F14FastMap<std::type_index, std::vector<Packet*>> objects_;
+  // Spares, one list per packet type, at the index of the type's value.
+  std::vector<std::vector<Packet*>> pools_;
 };
 } // namespace detail
 
@@ -139,8 +167,8 @@ class GlobalManager {
    * Return a packet previously taken using the methods above to this thread's
    * pool, which deletes it if it already holds its maximum of that type.
    *
-   * The pool is keyed on the packet's C++ type, which it reads off the object
-   * itself.
+   * The pool is keyed on the packet's type, `pkt->pktType`, which the
+   * packet's class sets at construction.
    *
    * @param pkt Pointer to the packet to return to the pool
    */

@@ -29,7 +29,8 @@ TEST(GlobalManagerTests, TestTakeAndReturn) {
 }
 
 // Counts its destructions, so a test can tell a packet the pool deleted from
-// one it kept.
+// one it kept. It keeps the type that `Packet` sets, so the pool files it, and
+// `pop<Packet>()` returns it, as a plain `Packet`.
 struct CountedPacket : Packet {
   ~CountedPacket() override {
     ++destroyedCount;
@@ -53,8 +54,8 @@ TEST(PacketAllocatorTests, DeletesPacketsReturnedPastTheCap) {
 
   // Assert: the third was deleted, and the two kept come back newest first.
   EXPECT_EQ(CountedPacket::destroyedCount, 1);
-  auto* const newest = allocator.pop<CountedPacket>();
-  auto* const oldest = allocator.pop<CountedPacket>();
+  auto* const newest = allocator.pop<Packet>();
+  auto* const oldest = allocator.pop<Packet>();
   EXPECT_EQ(newest, packets[1]);
   EXPECT_EQ(oldest, packets[0]);
   // Delete what came back: if the cap failed, the pool still holds a packet,
