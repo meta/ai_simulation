@@ -419,6 +419,8 @@ on `main` has the detail.
 - `Packet::pktType` is `const`: each packet class's constructor sets its own
   type, and nothing can change it afterwards. Packets can no longer be
   assigned, and `createPacket` no longer writes the type.
+- `EthernetChannel::sendPacket()` in `packsim/link-layer/eth-channel.h` takes
+  as `dst` only one of the channel's two ports, and needs both attached.
 
 ### Deprecated
 

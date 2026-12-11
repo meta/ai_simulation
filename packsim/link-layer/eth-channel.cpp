@@ -16,6 +16,7 @@
 #include <folly/logging/xlog.h>
 #include <folly/portability/GFlags.h>
 
+#include "packsim/kernel/sim-context.h"
 #include "packsim/link-layer/eth-port.h"
 #include "packsim/link-layer/wire-trace-flag.h"
 #include "packsim/packet/base.h"
@@ -77,12 +78,13 @@ EthernetChannel::EthernetChannel(
 EthernetChannel::EthernetChannel(const uint64_t delayNs)
     : EthernetChannel(makeFlexLinkDelayConfig(delayNs), 0, 1) {}
 
-void EthernetChannel::attach(EthernetPort* port) {
+void EthernetChannel::attach(EthernetPort* FOLLY_NONNULL port) {
   if (numAttached_ >= kNumEnds) {
     throw std::runtime_error(
         "EthernetChannel::attach: both ends of the channel are already connected");
   }
 
+  endCtxs_.at(numAttached_) = port->getSimCtx();
   ends_.at(numAttached_++) = port;
 
   // Schedule flap if configured. This needs to be done in the context of each
@@ -125,9 +127,15 @@ Scheduler::EventHandle EthernetChannel::sendPacket(
     const EthernetFrame& frame,
     EthernetPort* FOLLY_NONNULL dst,
     Time pktDelay) const {
-  // Always schedule receive - BER check happens in doReceive
-  return dst->getSimCtx()->schedule(
-      pktDelay, &EthernetPort::receive, dst, frame);
+  XDCHECK(dst == ends_[0] || dst == ends_[1])
+      << "dst must be one of the two attached ports";
+  const size_t dstEnd = (dst == ends_[0]) ? 0 : 1;
+  // Schedule through the scheduler of the other end's context, which every
+  // context shares. When scheduleRemoteReceive() sends, that is the sender's
+  // context, so the only data of the receiving side read here is its context's
+  // thread assignment.
+  return endCtxs_[1 - dstEnd]->getScheduler()->scheduleAfter(
+      endCtxs_[dstEnd], pktDelay, &EthernetPort::receive, dst, frame);
 }
 
 EthernetPort* FOLLY_NONNULL

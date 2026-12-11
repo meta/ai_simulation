@@ -26,6 +26,7 @@ enum class ChannelState {
 };
 
 class EthernetPort;
+struct SimContext;
 
 /**
  * The cable between two EthernetPorts: the propagation delay a frame
@@ -57,7 +58,7 @@ class EthernetChannel {
    *
    * @throw std::runtime_error if both ends are already connected.
    */
-  void attach(EthernetPort* port);
+  void attach(EthernetPort* FOLLY_NONNULL port);
 
   /**
    * Begin local wire serialization. Samples the propagation delay at
@@ -125,6 +126,19 @@ class EthernetChannel {
       EthernetPort* FOLLY_NONNULL src,
       Time delayUntilReceive) const;
 
+  /**
+   * Schedule the receive of `frame` at `dst`, one of the two ports attached to
+   * this channel, after `pktDelay`. Unlike scheduleRemoteReceive(), it does not
+   * resolve a peer: `dst` may be the sending port itself. Both ends must be
+   * attached.
+   *
+   * @param frame     Frame whose receive event will fire on `dst`.
+   * @param dst       Port that receives `frame`.
+   * @param pktDelay  Sim-time until `dst` receives `frame`.
+   * @return          Handle of the scheduled receive, owned by `dst`'s
+   *                  context: use it only from that context or while the
+   *                  engine is not running.
+   */
   Scheduler::EventHandle sendPacket(
       const EthernetFrame& frame,
       EthernetPort* FOLLY_NONNULL dst,
@@ -182,6 +196,10 @@ class EthernetChannel {
   uint8_t numAttached_{0};
   // The port at end 0 and end 1, in attach order; null until attached.
   std::array<EthernetPort*, kNumEnds> ends_{nullptr, nullptr};
+  // The context of the port at each end. Scheduling a receive reads it here,
+  // next to `ends_`, which it reads for every frame anyway: in the receiving
+  // port it is on a line that the sending core usually does not hold.
+  std::array<SimContext*, kNumEnds> endCtxs_{nullptr, nullptr};
 };
 
 } // namespace packsim

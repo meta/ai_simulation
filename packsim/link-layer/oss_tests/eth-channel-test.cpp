@@ -13,11 +13,13 @@
 #include <stdexcept>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include <folly/portability/GFlags.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "packsim/kernel/pdes/RunningContext.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
@@ -264,6 +266,66 @@ TEST_F(EthChannelTest, SendPacketDeliversToExplicitDestination) {
   ASSERT_EQ(port1RecvQ_.size(), 1u);
   EXPECT_EQ(port1RecvQ_.front().timeNs, deliveryDelay.getNs());
   EXPECT_EQ(port2RecvQ_.size(), 0u);
+}
+
+/**
+ * A receiving port on a context of its own, which the engine may run on another
+ * worker, recording the context each of its receives runs on.
+ */
+class EthChannelTwoContextsTest : public EthChannelTest {
+ protected:
+  void SetUp() override {
+    EthChannelTest::SetUp();
+    farObserver_.setOnPacketRcvdCallback(
+        [this](EthernetPort&, const PacketPtr&) {
+          receiveContexts_.emplace_back(pdes::RunningContext::get());
+        });
+    farObserver_.setOnPacketSentCallback(
+        [](EthernetPort&, const PacketPtr&) {});
+    farPort_ = std::make_unique<EthernetPort>(&farCtx_, kDataRate);
+    farPort_->setObserver(&farObserver_);
+  }
+
+  // Send one frame from port1_ over `channel` and run the engine.
+  void sendFromPort1(EthernetChannel& channel) {
+    const auto pkt = createPacket<PacketType::UDP>(kPayloadBytes);
+    simCtx_.scheduleNow([this, &channel, pkt]() {
+      channel.scheduleRemoteReceive(
+          {.pkt = pkt}, port1_.get(), Time::fromNs(500));
+    });
+    scheduler_.run();
+  }
+
+  SimContext farCtx_{&scheduler_, /*seed=*/1};
+  std::vector<const pdes::SimulationContext*> receiveContexts_;
+  LambdaPortObserver farObserver_;
+  std::unique_ptr<EthernetPort> farPort_;
+};
+
+TEST_F(
+    EthChannelTwoContextsTest,
+    ReceiveRunsOnTheContextOfAPeerAttachedSecond) {
+  EthernetChannel channel(
+      makeDelayConfig(0), /*flapDelayNs=*/0, kBerDisabledLog10);
+  port1_->attach(&channel);
+  farPort_->attach(&channel);
+
+  sendFromPort1(channel);
+
+  const std::vector<const pdes::SimulationContext*> expected{&farCtx_};
+  EXPECT_EQ(receiveContexts_, expected);
+}
+
+TEST_F(EthChannelTwoContextsTest, ReceiveRunsOnTheContextOfAPeerAttachedFirst) {
+  EthernetChannel channel(
+      makeDelayConfig(0), /*flapDelayNs=*/0, kBerDisabledLog10);
+  farPort_->attach(&channel);
+  port1_->attach(&channel);
+
+  sendFromPort1(channel);
+
+  const std::vector<const pdes::SimulationContext*> expected{&farCtx_};
+  EXPECT_EQ(receiveContexts_, expected);
 }
 
 TEST_F(EthChannelTest, AttachWithFlapDelayBringsChannelDownAfterDelay) {
