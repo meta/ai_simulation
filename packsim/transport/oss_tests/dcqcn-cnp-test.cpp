@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 
+#include "packsim/if/gen-cpp2/nic_config_types.h"
 #include "packsim/kernel/data-rate.h"
 #include "packsim/kernel/device-id.h"
 #include "packsim/kernel/time.h"
@@ -90,6 +91,33 @@ TEST_P(DcqcnCnpTest, TestFrToCnp) {
       &DcqcnCnpTest::sendCnpAndCheck,
       this);
   scheduler_.run(Time::fromMs(1.0));
+}
+
+// A default DcqcnConfig carries NVIDIA's DCQCN defaults (DOCA 3.6, DCQCN CC
+// Parameters) in DcqcnConfig's units where NVIDIA publishes one; whole packets
+// follow the DCQCN paper, and the timers keep running while a QP is limited.
+TEST(DcqcnConfigDefaultsTest, FollowNvidiaDefaults) {
+  const packsim::thrift::DcqcnConfig cfg;
+  EXPECT_EQ(*cfg.npMinTimeBetweenCnpsUs(), 4);
+  EXPECT_FALSE(*cfg.npCnpPacingPerQp());
+  EXPECT_EQ(*cfg.rpDceTcpG(), 1019);
+  EXPECT_EQ(*cfg.rpDceTcpRtt(), 1);
+  EXPECT_EQ(*cfg.rpInitialAlpha(), 1023);
+  EXPECT_EQ(*cfg.rpMinDecFac(), 50);
+  EXPECT_EQ(*cfg.rpMinRate(), 1);
+  EXPECT_EQ(*cfg.rpGd(), 11);
+  EXPECT_EQ(*cfg.rpRateReduceMonitorPeriod(), 4);
+  EXPECT_FALSE(*cfg.rpClampTgtRate());
+  EXPECT_EQ(*cfg.rpTimerReset(), 300);
+  EXPECT_EQ(*cfg.rpByteReset(), 32767);
+  EXPECT_EQ(*cfg.rpThreshold(), 1);
+  EXPECT_EQ(*cfg.rpAiRate(), 5);
+  EXPECT_EQ(*cfg.rpHaiRate(), 50);
+  EXPECT_TRUE(*cfg.byteCntEnable());
+  EXPECT_TRUE(*cfg.rpWholePackets());
+  EXPECT_TRUE(*cfg.rpAlphaFromFirstCnp());
+  EXPECT_TRUE(*cfg.rpCutAtPeriodEnd());
+  EXPECT_TRUE(*cfg.rpTimersRunWhileLimited());
 }
 
 INSTANTIATE_TEST_SUITE_P(

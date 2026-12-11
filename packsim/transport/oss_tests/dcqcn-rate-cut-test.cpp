@@ -52,7 +52,7 @@ class DcqcnRateCutTest : public ::testing::Test {
   static packsim::thrift::DcqcnConfig buildConfig(
       const int32_t rpGd,
       const double rpInitialAlpha) {
-    packsim::thrift::DcqcnConfig cfg;
+    auto cfg = PreNvidiaDcqcnDefaults::buildConfig();
     cfg.rpGd() = rpGd;
     cfg.rpInitialAlpha() = rpInitialAlpha;
     return cfg;

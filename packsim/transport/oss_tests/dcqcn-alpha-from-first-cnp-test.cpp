@@ -51,10 +51,10 @@ struct ReferenceStep {
 // Computed by an independent model of the reaction point that sets alpha at
 // the first CNP and updates it every rpDceTcpRtt from then on, as NVIDIA's
 // DOCA DCQCN pages describe, and cuts at a CNP no sooner than
-// rpRateReduceMonitorPeriod after the last cut, at the DcqcnConfig thrift
-// defaults and a 200 Gbps line rate. The diff's test plan gives the model.
-// No event ties with an alpha tick, a monitor-window end or a rate-increase
-// tick.
+// rpRateReduceMonitorPeriod after the last cut, at the pre-NVIDIA DcqcnConfig
+// defaults (PreNvidiaDcqcnDefaults) and a 200 Gbps line rate. The diff's test
+// plan gives the model. No event ties with an alpha tick, a monitor-window end
+// or a rate-increase tick.
 constexpr std::array<ReferenceStep, 12> kReferenceTrace{{
     // Before any CNP: alpha has not decayed and no timer has run.
     {999900, false, 0.9990234375, 200000000000, 200000000000, 0},
@@ -120,7 +120,7 @@ class DcqcnAlphaFromFirstCnpTest : public ::testing::Test {
   Scheduler scheduler_;
   SimContext simCtx_{&scheduler_, 0};
   NoopCongestionControlSocket socket_;
-  packsim::thrift::DcqcnConfig cfg_;
+  packsim::thrift::DcqcnConfig cfg_{PreNvidiaDcqcnDefaults::buildConfig()};
   std::unique_ptr<DcqcnCongestionControl> cc_;
 };
 
@@ -154,8 +154,9 @@ TEST_F(DcqcnAlphaFromFirstCnpTest, MatchesTheReferenceModelAfterEveryEvent) {
   }
 }
 
-TEST_F(DcqcnAlphaFromFirstCnpTest, DefaultStartsBothTimersAtCreation) {
+TEST_F(DcqcnAlphaFromFirstCnpTest, FalseStartsBothTimersAtCreation) {
   cfg_.dcqcnEnable() = true;
+  cfg_.rpAlphaFromFirstCnp() = false;
   makeController();
   std::optional<ObservedState> after100AlphaTicks;
   std::optional<ObservedState> after3RateIncreaseTicks;

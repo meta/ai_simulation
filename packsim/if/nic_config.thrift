@@ -48,8 +48,9 @@ struct DcqcnConfig {
   // cuts it, 100 sets no limit, and the default 50 halves it at most.
   5: i32 rpMinDecFac = 50;
   // In Mbps, from 0.000001 (1 bps) up to the NIC speed: a CNP never cuts the
-  // rate below it.
-  6: double rpMinRate = 1.5;
+  // rate below it. The default 1 is NVIDIA's RPG_MIN_RATE default (DOCA 3.6,
+  // DCQCN CC Parameters).
+  6: double rpMinRate = 1;
   // log2 of Gd in units of 1/1024, 10 or 11: a cut multiplies the rate by
   // 1 - alpha / Gd, with Gd = 2^(rpGd - 10), so 11 is Gd = 2 and 10 is Gd = 1.
   7: i32 rpGd = 11;
@@ -69,16 +70,18 @@ struct DcqcnConfig {
   // valid values 1 to 31
   13: uint32 rpThreshold = 1;
   // In Mbps. Active increase raises the target rate by this much per timer
-  // period or byte-counter event (byteCntEnable), up to the NIC speed.
-  14: double rpAiRate = 1;
+  // period or byte-counter event (byteCntEnable), up to the NIC speed. The
+  // default 5 is NVIDIA's RPG_AI_RATE default (DOCA 3.6, DCQCN CC Parameters).
+  14: double rpAiRate = 5;
   // In Mbps, read only with byteCntEnable, from 0 up to the NIC speed: the
   // hyper increase of the target rate per event (see byteCntEnable).
   15: double rpHaiRate = 50;
 
   //other related
   // With the `dcqcn` arm of RoceV2CongestionControlConfig, true starts a QP's
-  // alpha-update and rate-increase timers when the QP is created, unless
-  // rpAlphaFromFirstCnp defers them to the QP's first CNP. They stop
+  // alpha-update timer at its first CNP and its rate-increase timer at its
+  // first rate cut (rpAlphaFromFirstCnp, the default), or both when the QP is
+  // created (rpAlphaFromFirstCnp false). They stop
   // when an ACK or a receive completion leaves the QP with no send or receive
   // outstanding (with rpTimersRunWhileLimited, once the QP is also back at the
   // line rate), and later work does not restart them; every rate cut (see
@@ -92,8 +95,12 @@ struct DcqcnConfig {
   // counts since the last rate cut has reached rpThreshold, or by rpHaiRate
   // when both have. A rate cut clears both counts and the bytes counted so
   // far, and sets the target to the current rate when either count was not 0.
-  // False keeps the timer as the only rate-increase event.
-  17: bool byteCntEnable = false;
+  // False keeps the timer as the only rate-increase event. Default true:
+  // NVIDIA's documentation lists no switch for the byte counter and says "Byte
+  // counter - Rate increments after BYTE_RESET bytes are transmitted." (DOCA
+  // 3.6, DCQCN CC Algorithm), RPG_BYTE_RESET default 32767 (DOCA 3.6, DCQCN CC
+  // Parameters).
+  17: bool byteCntEnable = true;
   // Burst size in Bytes
   20: uint32 rateLimiterBucketSize = 65536;
   // Token refresh period in ns
@@ -102,17 +109,19 @@ struct DcqcnConfig {
   // (congestion notification packets) one NIC port sends, e.g. 4, over all
   // its queue pairs. A CE-marked packet (data, ACK, NACK or CNP) arriving
   // sooner after the port's last CNP gets none; a port's first one always
-  // does. The port is the packet's arrival port, a modelling choice. 0, the
-  // default, answers every CE-marked packet. NVIDIA NICs call this
-  // MIN_TIME_BETWEEN_CNPS, default 4: "Minimum time between sending CNPs
-  // from the port, in μsecs." (DOCA 3.6, DCQCN CC Parameters). DCQCN only.
-  22: uint32 npMinTimeBetweenCnpsUs = 0;
+  // does. The port is the packet's arrival port, a modelling choice. 0 answers
+  // every CE-marked packet. The default 4 is NVIDIA's MIN_TIME_BETWEEN_CNPS
+  // default: "Minimum time between sending CNPs from the port, in μsecs."
+  // (DOCA 3.6, DCQCN CC Parameters). DCQCN only.
+  22: uint32 npMinTimeBetweenCnpsUs = 4;
   // True: a QP waits for a full packet's tokens (4096 payload bytes plus
   // headers), which rateLimiterBucketSize must hold, instead of cutting a short
   // packet mid-message. A message's last packet goes, as with false, at the
   // bucket's wakeup (max(mtu, a full packet) tokens: up to that many tokens'
-  // time late), an ACK or a send completion.
-  23: bool rpWholePackets = false;
+  // time late), an ACK or a send completion. Default true, as the DCQCN paper
+  // (Zhu et al., SIGCOMM 2015) says: "The rate limiting is on a per-packet
+  // granularity."; NVIDIA's documentation does not say.
+  23: bool rpWholePackets = true;
   // With dcqcnEnable, true starts a QP's alpha-update timer at the QP's first
   // CNP instead of when the QP is created, so alpha keeps its initial value,
   // rpInitialAlpha / 1024, until that CNP, as NVIDIA's DCQCN parameter
@@ -120,22 +129,28 @@ struct DcqcnConfig {
   // should be used when receiving the first CNP for a flow". The first CNP
   // starts the timer even when the QP has gone idle before it; the timer then
   // stops as dcqcnEnable describes. The rate-increase timer starts at the first
-  // rate cut, as without dcqcnEnable. False, the default, starts both timers
-  // when the QP is created. No effect without dcqcnEnable.
-  24: bool rpAlphaFromFirstCnp = false;
+  // rate cut, as without dcqcnEnable. False starts both timers when the QP is
+  // created. Default true, following NVIDIA's INITIAL_ALPHA_VALUE description
+  // quoted above (DOCA 3.6, DCQCN CC Parameters). No effect without
+  // dcqcnEnable.
+  24: bool rpAlphaFromFirstCnp = true;
   // False: a QP's first CNP, and every CNP at least rpRateReduceMonitorPeriod
   // after the previous cut, cuts the rate at once. True, as NVIDIA describes
   // RATE_REDUCE_MONITOR_PERIOD: a CNP opens a window of that length; a window
   // that saw a CNP ends with one cut and opens the next, and one that saw none
   // ends without a cut. A CNP at a window's end falls in the next window.
-  25: bool rpCutAtPeriodEnd = false;
+  // Default true: "After this time elapses, if CNPs were detected, the rate is
+  // cut." (DOCA 3.6, DCQCN CC Algorithm).
+  25: bool rpCutAtPeriodEnd = true;
   // True keeps the DCQCN timers of a QP idle below the line rate running, so
   // alpha and the rate keep recovering, until the target is the line rate and
   // the rate within 1 bps of it (2 for an odd line rate). A QP that sends keeps
   // them as with false; with dcqcnEnable, a CNP after the stop restarts them,
   // alpha unchanged. Needs rpAiRate of at least 0.000001 Mbps (1 bps). False
-  // stops them once the QP is idle (see dcqcnEnable).
-  26: bool rpTimersRunWhileLimited = false;
+  // stops them once the QP is idle (see dcqcnEnable). Default true: NVIDIA's
+  // documentation updates alpha and raises the rate on these timers and does
+  // not say that they stop.
+  26: bool rpTimersRunWhileLimited = true;
   // true paces CNPs per queue pair, each timed from its own last CNP, instead
   // of per port. Default false.
   27: bool npCnpPacingPerQp = false;

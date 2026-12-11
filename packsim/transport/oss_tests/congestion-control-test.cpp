@@ -19,6 +19,7 @@
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
+#include "packsim/transport/oss_tests/dcqcn-test-fixture.h"
 
 namespace packsim {
 namespace {
@@ -60,10 +61,10 @@ class TestCongestionControlSocket final : public CongestionControlSocket {
 // token consumption, and CNP-driven rate reduction through its public API.
 class DcqcnCongestionControlTest : public ::testing::Test {
  protected:
-  // Minimal DCQCN config; all other fields keep their thrift defaults (mirrors
-  // the config used by dcqcn-cnp-test).
+  // Minimal DCQCN config; all other fields keep their pre-NVIDIA defaults
+  // (mirrors the config used by dcqcn-cnp-test).
   static packsim::thrift::DcqcnConfig buildConfig() {
-    packsim::thrift::DcqcnConfig cfg;
+    auto cfg = PreNvidiaDcqcnDefaults::buildConfig();
     cfg.dcqcnEnable() = true;
     cfg.rpRateReduceMonitorPeriod() = 2000;
     cfg.rpMinRate() = 1.0;

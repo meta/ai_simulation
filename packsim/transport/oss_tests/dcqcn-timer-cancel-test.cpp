@@ -16,6 +16,7 @@
 #include "packsim/kernel/device-id.h"
 #include "packsim/packet/pfc.h"
 #include "packsim/transport/congestion-control.h"
+#include "packsim/transport/oss_tests/dcqcn-test-fixture.h"
 #include "packsim/transport/roce-base.h"
 #include "packsim/transport/transport.h"
 
@@ -40,6 +41,7 @@ class DcqcnTimerCancelTest : public ::testing::Test {
     nicCfg_.perCosXoff() = {1000 * 1024 * 1024, 1000 * 1024 * 1024};
     nicCfg_.perCosXon() = {1000 * 1024 * 1024, 1000 * 1024 * 1024};
     nicCfg_.speed() = "400Gbps";
+    nicCfg_.dcqcnCfg() = PreNvidiaDcqcnDefaults::buildConfig();
     *nicCfg_.dcqcnCfg()->dcqcnEnable() = true;
 
     RoceTransportConfig roceCfg;

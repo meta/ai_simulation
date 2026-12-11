@@ -87,11 +87,11 @@ const std::vector<RpState> kExpectedGd2{
 } // namespace
 
 // rpCutAtPeriodEnd with dcqcnEnable, a 4 us monitor period, a 1 Mbps minimum
-// rate and the thrift defaults (Gd 2) for everything else.
+// rate and the pre-NVIDIA defaults (Gd 2) for everything else.
 class DcqcnCutAtPeriodEndTest : public ::testing::Test {
  protected:
   void makeController() {
-    packsim::thrift::DcqcnConfig cfg;
+    auto cfg = PreNvidiaDcqcnDefaults::buildConfig();
     cfg.dcqcnEnable() = true;
     cfg.rpCutAtPeriodEnd() = true;
     cfg.rpRateReduceMonitorPeriod() = 4;

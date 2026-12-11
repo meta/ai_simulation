@@ -19,29 +19,30 @@ on `main` has the detail.
   chunk is released at the start, as before.
 - `DcqcnConfig.npMinTimeBetweenCnpsUs`: under DCQCN, a NIC port sends at
   most one CNP every that many microseconds over all its queue pairs (per
-  queue pair with `npCnpPacingPerQp`). 0, the default, answers every
-  CE-marked packet, as before.
-- `DcqcnConfig.rpWholePackets` (default false): a DCQCN queue pair waits for a
-  full packet's tokens instead of cutting a shorter packet mid-message.
+  queue pair with `npCnpPacingPerQp`). 0 answers every CE-marked packet, as
+  before.
+- `DcqcnConfig.rpWholePackets`: with true, a DCQCN queue pair waits for a full
+  packet's tokens instead of cutting a shorter packet mid-message.
 - `DcqcnConfig.rpAlphaFromFirstCnp`: with `dcqcnEnable`, true keeps a queue
   pair's DCQCN alpha at its initial value until its first CNP and starts its
-  alpha-update and rate-increase timers then, instead of when the queue pair
-  is created. False, the default, keeps starting them at creation.
+  alpha-update timer then, and its rate-increase timer at the first CNP, or at
+  the first rate cut with `rpCutAtPeriodEnd`, instead of when the queue pair is
+  created. False keeps starting them at creation.
 - DCQCN reads `DcqcnConfig.rpMinDecFac`: a cut takes at most `rpMinDecFac`
   percent, 0 to 100, off the rate. The default, 50, gives the same rates as
   before.
 - `DcqcnConfig.rpCutAtPeriodEnd`: with true, a DCQCN sender cuts its rate when
   a `rpRateReduceMonitorPeriod` window that saw a CNP ends, once per window
-  while CNPs keep arriving, instead of at the first CNP. False, the default,
-  keeps the cut at the first CNP.
+  while CNPs keep arriving, instead of at the first CNP. False keeps the cut
+  at the first CNP.
 - DCQCN reads `DcqcnConfig.byteCntEnable`: true raises the rate after every
   `rpByteReset` x 64 payload bytes sent as well as on the rate-increase timer,
   and adds hyper increase (`rpHaiRate`) once both counts since the last rate
-  cut reach `rpThreshold`. The default, false, keeps the timer alone.
+  cut reach `rpThreshold`. False keeps the timer alone.
 - `DcqcnConfig.rpTimersRunWhileLimited`: true keeps the DCQCN timers of a
   RoCEv2 queue pair that goes idle below the line rate running until it is back
   at the line rate, so that alpha and the rate keep recovering between messages.
-  It needs `rpAiRate` of at least 1 bps. False, the default, stops them at once.
+  It needs `rpAiRate` of at least 1 bps. False stops them at once.
 - `RoceV2TransportConfig.maxUnackedPktsPerQp`: the most data packets a RoCEv2
   queue pair keeps unacknowledged. Beyond it, new data waits for a coalesced
   ACK (`NicConfig.ackCoalescingFactor`, which a limit needs, at most the limit)
@@ -295,6 +296,18 @@ on `main` has the detail.
 
 ### Changed
 
+- DCQCN defaults follow NVIDIA's DCQCN documentation (DOCA 3.6): its defaults
+  `DcqcnConfig.npMinTimeBetweenCnpsUs` 4 (was 0), `rpAiRate` 5 Mbps (was 1)
+  and `rpMinRate` 1 Mbps (was 1.5), and `byteCntEnable`, `rpAlphaFromFirstCnp`
+  and `rpCutAtPeriodEnd` true as it describes the algorithm (were false).
+  `rpWholePackets` true follows the DCQCN paper and `rpTimersRunWhileLimited`
+  true NVIDIA's description of the timers (both were false). A DCQCN run that
+  leaves these fields unset gets different results, and its first rate cut now
+  waits for the end of a `rpRateReduceMonitorPeriod` window; set the fields to
+  the old values to keep the old behavior. Such a config is also rejected now
+  if its `rpAiRate` is below 1 bps, its `rateLimiterBucketSize` cannot hold a
+  full packet, its `rpByteReset` is outside [1, 2^32) or its `rpHaiRate` is
+  outside 0 to the NIC speed.
 - DCQCN applies `DcqcnConfig.rpGd` as Gd: a cut multiplies the rate by
   `1 - alpha / Gd`, with `Gd = 2^(rpGd - 10)`, and alpha starts at
   `rpInitialAlpha / 1024` whatever `rpGd` is. `rpGd` must be 10 or 11 and

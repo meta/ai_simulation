@@ -38,7 +38,7 @@ class DcqcnIdleTimersTest : public ::testing::Test {
       const bool timersRunWhileLimited,
       const uint32_t rateReduceMonitorPeriodUs,
       const bool dcqcnEnable) {
-    packsim::thrift::DcqcnConfig cfg;
+    auto cfg = PreNvidiaDcqcnDefaults::buildConfig();
     cfg.dcqcnEnable() = dcqcnEnable;
     cfg.rpTimersRunWhileLimited() = timersRunWhileLimited;
     cfg.rpRateReduceMonitorPeriod() = rateReduceMonitorPeriodUs;
@@ -136,7 +136,7 @@ TEST_F(DcqcnIdleTimersTest, IdleLimitedQpRecoversBeforeItsNextMessage) {
   EXPECT_NEAR(cc_->alpha(), expectedAlpha, 1e-12);
 }
 
-TEST_F(DcqcnIdleTimersTest, DefaultFreezesAnIdleLimitedQp) {
+TEST_F(DcqcnIdleTimersTest, FalseFreezesAnIdleLimitedQp) {
   makeController(/*timersRunWhileLimited=*/false);
   cutThenGoIdle();
 

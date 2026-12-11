@@ -258,7 +258,7 @@ class DcqcnActiveIncreaseTest : public ::testing::Test {
   Scheduler scheduler_;
   SimContext simCtx_{&scheduler_, 0};
   NoopCongestionControlSocket socket_;
-  packsim::thrift::DcqcnConfig cfg_;
+  packsim::thrift::DcqcnConfig cfg_{PreNvidiaDcqcnDefaults::buildConfig()};
   std::unique_ptr<DcqcnCongestionControl> cc_;
   Rates afterFr_;
   Rates afterAi_;
@@ -386,7 +386,7 @@ class DcqcnByteCounterTest : public ::testing::Test {
   SimContext simCtx_{&scheduler_, 0};
   // Declared before cc_ so it outlives the controller holding a reference.
   NoopCongestionControlSocket socket_;
-  packsim::thrift::DcqcnConfig cfg_;
+  packsim::thrift::DcqcnConfig cfg_{PreNvidiaDcqcnDefaults::buildConfig()};
   std::unique_ptr<DcqcnCongestionControl> cc_;
 };
 

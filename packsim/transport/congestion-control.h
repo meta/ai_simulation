@@ -222,7 +222,8 @@ class DcqcnCongestionControl final : public CongestionControl {
   /**
    * Builds the controller at the line rate and, when DCQCN is enabled, starts
    * its alpha and rate-increase timers, or with `rpAlphaFromFirstCnp` leaves
-   * them to the first CNP.
+   * them to the first CNP (the rate-increase timer to the first rate cut with
+   * `rpCutAtPeriodEnd`).
    *
    * @param socket      The socket the controller paces and wakes.
    * @param simCtx      The socket's simulation context.

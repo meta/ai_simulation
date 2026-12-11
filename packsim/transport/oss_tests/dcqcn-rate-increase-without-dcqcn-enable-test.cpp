@@ -28,6 +28,7 @@ namespace packsim {
 class DcqcnRateIncreaseWithoutDcqcnEnableTest : public ::testing::Test {
  protected:
   void SetUp() override {
+    cfg_ = PreNvidiaDcqcnDefaults::buildConfig();
     cfg_.dcqcnEnable() = false;
     cc_ = std::make_unique<DcqcnCongestionControl>(
         socket_,

@@ -322,7 +322,8 @@ def build_nic_config() -> JsonObject:
 
 
 def build_dcqcn_config() -> JsonObject:
-    """The schema's default `DcqcnConfig`. The congestion control that
+    """The pre-NVIDIA `DcqcnConfig` defaults of the fields it sets; the fields
+    it leaves out take the schema defaults. The congestion control that
     `build_transport` selects, `dummy`, does not read it."""
     return {
         "npCnpPrio": 1,

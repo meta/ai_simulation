@@ -572,11 +572,14 @@ LLR timers, and the port byte trace that
 `Simulation.nic.netDeviceSnapshotIntervalNs` turns on, for example, keep
 running. With the `dcqcn` congestion-control arm, so do a QP's two DCQCN timers,
 alpha update and rate increase, until an ACK or a receive completion leaves that
-QP with nothing outstanding; after that, only a rate cut restarts one, the
-rate-increase timer (`DcqcnConfig.rpTimersRunWhileLimited` changes
-both rules, the second only with `dcqcnEnable`). Both start at QP creation when
-`DcqcnConfig.dcqcnEnable` is set; otherwise the rate-increase timer starts at
-its first cut (`rpCutAtPeriodEnd`). Packets are dropped by a switch buffer that
+QP with nothing outstanding and, with the default
+`DcqcnConfig.rpTimersRunWhileLimited`, its rate back at the line rate; after
+that, with `dcqcnEnable` and the default `rpTimersRunWhileLimited`, a CNP
+restarts both; otherwise only a rate cut restarts one, the rate-increase timer.
+With `DcqcnConfig.dcqcnEnable`, the alpha-update timer starts at the QP's first
+CNP and the rate-increase timer at its first cut (both at QP creation with
+`rpAlphaFromFirstCnp` false); otherwise the rate-increase timer starts at its
+first cut (`rpCutAtPeriodEnd`). Packets are dropped by a switch buffer that
 cannot admit them (on a lossy priority group, or on a lossless one whose
 headroom is used up), by a switch or NIC egress queue whose `WRED` or
 `WRED_ECN` profile drops them (RoCEv2 sends packets that are not ECN-capable,

@@ -9,10 +9,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 
 #include <gtest/gtest.h>
+#include <thrift/lib/cpp2/FieldRef.h>
 
 #include "packsim/if/gen-cpp2/config_types.h"
+#include "packsim/if/gen-cpp2/nic_config_types.h"
 #include "packsim/kernel/data-rate.h"
 #include "packsim/kernel/device-id.h"
 #include "packsim/kernel/duration.h"
@@ -29,6 +32,27 @@ class NoopCongestionControlSocket final : public CongestionControlSocket {
   void emitCongestionNotification() override {}
   void emitPortPacedCongestionNotification(uint16_t, Duration) override {}
   void wakeupForSend() override {}
+};
+
+/**
+ * The DcqcnConfig defaults from before they followed NVIDIA's DCQCN defaults
+ * (DOCA 3.6): the CNP answering and rate machine that the suites built on it
+ * were written against, each suite then setting only what it tests.
+ */
+class PreNvidiaDcqcnDefaults {
+ public:
+  static packsim::thrift::DcqcnConfig buildConfig() {
+    packsim::thrift::DcqcnConfig cfg;
+    cfg.npMinTimeBetweenCnpsUs() = 0;
+    cfg.rpMinRate() = 1.5;
+    cfg.rpAiRate() = 1;
+    cfg.byteCntEnable() = false;
+    cfg.rpWholePackets() = false;
+    cfg.rpAlphaFromFirstCnp() = false;
+    cfg.rpCutAtPeriodEnd() = false;
+    cfg.rpTimersRunWhileLimited() = false;
+    return cfg;
+  }
 };
 
 /**
@@ -52,9 +76,9 @@ class DcqcnTestBase : public ::testing::TestWithParam<double> {
   }
 
  protected:
-  // Minimal DCQCN config; every other field keeps its thrift default.
+  // Minimal DCQCN config; every other field keeps its pre-NVIDIA default.
   static packsim::thrift::DcqcnConfig buildConfig(const double minRateMbps) {
-    packsim::thrift::DcqcnConfig cfg;
+    auto cfg = PreNvidiaDcqcnDefaults::buildConfig();
     cfg.dcqcnEnable() = true;
     cfg.rpRateReduceMonitorPeriod() = 2000;
     cfg.rpMinRate() = minRateMbps;
