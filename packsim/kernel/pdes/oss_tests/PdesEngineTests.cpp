@@ -698,12 +698,31 @@ TEST(PdesEngine, PdesEngineDelayOverflowThrows) {
 TEST(PdesEngine, PdesEngineScheduleOnAnotherContextInThePastThrows) {
   auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
   SimulationContext context;
-  context.currentTimeFs = 20;
+  // Advances the engine to 20 even though no event runs.
+  pdes.run(/* durationFs= */ 20);
 
   EXPECT_THAT(
       [&]() { pdes.scheduleAt(&context, /* timeFs= */ 5, []() {}); },
-      ThrowsMessage<std::runtime_error>(
-          HasSubstr("Cannot schedule an event in the past")));
+      ThrowsMessage<std::runtime_error>(HasSubstr(
+          "Cannot schedule an event on another context smaller than "
+          "lookahead time")));
+}
+
+TEST(PdesEngine, ScheduleOnAnotherContextBeforeTheFrameEndThrows) {
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 100, /* numThreads= */ 1);
+  SimulationContext sender;
+  // It has no event, so its clock stays at 0, before the event's time.
+  SimulationContext receiver;
+  pdes.scheduleAt(&sender, /* timeFs= */ 15, [&pdes, &receiver]() {
+    // The first frame ends at the lookahead, 100, so 20 is in this frame.
+    pdes.scheduleAt(&receiver, /* timeFs= */ 20, []() {});
+  });
+
+  EXPECT_THAT(
+      [&pdes]() { pdes.run(); },
+      ThrowsMessage<std::runtime_error>(HasSubstr(
+          "Cannot schedule an event on another context smaller than "
+          "lookahead time")));
 }
 
 TEST(PdesEngine, PdesEngineScheduleRelativeOutsideThePoolThrows) {

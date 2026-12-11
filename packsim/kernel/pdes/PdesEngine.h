@@ -187,9 +187,10 @@ struct WorkerThread {
 ///
 /// NOTE: This engine will throw if causality is violated at any point. That
 /// could happen if you schedule events without paying attention to cross
-/// context delay. Events cannot be scheduled on another context earlier than
-/// lookahead time into the future, otherwise, causality may be violated and
-/// this will throw.
+/// context delay. An event scheduled on another context must be in a later
+/// frame than the current one, so `scheduleAt` throws if it is before the start
+/// of the next frame. No frame is longer than the lookahead, so an event at
+/// least the lookahead after the event that schedules it is always accepted.
 ///
 /// NOTE: We assume time to progress in the units of femtoseconds (1e-15 secs).
 ///
@@ -228,9 +229,10 @@ class PdesEngine {
    *
    * @return  Handle that can cancel the event before it runs.
    *
-   * @throw std::runtime_error if `timeFs` is before `context`'s current time,
-   *        or if called while the engine runs from a thread outside the PDES
-   *        pool.
+   * @throw std::runtime_error if `context` is the running context and
+   *        `timeFs` is before its current time; for any other context, if
+   *        `timeFs` is before the start of the next frame; or if called while
+   *        the engine runs from a thread outside the PDES pool.
    */
   template <typename TFunc, typename... TArgs>
   Event scheduleAt(
@@ -500,17 +502,16 @@ class PdesEngine {
 
  protected:
   /**
-   * Schedule an event to run at given time on the given context. Make sure
-   * events triggered between different contexts are at least lookahead time
-   * into the future.
+   * Schedule an event at a given time, in the next frame or a later one, on a
+   * context other than the running one, or on any context between runs.
    *
    * @param  context   Context that will run this event.
    * @param  threadId  Index of the worker `context` is assigned to. During a
    *                   run, that worker moves the event into the context's
    *                   queue when the frame ends; between runs, the main thread
    *                   does so before the next run's first frame.
-   * @param  timeFs    Absolute simulation time, in femtoseconds. Must be at
-   *                   least `context`'s current time.
+   * @param  timeFs    Absolute simulation time, in femtoseconds; at or after
+   *                   the start of the next frame, `nextFrameTimeFs_`.
    * @param  func      Function to run for this event.
    * @param  args      Arguments to pass to function, as rvalues: the event
    *                   runs once, so `func` takes each by value or by `const&`,
@@ -518,7 +519,8 @@ class PdesEngine {
    *
    * @return  Handle that can cancel the event before it runs.
    *
-   * @throw std::runtime_error if `timeFs` is before `context`'s current time.
+   * @throw std::runtime_error if `timeFs` is before the start of the next
+   *        frame.
    */
   template <typename TFunc, typename... TArgs>
   Event schedule(
@@ -527,14 +529,14 @@ class PdesEngine {
       uint64_t timeFs,
       TFunc&& func,
       TArgs&&... args) {
-    // `context` may be running on another thread. A valid cross-context event
-    // lands at or after the end of the current frame, and no context's clock
-    // passes the frame end before the frame completes, so this rejects only
-    // events that would fail the causality check if they ran. It throws, as
-    // that check does, so `run()` reports the error to its caller instead of
-    // the process aborting.
-    if (timeFs < context->currentTimeFs.load()) {
-      throw std::runtime_error("Cannot schedule an event in the past");
+    // `context` may be running on another worker, so the check must not read
+    // its clock: the answer would depend on how far that worker has got. It
+    // throws, as the causality check does, so `run()` reports the error to its
+    // caller instead of the process aborting.
+    if (timeFs < nextFrameTimeFs_) {
+      throw std::runtime_error(
+          "Cannot schedule an event on another context smaller than lookahead "
+          "time");
     }
     auto eventPtr = EventPool::get().pop();
 
@@ -783,8 +785,7 @@ class PdesEngine {
       size_t ownerThreadId) noexcept;
 
   /**
-   * Run the current frame of every context in `worker.frameContexts`, then
-   * advance the clocks of all contexts assigned to `worker` to the frame end.
+   * Run the current frame of every context in `worker.frameContexts`.
    * `worker.pendingEventsAtFrameEnd` counts the events left in their queues.
    *
    * @param worker  Worker whose frame snapshot to run.
@@ -795,9 +796,8 @@ class PdesEngine {
    * Claim and run unstarted contexts of the current frame with work sharing,
    * from `worker`'s snapshot first and then from the other workers', until
    * none is left. Every queue already holds all of its events for the frame.
-   * The clock of each context it runs moves to the frame end, as in
-   * runOwnContexts(), and `worker.pendingEventsAtFrameEnd` counts the events
-   * left in their queues.
+   * `worker.pendingEventsAtFrameEnd` counts the events left in the queues of
+   * the contexts it runs.
    *
    * @param worker  Worker that runs the contexts it claims.
    */
@@ -876,6 +876,10 @@ class PdesEngine {
   // is enough.
   std::vector<detail::Outbox> outboxes_;
 
+  // Start of the next frame. `runFrame()` advances it to the end of the frame
+  // it starts, and `run()` sets it to `lastEventTimeFs_` when it returns, so
+  // the next run's first frame starts at the time the engine has reached. Only
+  // the thread that drives the engine writes it, and never during a frame.
   uint64_t nextFrameTimeFs_ = 0;
 
   // Variables for tracking calls to start/stop methods.

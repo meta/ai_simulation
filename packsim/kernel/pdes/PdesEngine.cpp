@@ -453,8 +453,9 @@ void PdesEngine::runFrame(uint64_t const durationFs) {
       std::plus<>(),
       [](const auto& thread) { return thread->pendingEventsAtFrameEnd; });
 
-  // Set the current time on all threads to the last event that was executed,
-  // and set that as the next frame time.
+  // Move `lastEventTimeFs_` to the latest event this frame ran, if that is
+  // later, and set every context's clock to it. `nextFrameTimeFs_` does not
+  // change: the next frame starts at the end of this one.
   {
     std::unique_lock startStopLock(startStopMutex_);
     uint64_t finishTimeFs = lastEventTimeFs_;
@@ -724,15 +725,6 @@ void PdesEngine::runOwnContexts(detail::WorkerThread& worker) noexcept {
     // queue does not change again until the frame ends.
     worker.pendingEventsAtFrameEnd += context->eventQ.size();
   }
-
-  // Move every clock to the frame end, so that for the rest of the frame
-  // schedule() rejects an event on these contexts earlier than the frame end.
-  // When the frame ends, runFrame() sets every context's clock to the time of
-  // the last event executed.
-  const auto ctxs = worker.contexts.rlock();
-  for (auto* ctx : *ctxs) {
-    ctx->currentTimeFs.store(nextFrameTimeFs_, std::memory_order_relaxed);
-  }
 }
 
 void PdesEngine::runSharedContexts(detail::WorkerThread& worker) noexcept {
@@ -750,11 +742,6 @@ void PdesEngine::runSharedContexts(detail::WorkerThread& worker) noexcept {
          index = owner.nextClaim.fetch_add(1, std::memory_order_relaxed)) {
       SimulationContext* const context = contexts[index];
       runContextFrame(worker, context, owner.threadId);
-      // As in runOwnContexts(). A context in no snapshot of this frame, such as
-      // one that joined the engine during the frame or one whose worker failed
-      // to take its snapshot, keeps its clock until runFrame() sets every
-      // clock at the end of the frame.
-      context->currentTimeFs.store(nextFrameTimeFs_, std::memory_order_relaxed);
       worker.pendingEventsAtFrameEnd += context->eventQ.size();
     }
   }

@@ -403,6 +403,13 @@ on `main` has the detail.
   moves contexts between worker threads, and `--pdes_rebalance_seconds`,
   `--pdes_rebalance_ratio` and `--pdes_integrate_balance` have no effect; the
   three flags apply only with work sharing off. Results do not change.
+- Scheduling an event on a context other than the running one, or on any
+  context between runs, no longer reads that context's clock. It throws when
+  the event is before the start of the next frame, which between runs is the
+  time the engine has reached (`getLastEventTimeFs()`); it used to throw only
+  when the event was before that context's clock, which another worker may be
+  advancing. An event at least the lookahead time after the event that
+  schedules it is always accepted.
 - A congestion control may set its own TSO floor
   (`TcpCongestionOps::getMinTsoSegs`), used in place of
   `net.ipv4.tcp_min_tso_segs`. GLIDE sets it to one segment more than fits
