@@ -293,6 +293,12 @@ on `main` has the detail.
   finding the address for a datapath that answers false. It answers true
   unless overridden; `SimpleNicDatapath` answers true only when its NIC has a
   write latency function.
+- The `--pdes_work_sharing` flag of the simulation engine, in
+  `packsim/kernel/pdes/PdesEngine.cpp`, on by default: within a frame, a
+  worker thread with none of its own contexts left to start runs other
+  workers' contexts that have not started. Each context's events still run
+  one thread at a time and in the same order, so results do not change, and
+  threads spend less time waiting for each other at the end of each frame.
 
 ### Changed
 
@@ -391,6 +397,10 @@ on `main` has the detail.
 - `Socket::onPacketSent` and `Socket::onPacketWrittenToMemory`, in
   `packsim/transport/transport.h`, are no longer pure virtual and do nothing
   unless overridden.
+- By default, with `--pdes_work_sharing` on, the simulation engine no longer
+  moves contexts between worker threads, and `--pdes_rebalance_seconds`,
+  `--pdes_rebalance_ratio` and `--pdes_integrate_balance` have no effect; the
+  three flags apply only with work sharing off. Results do not change.
 - A congestion control may set its own TSO floor
   (`TcpCongestionOps::getMinTsoSegs`), used in place of
   `net.ipv4.tcp_min_tso_segs`. GLIDE sets it to one segment more than fits

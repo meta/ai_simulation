@@ -39,12 +39,14 @@ namespace packsim::pdes {
  * they must not schedule events or read the engine's clock
  * (PdesEngine::nowFs()).
  * Every handle packsim keeps comes from scheduling on its owner's own context
- * and stays there, so the event is cancelled through it, run and recycled on
- * one worker, in program order. The frame barriers order the rare accesses made
- * between runs, and a context's move to another worker, which rebalancing does
- * only between frames. The accessors rely on this rule and use relaxed atomics
- * (see RawEvent::reset()); a handle used from another worker during a frame
- * races the event under any memory order.
+ * and stays there, so the event is cancelled through it, run and recycled by
+ * the worker that runs that context, in program order. The engine's barriers
+ * order the rare accesses made between runs, and a change of the worker that
+ * runs a context: rebalancing reassigns contexts between frames, and work
+ * sharing lets another worker run a context's frame once every worker has
+ * queued that frame's events. The accessors rely on this rule and use relaxed
+ * atomics (see RawEvent::reset()); a handle used from another worker during a
+ * frame races the event under any memory order.
  */
 struct Event {
   Event() = default;

@@ -22,8 +22,8 @@ namespace packsim::coro {
  *
  * A SimTask coroutine starts eagerly (runs until first co_await) and
  * auto-destroys its frame on completion. The coroutine is resumed by the
- * PDES (Parallel Discrete Event Simulation) engine via scheduled events,
- * preserving context affinity.
+ * PDES (Parallel Discrete Event Simulation) engine via events scheduled on
+ * its context, which run one at a time.
  *
  * SimTask itself is an empty struct — the coroutine frame is owned by the
  * suspended handle, not by this object.
@@ -38,9 +38,9 @@ namespace packsim::coro {
  *     }
  *
  * NOTE: A SimTask runs on one SimContext at a time — the coroutine frame
- * resumes on whichever context's PDES worker thread dispatches its scheduled
- * events. Move it to another context only by awaiting `simScheduleOn`; the
- * per-context primitives it awaits must belong to its current context.
+ * resumes on whichever worker thread runs its current context's event. Move it
+ * to another context only by awaiting `simScheduleOn`; the per-context
+ * primitives it awaits must belong to its current context.
  *
  * Lambda-coroutine lifetime: when defining a SimTask coroutine as a
  * lambda that captures by reference, the captured objects MUST outlive
@@ -161,16 +161,18 @@ static_assert(std::is_trivially_destructible_v<SimTask>);
  * control directly to the parent without going through the scheduler. This
  * matches `folly::coro::Task<T>` behavior and is HALO-friendly.
  *
- * ### Single-thread / single-SimContext only
+ * ### Single-SimContext only
  * Unlike a `SimTask` (which may migrate with `simScheduleOn`), producer and
- * consumer must run on the same SimContext, and that context is
- * single-threaded by PDES design. The promise's `continuation_` slot is a
- * plain `std::coroutine_handle`, NOT atomic — cross-thread setup of
+ * consumer must run on the same SimContext, whose events PDES runs one at a
+ * time. The promise's `continuation_` slot is a plain
+ * `std::coroutine_handle`, NOT atomic — cross-thread setup of
  * `continuation_` (await_suspend on thread B while the body completes
  * on thread A) would race and could deadlock the parent. This is safe
- * in PackSim because every SimResultTask invocation runs end-to-end on
- * its owning SimContext's worker thread; do NOT use SimResultTask in
- * code paths that can hop threads mid-await.
+ * in PackSim because PDES never runs two events of one SimContext at once:
+ * the event that awaits and the event that completes the body may run on
+ * different worker threads in different frames, and the frame barriers
+ * order them. Never await a SimResultTask from another SimContext, and never
+ * move its body to another SimContext before it completes.
  *
  * ### Eager-start drop hazard
  * Because the body starts running on invocation, dropping a SimResultTask
@@ -450,7 +452,7 @@ SimResultTask {
  *
  * All other contracts from SimResultTask<T> apply unchanged: eager start,
  * symmetric-transfer resume on completion, single-await, fatal-only error
- * model, single-thread / single-SimContext only, and the eager-start drop
+ * model, single-SimContext only, and the eager-start drop
  * hazard (debug-only XDCHECK on a still-running frame).
  */
 template <>

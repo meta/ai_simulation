@@ -46,9 +46,9 @@ class CollectiveBarrier {
    * NOTE: The barrier here will not be blocking. Instead, you should make it so
    * that it is the last thing that runs before the contents inside the callback
    * are executed. The event that runs arrive should conclude all operations
-   * once it calls arrive. Blocking a thread on a PDES is highly discouraged as
-   * it will suspend any other contexts assigned to the same thread and hence we
-   * are not doing that.
+   * once it calls arrive. Blocking a thread on a PDES is highly discouraged:
+   * the blocked thread runs nothing else, and every other worker waits for it
+   * at the end of the frame, so we are not doing that.
    *
    * @param callback The function to be called once all ranks arrive at the
    * barrier

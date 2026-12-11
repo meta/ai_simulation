@@ -40,7 +40,7 @@ struct RawEvent {
 
   // Context used to schedule this event. Context is a pointer to something in
   // memory. Its purpose is to just glue the events together for the sake of
-  // event scheduling. All events with the same context run on the same thread.
+  // event scheduling. Events of the same context never run concurrently.
   // 8 bytes
   SimulationContext* context{};
 

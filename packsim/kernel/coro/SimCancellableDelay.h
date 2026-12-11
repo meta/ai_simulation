@@ -186,10 +186,11 @@ class SimCancellableDelay {
              "delay; would leak previous coroutine frame and orphan scheduled "
              "event";
       // Post-schedule writes are race-free against the lambda because PDES
-      // is single-thread-per-context: the lambda can only fire from the same
-      // worker thread that's currently executing this await_suspend, and
-      // that thread won't return to the dispatch loop until after the writes
-      // complete. Two scenarios would break this — both are out-of-contract:
+      // never runs two events of one context at once: the lambda runs as a
+      // later event of the same context, either on this thread after this
+      // event returns or, in a later frame, after the frame barriers, so it
+      // cannot start before the writes complete. Two scenarios would break
+      // this — both are out-of-contract:
       //   1. Synchronous dispatch (PDES never does this today; see
       //      PdesEngine.cpp's dispatch loop — events fire only there).
       //   2. Cross-context misuse — `ctx` is not the awaiter's context. Also

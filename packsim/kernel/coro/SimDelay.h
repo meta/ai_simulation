@@ -30,8 +30,8 @@ inline const Time kZeroDelay{0};
 /**
  * Awaitable that suspends the coroutine and resumes it after a delay on the
  * given SimContext. The resumption is scheduled through the PDES (Parallel
- * Discrete Event Simulation) engine, so context affinity (same thread) is
- * preserved.
+ * Discrete Event Simulation) engine as an event of that context, so it never
+ * runs concurrently with the context's other events.
  *
  * For zero delay, this still goes through the event queue (like
  * SimContext::scheduleNow in packsim/kernel/sim-context.h) to prevent stack

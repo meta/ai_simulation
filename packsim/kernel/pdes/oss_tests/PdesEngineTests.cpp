@@ -6,19 +6,26 @@
  */
 
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include <folly/Function.h>
+#include <folly/Synchronized.h>
 #include <folly/system/HardwareConcurrency.h>
 #include <gflags/gflags.h>
 #include <gmock/gmock.h>
@@ -176,11 +183,16 @@ using TokenLog = std::vector<std::pair<uint64_t, uint64_t>>;
  * often reach a context at the same time, and the logs also record the order
  * of same-time events.
  *
- * @param numThreads  Number of worker threads.
+ * @param workSharing  Value of `--pdes_work_sharing` for the engine.
+ * @param numThreads   Number of worker threads.
  *
  * @return  Each context's log.
  */
-std::vector<TokenLog> runTokenModel(const size_t numThreads) {
+std::vector<TokenLog> runTokenModel(
+    const bool workSharing,
+    const size_t numThreads) {
+  const gflags::FlagSaver flagSaver;
+  FLAGS_pdes_work_sharing = workSharing;
   constexpr uint64_t kLookaheadFs = 100;
   constexpr size_t kNumContexts = 32;
   constexpr uint64_t kTokensPerContext = 3;
@@ -219,6 +231,116 @@ std::vector<TokenLog> runTokenModel(const size_t numThreads) {
   }
   pdes.run();
   return logs;
+}
+
+/**
+ * Runs one event on each context of worker 0 of two, while worker 1's
+ * contexts have none. Each event waits until two threads have run these
+ * events, or until `maxWait` has passed since the run started, so worker 1
+ * runs out of its own contexts while worker 0 still has contexts left to run.
+ *
+ * @param workSharing  Value of `--pdes_work_sharing` for the engine.
+ * @param maxWait      Longest time the events wait for a second thread.
+ *
+ * @return  The threads that ran those events.
+ */
+std::set<std::thread::id> runContextsOfOneWorker(
+    const bool workSharing,
+    const std::chrono::milliseconds maxWait) {
+  const gflags::FlagSaver flagSaver;
+  FLAGS_pdes_work_sharing = workSharing;
+  constexpr size_t kNumThreads = 2;
+  constexpr size_t kNumContexts = 8;
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 100, kNumThreads);
+  std::vector<SimulationContext> contexts(kNumContexts);
+  // Contexts go to workers round-robin as they are first seen, so the
+  // even-numbered ones are worker 0's.
+  for (auto& context : contexts) {
+    pdes.registerContext(&context);
+  }
+  folly::Synchronized<std::set<std::thread::id>, std::mutex> threadIds;
+  std::condition_variable secondThreadArrived;
+  const auto deadline = std::chrono::steady_clock::now() + maxWait;
+  for (size_t index = 0; index < kNumContexts; index += kNumThreads) {
+    pdes.scheduleAt(
+        &contexts[index],
+        /* timeFs= */ 1,
+        [&threadIds, &secondThreadArrived, deadline]() {
+          auto ids = threadIds.lock();
+          ids->emplace(std::this_thread::get_id());
+          secondThreadArrived.notify_all();
+          secondThreadArrived.wait_until(
+              ids.as_lock(), deadline, [&ids]() { return ids->size() > 1; });
+        });
+  }
+  pdes.run();
+  return threadIds.copy();
+}
+
+/**
+ * Runs an engine with two worker threads that both list one context. Only the
+ * reuse that PdesEngine::contextToThreadNum() forbids leads there: another
+ * engine takes the context, and this engine then assigns it again, to worker
+ * 0, while worker 1 still lists it.
+ *
+ * @param workSharing  Value of `--pdes_work_sharing` for the engine.
+ */
+void runWithOneContextListedByBothWorkers(const bool workSharing) {
+  const gflags::FlagSaver flagSaver;
+  FLAGS_pdes_work_sharing = workSharing;
+  SimulationContext other;
+  SimulationContext context;
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 100, /* numThreads= */ 2);
+  // Contexts go to workers round-robin as they are first seen.
+  pdes.registerContext(&other);
+  pdes.registerContext(&context);
+  auto otherPdes = PdesEngine(/* lookaheadTimeFs= */ 100, /* numThreads= */ 1);
+  otherPdes.registerContext(&context);
+  pdes.registerContext(&context);
+  // Only `other` gets an event. An event on `context` could make the run throw
+  // a causality error instead: after its check fails, worker 1's entry for
+  // `context` still moves the context's clock to the frame end, possibly
+  // before worker 0's entry runs the event.
+  pdes.scheduleAt(&other, /* timeFs= */ 1, []() {});
+  pdes.run();
+}
+
+/**
+ * Runs one frame, with the rebalancer due after every frame, on two workers
+ * whose time so far is all charged to worker 0's contexts.
+ *
+ * @param workSharing  Value of `--pdes_work_sharing` for the engine.
+ *
+ * @return  Number of contexts assigned to another worker after the run.
+ */
+size_t countContextsReassignedByRun(const bool workSharing) {
+  const gflags::FlagSaver flagSaver;
+  FLAGS_pdes_work_sharing = workSharing;
+  FLAGS_pdes_rebalance_seconds = 0;
+  constexpr size_t kNumThreads = 2;
+  constexpr size_t kNumContexts = 8;
+  constexpr int64_t kOneSecondNs = 1'000'000'000;
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 100, kNumThreads);
+  std::vector<SimulationContext> contexts(kNumContexts);
+  std::vector<size_t> workersBefore;
+  workersBefore.reserve(kNumContexts);
+  for (auto& context : contexts) {
+    pdes.registerContext(&context);
+    workersBefore.emplace_back(context.threadIdx.load());
+  }
+  // Contexts go to workers round-robin as they are first seen, so the
+  // even-numbered ones are worker 0's.
+  for (size_t index = 0; index < kNumContexts; index += kNumThreads) {
+    contexts[index].cpuTimeSpentNs = kOneSecondNs;
+  }
+  pdes.scheduleAt(contexts.data(), /* timeFs= */ 1, []() {});
+  pdes.run();
+  size_t numMoved = 0;
+  for (size_t index = 0; index < kNumContexts; ++index) {
+    numMoved +=
+        contexts[index].threadIdx.load() != workersBefore[index] ? 1 : 0;
+  }
+  return numMoved;
 }
 } // namespace
 
@@ -633,8 +755,8 @@ TEST(PdesEngine, PdesEngineFuncThrows) {
 
 TEST(PdesEngine, PdesEngineRethrowsEarliestOfSeveralFrameExceptions) {
   auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
-  // Contexts go to threads round-robin as they are first seen, so these two
-  // run on different threads within the same frame.
+  // Contexts are assigned to workers round-robin as they are first seen, so
+  // these two belong to different workers, and both throw in the same frame.
   SimulationContext context1;
   SimulationContext context2;
   pdes.scheduleAt(&context1, /* timeFs= */ 7, throwFromContext1At7);
@@ -1023,15 +1145,16 @@ TEST(PdesEngine, RebalanceEvents) {
   std::vector<SimulationContext> contexts(kNumContexts);
 
   // Pathological scheduling of events; there are four threads, only schedule
-  // real work on thread 0
-  uint64_t val = 0;
+  // real work on thread 0. Each event works on its own context's value: with
+  // work sharing, thread 0's contexts run on several threads at once.
+  std::vector<uint64_t> vals(kNumContexts, 0);
   for (size_t ctx = 0; ctx < kNumContexts; ctx++) {
     auto context = &contexts[ctx];
     if ((ctx % kNumThreads) == 0) {
       pdes.scheduleAt(
           /*context=*/context,
           /*timeFs=*/ctx,
-          [&val]() {
+          [&val = vals[ctx]]() {
             for (uint64_t i = 1; i < 1'000'000; i++) {
               val += i;
               val *= i;
@@ -1565,26 +1688,83 @@ TEST(PdesEngine, CancelBetweenRunsRemovesAnEventFromARunsLastFrame) {
   EXPECT_FALSE(received);
 }
 
-TEST(PdesEngine, SeveralThreadsKeepEveryContextsEventsAndTheirOrder) {
-  const std::vector<TokenLog> oneThread = runTokenModel(/* numThreads= */ 1);
+TEST(
+    PdesEngine,
+    WithoutWorkSharingSeveralThreadsKeepEveryContextsEventsAndTheirOrder) {
+  const std::vector<TokenLog> oneThread =
+      runTokenModel(/* workSharing= */ false, /* numThreads= */ 1);
   size_t numEvents = 0;
   for (const TokenLog& log : oneThread) {
     numEvents += log.size();
   }
   ASSERT_GT(numEvents, 10'000);
 
-  EXPECT_EQ(runTokenModel(/* numThreads= */ 4), oneThread);
+  EXPECT_EQ(
+      runTokenModel(/* workSharing= */ false, /* numThreads= */ 4), oneThread);
 }
 
 TEST(PdesEngine, RebalancingEveryFrameKeepsEveryContextsEventsAndTheirOrder) {
-  const std::vector<TokenLog> oneThread = runTokenModel(/* numThreads= */ 1);
+  const std::vector<TokenLog> oneThread =
+      runTokenModel(/* workSharing= */ false, /* numThreads= */ 1);
   // Due after every frame, the rebalancer moves contexts between workers right
-  // after the workers have moved the frame's events into their queues.
+  // after the workers have moved the frame's events into their queues. The
+  // engine rebalances only without work sharing.
   const gflags::FlagSaver flagSaver;
   FLAGS_pdes_rebalance_seconds = 0;
   FLAGS_pdes_rebalance_ratio = 0;
 
-  EXPECT_EQ(runTokenModel(/* numThreads= */ 4), oneThread);
+  EXPECT_EQ(
+      runTokenModel(/* workSharing= */ false, /* numThreads= */ 4), oneThread);
+}
+
+TEST(PdesEngine, WorkSharingKeepsEveryContextsEventsAndTheirOrder) {
+  const std::vector<TokenLog> oneThread =
+      runTokenModel(/* workSharing= */ false, /* numThreads= */ 1);
+  size_t numEvents = 0;
+  for (const TokenLog& log : oneThread) {
+    numEvents += log.size();
+  }
+  ASSERT_GT(numEvents, 10'000);
+
+  EXPECT_EQ(
+      runTokenModel(/* workSharing= */ true, /* numThreads= */ 4), oneThread);
+}
+
+TEST(PdesEngine, WorkSharingRunsABusyWorkersContextsOnAnIdleWorker) {
+  // The wait ends as soon as worker 1 runs one of worker 0's contexts, so the
+  // limit only keeps a broken engine from hanging the test.
+  constexpr auto kMaxWait = std::chrono::seconds(30);
+  EXPECT_EQ(
+      runContextsOfOneWorker(/* workSharing= */ true, kMaxWait).size(), 2);
+}
+
+TEST(PdesEngine, WithoutWorkSharingAWorkerRunsOnlyItsOwnContexts) {
+  // Time for worker 1 to run worker 0's contexts, if it could.
+  constexpr auto kMaxWait = std::chrono::seconds(1);
+  EXPECT_EQ(
+      runContextsOfOneWorker(/* workSharing= */ false, kMaxWait).size(), 1);
+}
+
+TEST(PdesEngine, WorkSharingRunThrowsWhenTwoWorkersListOneContext) {
+  EXPECT_THAT(
+      []() { runWithOneContextListedByBothWorkers(/* workSharing= */ true); },
+      ThrowsMessage<std::runtime_error>(
+          HasSubstr("is on the wrong thread: 0 != 1")));
+}
+
+TEST(PdesEngine, WithoutWorkSharingRunThrowsWhenTwoWorkersListOneContext) {
+  EXPECT_THAT(
+      []() { runWithOneContextListedByBothWorkers(/* workSharing= */ false); },
+      ThrowsMessage<std::runtime_error>(
+          HasSubstr("is on the wrong thread: 0 != 1")));
+}
+
+TEST(PdesEngine, WorkSharingNeverReassignsAContext) {
+  EXPECT_EQ(countContextsReassignedByRun(/* workSharing= */ true), 0);
+}
+
+TEST(PdesEngine, WithoutWorkSharingTheRebalancerReassignsContexts) {
+  EXPECT_GT(countContextsReassignedByRun(/* workSharing= */ false), 0);
 }
 
 } // namespace packsim::pdes

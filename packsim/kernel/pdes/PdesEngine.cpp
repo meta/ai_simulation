@@ -43,19 +43,29 @@
 DEFINE_double(
     pdes_rebalance_seconds,
     2,
-    "How often to rebalance contexts across threads");
+    "How often to rebalance contexts across threads. Contexts are not "
+    "rebalanced while --pdes_work_sharing is on.");
 DEFINE_double(
     pdes_rebalance_ratio,
     1.05,
-    "Rebalance if max/mean ratio greater than this");
+    "Rebalance if max/mean ratio greater than this. Has no effect while "
+    "--pdes_work_sharing is on.");
 DEFINE_bool(
     pdes_integrate_balance,
     false,
-    "If set, integrate per-context load across whole sim.");
+    "If set, integrate per-context load across whole sim. Has no effect while "
+    "--pdes_work_sharing is on, which never resets per-context load.");
 DEFINE_bool(
     pdes_print_cpu_load,
     false,
     "Print CPU load statistics at end of simulation");
+DEFINE_bool(
+    pdes_work_sharing,
+    true,
+    "Within a frame, let a worker thread with none of its own contexts left to "
+    "start run other workers' contexts that have not started. Results do not "
+    "change: a context's events still run on one thread at a time, in the same "
+    "order. Contexts are not rebalanced across threads while it is on.");
 
 namespace packsim::pdes {
 
@@ -79,6 +89,7 @@ PdesEngine::PdesEngine(const uint64_t lookaheadTimeFs, const size_t numThreads)
     : engineId_(nextEngineId.fetch_add(1, std::memory_order_relaxed)),
       lookaheadTimeFs_(lookaheadTimeFs),
       numThreads_(numThreads > 0 ? numThreads : folly::available_concurrency()),
+      useWorkSharing_(FLAGS_pdes_work_sharing && numThreads_ > 1),
       startSyncPointPtr_(std::make_unique<std::barrier<>>(numThreads_ + 1)),
       endSyncPointPtr_(std::make_unique<std::barrier<>>(numThreads_ + 1)) {
   if (lookaheadTimeFs == 0) {
@@ -468,9 +479,13 @@ void PdesEngine::runFrame(uint64_t const durationFs) {
   // after the previous frame is reported with this frame's.
   rethrowQueuedExceptions();
 
-  // Rebalancing moves contexts between workers, so it waits until the workers
-  // have filled their queues, and then takes their snapshots again.
-  if (threadPool_.size() > 1 && shouldRebalance()) {
+  // With work sharing, idle workers already run busy workers' contexts within
+  // every frame, so the CPU time of each worker's own contexts does not set
+  // the length of a frame, and moving contexts between workers costs cache
+  // locality. Rebalancing moves contexts between workers, so it waits until
+  // the workers have filled their queues, and then takes their snapshots
+  // again.
+  if (!useWorkSharing_ && threadPool_.size() > 1 && shouldRebalance()) {
     waitForQueueFill();
     rebalanceContexts();
     prepareFrameOnMainThread();
@@ -528,6 +543,7 @@ void PdesEngine::prepareFrameOnMainThread() {
   for (const auto& thread : threadPool_) {
     drainEventBacklog(*thread);
     thread->frameContexts = *thread->contexts.rlock();
+    thread->nextClaim.store(0, std::memory_order_relaxed);
   }
 }
 
@@ -609,136 +625,170 @@ void PdesEngine::fillQueuesForNextFrame(detail::WorkerThread& worker) noexcept {
         /* eventKey= */ std::tuple{kNoEventKey, kNoEventKey, worker.threadId});
     worker.frameContexts.clear();
   }
+  worker.nextClaim.store(0, std::memory_order_relaxed);
+}
+
+void PdesEngine::runContextFrame(
+    detail::WorkerThread& worker,
+    SimulationContext* const context,
+    const size_t ownerThreadId) noexcept {
+  RawEvent* event{nullptr};
+  try {
+    auto& eventQ = context->eventQ;
+    auto const timerStart = getTime();
+    // Safety check that rebalancing worked and that no worker lists a context
+    // assigned to another worker: with work sharing, a context listed by two
+    // workers would run on two threads at once.
+    if (contextToThreadNum(context) != ownerThreadId) {
+      throw std::runtime_error(
+          fmt::format(
+              "Context {} is on the wrong thread: {} != {}",
+              context->nameWithPtr(),
+              contextToThreadNum(context),
+              ownerThreadId));
+    }
+    // Execute all events that fall within time range.
+    worker.currentContext = context;
+    for (;;) {
+      // If no events, we end this frame.
+      if (eventQ.empty() || (eventQ.top()->timeFs >= nextFrameTimeFs_)) {
+        break;
+      }
+      // A cancelled event has already left the queue, so every event popped
+      // here runs.
+      event = eventQ.top();
+      eventQ.pop();
+      if (event->context != context) {
+        // Safety check to ensure rebalancing worked correctly
+        throw std::runtime_error(
+            fmt::format(
+                "Event context {} does not match PQ context {}",
+                event->context->nameWithPtr(),
+                context->nameWithPtr()));
+      }
+      if (context->currentTimeFs > event->timeFs) {
+        // If this is happening, it is likely because you are scheduling
+        // events on other contexts that are supposed to run before lookahead
+        // time. Try reducing the lookahead time or make sure you enforce it
+        // correctly.
+        throw std::runtime_error(
+            fmt::format(
+                "Causality Paradox: Cannot execute an event at time {} "
+                "in the past relative to current time {} for context {}.",
+                event->timeFs,
+                context->currentTimeFs.load(),
+                event->context->nameWithPtr()));
+      }
+
+      // Only this thread writes the clock during a frame; other threads
+      // sample it, and the frame barriers order everything else, so the store
+      // needs no fence.
+      context->currentTimeFs.store(event->timeFs, std::memory_order_relaxed);
+      worker.lastEventTimeFs = std::max(event->timeFs, worker.lastEventTimeFs);
+      event->func();
+      worker.eventsExecuted++;
+      EventPool::get().push(event);
+    }
+    auto const timerEnd = getTime();
+    auto const timeSpentNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            timerEnd - timerStart)
+            .count();
+    context->cpuTimeSpentNs += timeSpentNs;
+  } catch (...) {
+    queueWorkerException(worker, event);
+  }
+}
+
+void PdesEngine::runOwnContexts(detail::WorkerThread& worker) noexcept {
+  // A context's exception ends only that context's frame: the worker still
+  // runs its other contexts, so each one that throws is reported.
+  for (auto* const context : worker.frameContexts) {
+    runContextFrame(worker, context, worker.threadId);
+    // Events scheduled on other contexts wait in outboxes, so the context's
+    // queue does not change again until the frame ends.
+    worker.pendingEventsAtFrameEnd += context->eventQ.size();
+  }
+
+  // Move every clock to the frame end, so that for the rest of the frame
+  // schedule() rejects an event on these contexts earlier than the frame end.
+  // When the frame ends, runFrame() sets every context's clock to the time of
+  // the last event executed.
+  const auto ctxs = worker.contexts.rlock();
+  for (auto* ctx : *ctxs) {
+    ctx->currentTimeFs.store(nextFrameTimeFs_, std::memory_order_relaxed);
+  }
+}
+
+void PdesEngine::runSharedContexts(detail::WorkerThread& worker) noexcept {
+  // The start barrier publishes every snapshot, its reset index, and every
+  // event the workers moved into their contexts' queues before it. The end
+  // barrier keeps the snapshots unchanged until every claim of this frame is
+  // done.
+  const size_t numWorkers = threadPool_.size();
+  for (size_t offset = 0; offset < numWorkers; ++offset) {
+    detail::WorkerThread& owner =
+        *threadPool_[(worker.threadId + offset) % numWorkers];
+    const std::vector<SimulationContext*>& contexts = owner.frameContexts;
+    for (size_t index = owner.nextClaim.fetch_add(1, std::memory_order_relaxed);
+         index < contexts.size();
+         index = owner.nextClaim.fetch_add(1, std::memory_order_relaxed)) {
+      SimulationContext* const context = contexts[index];
+      runContextFrame(worker, context, owner.threadId);
+      // As in runOwnContexts(). A context in no snapshot of this frame, such as
+      // one that joined the engine during the frame or one whose worker failed
+      // to take its snapshot, keeps its clock until runFrame() sets every
+      // clock at the end of the frame.
+      context->currentTimeFs.store(nextFrameTimeFs_, std::memory_order_relaxed);
+      worker.pendingEventsAtFrameEnd += context->eventQ.size();
+    }
+  }
 }
 
 void PdesEngine::createThreadPool() {
   threadPool_.reserve(numThreads_);
   for (size_t i = 0; i < numThreads_; ++i) {
     auto worker = std::make_unique<detail::WorkerThread>();
-    worker->threadPtr = std::make_unique<std::jthread>([workerPtr =
-                                                            worker.get(),
-                                                        this]() {
-      tlsCurrentWorker = {.engine = this, .worker = workerPtr};
-      RunningContext::trackThisThread(workerPtr->currentContext);
-      for (;;) {
-        // Wait for the main thread to signal run.
-        startSyncPointPtr_->arrive_and_wait();
+    worker->threadPtr =
+        std::make_unique<std::jthread>([workerPtr = worker.get(), this]() {
+          tlsCurrentWorker = {.engine = this, .worker = workerPtr};
+          RunningContext::trackThisThread(workerPtr->currentContext);
+          for (;;) {
+            // Wait for the main thread to signal run.
+            startSyncPointPtr_->arrive_and_wait();
 
-        // Terminate the execution if signaled by destructor.
-        if (nextFrameTimeFs_ == kTerminationFs) {
-          break;
-        }
-
-        // The main thread takes this frame's exceptions only after its end
-        // barrier, so the exception from filling this worker's queues after
-        // the previous frame is reported with them, whatever the thread timing.
-        if (workerPtr->fillFailure.has_value()) {
-          exceptionBacklog_.enqueue(std::move(*workerPtr->fillFailure));
-          workerPtr->fillFailure.reset();
-        }
-        if (isSyncOnlyFrame_) {
-          void(endSyncPointPtr_->arrive());
-          continue;
-        }
-
-        workerPtr->pendingEventsAtFrameEnd = 0;
-        // A context's exception ends only that context's frame: the worker
-        // still runs its other contexts, so each one that throws is reported.
-        for (auto context : workerPtr->frameContexts) {
-          RawEvent* event{nullptr};
-          try {
-            auto& eventQ = context->eventQ;
-            auto const timerStart = getTime();
-            if (contextToThreadNum(context) != workerPtr->threadId) {
-              // Safety check to ensure rebalancing worked correctly
-              throw std::runtime_error(
-                  fmt::format(
-                      "Context {} is on the wrong thread: {} != {}",
-                      context->nameWithPtr(),
-                      contextToThreadNum(context),
-                      workerPtr->threadId));
+            // Terminate the execution if signaled by destructor.
+            if (nextFrameTimeFs_ == kTerminationFs) {
+              break;
             }
-            // Execute all events that fall within time range.
-            workerPtr->currentContext = context;
-            for (;;) {
-              // If no events, we end this frame.
-              if (eventQ.empty() ||
-                  (eventQ.top()->timeFs >= nextFrameTimeFs_)) {
-                break;
-              }
-              // A cancelled event has already left the queue, so every event
-              // popped here runs.
-              event = eventQ.top();
-              eventQ.pop();
-              if (event->context != context) {
-                // Safety check to ensure rebalancing worked correctly
-                throw std::runtime_error(
-                    fmt::format(
-                        "Event context {} does not match PQ context {}",
-                        event->context->nameWithPtr(),
-                        context->nameWithPtr()));
-              }
-              if (context->currentTimeFs > event->timeFs) {
-                // If this is happening, it is likely because you are
-                // scheduling events on other contexts that are supposed to
-                // run before lookahead time. Try reducing the lookahead time
-                // or make sure you enforce it correctly.
-                throw std::runtime_error(
-                    fmt::format(
-                        "Causality Paradox: Cannot execute an event at time {} "
-                        "in the past relative to current time {} for context {}.",
-                        event->timeFs,
-                        context->currentTimeFs.load(),
-                        event->context->nameWithPtr()));
-              }
 
-              // Only this thread writes the clock during a frame; other
-              // threads sample it, and the frame barriers order everything
-              // else, so the store needs no fence.
-              context->currentTimeFs.store(
-                  event->timeFs, std::memory_order_relaxed);
-              workerPtr->lastEventTimeFs =
-                  std::max(event->timeFs, workerPtr->lastEventTimeFs);
-              event->func();
-              workerPtr->eventsExecuted++;
-              EventPool::get().push(event);
+            // The main thread takes this frame's exceptions only after its end
+            // barrier, so the exception from filling this worker's queues after
+            // the previous frame is reported with them, whatever the thread
+            // timing.
+            if (workerPtr->fillFailure.has_value()) {
+              exceptionBacklog_.enqueue(std::move(*workerPtr->fillFailure));
+              workerPtr->fillFailure.reset();
             }
-            auto const timerEnd = getTime();
-            auto const timeSpentNs =
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    timerEnd - timerStart)
-                    .count();
-            context->cpuTimeSpentNs += timeSpentNs;
-          } catch (...) {
-            queueWorkerException(*workerPtr, event);
-          }
-          // Events scheduled on other contexts wait in outboxes, so the
-          // context's queue does not change again until the frame ends.
-          workerPtr->pendingEventsAtFrameEnd += context->eventQ.size();
-        }
+            if (isSyncOnlyFrame_) {
+              void(endSyncPointPtr_->arrive());
+              continue;
+            }
 
-        // Advance time to beginning of next frame once all events are
-        // done in this frame.
-        // NOTE: This is intentionally outside the try/catch block above. In
-        // case the user captures and discards an earlier exception and calls
-        // run again, this will ensure that a causality exception is raised in
-        // case other events were skipped.
-        {
-          // Scoped so that the read lock is released before the barrier.
-          const auto ctxs = workerPtr->contexts.rlock();
-          for (auto* ctx : *ctxs) {
-            ctx->currentTimeFs.store(
-                nextFrameTimeFs_, std::memory_order_relaxed);
-          }
-        }
+            workerPtr->pendingEventsAtFrameEnd = 0;
+            if (useWorkSharing_) {
+              runSharedContexts(*workerPtr);
+            } else {
+              runOwnContexts(*workerPtr);
+            }
 
-        // Waits until every worker has finished the frame, so no worker
-        // still appends to an outbox of this worker's contexts while it
-        // drains them.
-        endSyncPointPtr_->arrive_and_wait();
-        fillQueuesForNextFrame(*workerPtr);
-      }
-    });
+            // Waits until every worker has finished the frame, so no worker
+            // still appends to an outbox of this worker's contexts while it
+            // drains them.
+            endSyncPointPtr_->arrive_and_wait();
+            fillQueuesForNextFrame(*workerPtr);
+          }
+        });
     worker->threadId = threadPool_.size();
     threadPool_.emplace_back(std::move(worker));
   }

@@ -45,6 +45,7 @@
 DECLARE_double(pdes_rebalance_seconds);
 DECLARE_double(pdes_rebalance_ratio);
 DECLARE_bool(pdes_integrate_balance);
+DECLARE_bool(pdes_work_sharing);
 
 namespace packsim::pdes {
 
@@ -92,12 +93,14 @@ struct WorkerThread {
   // Thread that will back up this worker.
   std::unique_ptr<std::jthread> threadPtr;
 
-  // All contexts this thread is responsible for
+  // Contexts assigned to this worker. It moves the events other contexts
+  // schedule on them into their queues and lists them for each frame.
   folly::Synchronized<std::vector<SimulationContext*>> contexts;
 
   // This frame's snapshot of `contexts`, taken before the frame's events
   // start: by this worker after the previous frame ends, or by the main thread
   // before a run's first frame and after a rebalance, while the workers wait.
+  // With work sharing, every worker claims entries from it.
   std::vector<SimulationContext*> frameContexts;
 
   // Context from currently executing event.
@@ -128,6 +131,12 @@ struct WorkerThread {
   // thread reports it with that frame's exceptions, or at the end of the run,
   // whatever the thread timing.
   std::optional<ExceptionTrace> fillFailure;
+
+  // With work sharing, index of the next unclaimed entry of `frameContexts`.
+  // Every worker claims from every worker's list, so it is on a cache line of
+  // its own, apart from the fields this worker updates for each event.
+  alignas(folly::hardware_destructive_interference_size)
+      std::atomic<size_t> nextClaim{0};
 };
 } // namespace detail
 
@@ -141,6 +150,14 @@ struct WorkerThread {
 /// the engine sees a context; during a run, an event for another context waits
 /// in an outbox until the frame ends. The run/stop state has its own mutex,
 /// taken at frame boundaries and by `stop()` and `getLastEventTimeFs()`.
+///
+/// Each context is assigned to one worker thread, which receives the events
+/// other contexts schedule on it. Time advances in frames no longer than the
+/// lookahead, so contexts do not affect each other within a frame. With
+/// `--pdes_work_sharing`, a worker with none of its own contexts left to start
+/// in a frame runs other workers' contexts that have not started. A context's
+/// events still run on one thread at a time and in the same order, so results
+/// do not depend on which thread runs them.
 ///
 /// NOTE: `schedule(delayFs, ...)` and `scheduleNow` act on the calling thread's
 /// current context, so call them only from an event on a PDES worker thread.
@@ -554,10 +571,12 @@ class PdesEngine {
   }
 
   /**
-   * Tell the associated thread for a given context. This round-robins all
-   * contexts across various threads with the assumption that all contexts are
-   * relatively similar in load. The assignment is cached in the context, so
-   * only the first lookup by this engine takes a lock.
+   * Tell the worker thread a given context is assigned to. That worker receives
+   * the events other contexts schedule on it and lists it in each frame;
+   * without work sharing it also runs all of the context's events. This
+   * round-robins all contexts across various threads with the assumption that
+   * all contexts are relatively similar in load. The assignment is cached in
+   * the context, so only the first lookup by this engine takes a lock.
    *
    * NOTE: A context belongs to one engine at a time: a lookup by another engine
    * assigns it to that engine's threads. Once another engine has taken a
@@ -611,8 +630,8 @@ class PdesEngine {
   /**
    * Prepare every worker's part of the next frame on this thread while the
    * workers wait: move the backlogs, and any events left in the outboxes, into
-   * their contexts' queues, and take every worker's snapshot. Call it before a
-   * run's first frame and after a rebalance.
+   * their contexts' queues, take every worker's snapshot and reset its claim
+   * index. Call it before a run's first frame and after a rebalance.
    */
   void prepareFrameOnMainThread();
 
@@ -626,8 +645,9 @@ class PdesEngine {
   /**
    * Creates a pool of threads ready to go at a signal from main thread. These
    * threads execute a subset of events each based on the context each event is
-   * associated with. All events related to a given context is always executed
-   * by the same thread making things thread-safe by construction.
+   * associated with. A context's events in one frame all run on one thread,
+   * and the frame barriers order the frames, so a context's events never run
+   * concurrently, which makes things thread-safe by construction.
    *
    * NOTE: Please make sure functions scheduled to run in any context manipulate
    * data only in that context. Otherwise, undefined behavior or race conditions
@@ -637,7 +657,8 @@ class PdesEngine {
 
   /**
    * Rebalance contexts among threads. Uses a greedy algorithm. Call it only
-   * while the workers wait at the start barrier.
+   * while the workers wait at the start barrier. runFrame() calls it only
+   * without work sharing.
    */
   void rebalanceContexts();
 
@@ -661,8 +682,10 @@ class PdesEngine {
   bool shouldRebalance() const;
 
   /**
-   * Helper function for shouldRebalance() that gathers the time spent per
-   * thread since last rebalance
+   * Sums, for each worker, the `cpuTimeSpentNs` of the contexts assigned to
+   * it, whichever worker ran them.
+   *
+   * @return  The sum for each worker, in nanoseconds, indexed by worker.
    */
   std::vector<double> getThreadCpuWorkTimes() const;
 
@@ -733,15 +756,52 @@ class PdesEngine {
 
   /**
    * After a frame, on `worker`: move the events sent to its contexts into their
-   * queues and take its snapshot for the next frame. An exception is kept in
-   * `worker.fillFailure` for run() to rethrow, and leaves the snapshot empty. A
-   * failure while recording the exception (out of memory) has nowhere to be
-   * reported, so it terminates the process.
+   * queues, take its snapshot for the next frame and reset its claim index. An
+   * exception is kept in `worker.fillFailure` for run() to rethrow, and leaves
+   * the snapshot empty. A failure while recording the exception (out of
+   * memory) has nowhere to be reported, so it terminates the process.
    *
    * @param worker  Worker whose contexts to prepare; no thread runs them until
    *                the next frame.
    */
   void fillQueuesForNextFrame(detail::WorkerThread& worker) noexcept;
+
+  /**
+   * Run `context`'s events of the current frame on `worker`. An exception from
+   * an event ends this context's frame only: it is queued for `run()` to
+   * rethrow.
+   *
+   * @param worker         Worker that runs the context.
+   * @param context        Context to run; no other worker runs it in this
+   *                       frame.
+   * @param ownerThreadId  Index of the worker whose frame snapshot listed
+   *                       `context`, which the context must be assigned to.
+   */
+  void runContextFrame(
+      detail::WorkerThread& worker,
+      SimulationContext* context,
+      size_t ownerThreadId) noexcept;
+
+  /**
+   * Run the current frame of every context in `worker.frameContexts`, then
+   * advance the clocks of all contexts assigned to `worker` to the frame end.
+   * `worker.pendingEventsAtFrameEnd` counts the events left in their queues.
+   *
+   * @param worker  Worker whose frame snapshot to run.
+   */
+  void runOwnContexts(detail::WorkerThread& worker) noexcept;
+
+  /**
+   * Claim and run unstarted contexts of the current frame with work sharing,
+   * from `worker`'s snapshot first and then from the other workers', until
+   * none is left. Every queue already holds all of its events for the frame.
+   * The clock of each context it runs moves to the frame end, as in
+   * runOwnContexts(), and `worker.pendingEventsAtFrameEnd` counts the events
+   * left in their queues.
+   *
+   * @param worker  Worker that runs the contexts it claims.
+   */
+  void runSharedContexts(detail::WorkerThread& worker) noexcept;
 
   // Index in `outboxes_` of the events worker `producer` sends to the contexts
   // of worker `destination`.
@@ -775,10 +835,15 @@ class PdesEngine {
   uint64_t lookaheadTimeFs_;
   const size_t numThreads_;
 
+  // Whether idle workers run other workers' unstarted contexts within a frame:
+  // `--pdes_work_sharing`, read when the engine is built, with more than one
+  // worker thread.
+  const bool useWorkSharing_;
+
   // Every thread waits at the end barrier, and the workers then move the
   // frame's events into their contexts' queues before arriving at the next
   // start barrier. Every queue is therefore complete when the next frame
-  // starts.
+  // starts, before any worker claims a context.
   const std::unique_ptr<std::barrier<>> startSyncPointPtr_;
   const std::unique_ptr<std::barrier<>> endSyncPointPtr_;
 

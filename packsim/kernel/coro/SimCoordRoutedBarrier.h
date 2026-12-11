@@ -48,7 +48,7 @@ namespace packsim::coro {
  * can be reused across multiple SimCoordRoutedBarrier instances and other
  * future fan-in/fan-out primitives — every coordination primitive that routes
  * through it gets single-threaded state mutation for free, since PDES
- * pins each context to one worker thread.
+ * never runs two events of one context at the same time.
  *
  * Routing & timing
  * ----------------
@@ -79,7 +79,7 @@ namespace packsim::coro {
  *       hasn't run those callbacks yet — arrivals_ is still empty, but
  *       the queued lambdas hold raw `this` and would UAF on next tick.
  *     - arrivals_ catches "K of N postArrivals already aggregated."
- *   The order matters: arrivals_ is mutated only on coord's thread, so
+ *   The order matters: arrivals_ is mutated only by coord's events, so
  *   reading it from the destructor's thread is only race-free once
  *   inFlight_ is observed at zero (which acquire-synchronizes with every
  *   postArrival's release fetch_sub and thus with every emplace_back/
@@ -106,10 +106,10 @@ namespace packsim::coro {
  *
  * Thread-safety
  * -------------
- *   arrivals_ is mutated only from postArrival running on coordCtx_'s
- *   owning thread (PDES guarantees per-context single-thread execution),
- *   so no atomics or mutex are needed. Arrivals from other threads reach
- *   coordCtx_ as events that scheduleRemote queues on it.
+ *   arrivals_ is mutated only from postArrival, which runs as an event of
+ *   coordCtx_, and PDES never runs two events of one context at the same
+ *   time, so no atomics or mutex are needed. Arrivals from other threads
+ *   reach coordCtx_ as events that scheduleRemote queues on it.
  *
  * Compared to CollectiveBarrier (endpoint/runtime/collective-barrier.h)
  * ---------------------------------------------------------------------
@@ -259,12 +259,12 @@ class SimCoordRoutedBarrier {
 
  private:
   /**
-   * Aggregate one arrival on coordCtx_'s thread. On the Nth call,
-   * dispatches release callbacks to each participant and clears the
-   * arrivals buffer.
+   * Aggregate one arrival. On the Nth call, dispatches release callbacks
+   * to each participant and clears the arrivals buffer.
    *
-   * Runs on coordCtx_'s owning thread via scheduleRemote (per-context
-   * single-thread guarantee), so arrivals_ mutation is race-free.
+   * Runs as an event of coordCtx_, queued by scheduleRemote, and PDES
+   * never runs two events of one context at the same time, so arrivals_
+   * mutation is race-free.
    *
    * noexcept: a partial dispatch (some resume callbacks queued, others
    * not) would leave the barrier jammed and some participants unresumed.
@@ -296,21 +296,21 @@ class SimCoordRoutedBarrier {
     std::function<void()> resumeCb;
   };
 
-  // Coordinator SimContext. arrivals_ is mutated only on this context's
-  // owning PDES worker thread.
+  // Coordinator SimContext. arrivals_ is mutated only by this context's
+  // events.
   const folly::not_null<SimContext*> coordCtx_;
 
   // Number of arrivals required per release. Validated > 0 in the ctor.
   const uint32_t numParticipants_;
 
-  // Aggregation buffer. Mutated only from postArrival on coordCtx_'s
-  // owning thread.
+  // Aggregation buffer. Mutated only from postArrival, in coordCtx_'s
+  // events.
   std::vector<PendingArrival> arrivals_;
 
   // Count of postArrival callbacks queued on coord but not yet executed.
   // Incremented in await_suspend (any participant thread) before
   // scheduleRemote queues the event; decremented at the end of
-  // postArrival on coord's thread. Atomic because the destructor and
+  // postArrival, in one of coord's events. Atomic because the destructor and
   // await_suspend run on different threads — `inFlight_` exists ONLY
   // for the destructor's quiescence check, NOT to synchronize between
   // await_suspend and postArrival (the frame barriers provide that

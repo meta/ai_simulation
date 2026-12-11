@@ -86,8 +86,10 @@ struct SimulationContext {
   // PdesEngine::contextToThreadNum()).
   std::atomic_uint64_t engineId{0};
 
-  // Index of the worker thread of engine `engineId` that runs this context's
-  // events.
+  // Index of the worker thread of engine `engineId` that this context is
+  // assigned to: it receives the events other contexts schedule on this one,
+  // and runs all of this context's events unless work sharing lets another
+  // worker run some frames of them.
   std::atomic_size_t threadIdx{0};
 
  private:

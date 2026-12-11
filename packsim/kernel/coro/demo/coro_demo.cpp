@@ -301,7 +301,8 @@ SimTask example5SlowReceiver(
 //
 // NOTE: this is the GENERIC cancellation pattern. The shared `currentGen`
 // variable is mutated and read by coroutines on the SAME SimContext — PDES
-// guarantees single-thread execution per context, so no lock is needed.
+// never runs two events of one context at the same time, so no lock is
+// needed.
 // In a cross-context scenario, the coroutine would need to migrate via
 // simScheduleOn first. For PDES `Event.cancel()`-equivalent cancellation,
 // see Example 13 (which uses SimCancellableDelay's stored event handle
