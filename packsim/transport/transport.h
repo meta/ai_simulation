@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -306,6 +305,10 @@ struct TransportParams {
   const std::string& endpointName;
 };
 
+/**
+ * NOTE: Not thread-safe. Use a transport only from events on its context, or
+ * while the engine is not running.
+ */
 class Transport {
  public:
   /**
@@ -563,7 +566,6 @@ class Transport {
       uint32_t localQPN,
       uint32_t remoteQPN,
       const packsim::workload::thrift::Workload* workload = nullptr) {
-    std::lock_guard<std::mutex> lock(socketMutex_);
     Socket* socket;
     auto it = idToSocket_.find({partnerId, localQPN});
     if (it == idToSocket_.end()) {
@@ -581,7 +583,6 @@ class Transport {
   // create new and fresh sockets for each iteration while letting the stats for
   // previous socket iterations remain for inspection.
   void unregisterSocket(const FlexDeviceId& partnerId, uint32_t localQPN) {
-    std::lock_guard<std::mutex> lock(socketMutex_);
     idToSocket_.erase({partnerId, localQPN});
     qpnToSocket_.erase(localQPN);
   }
@@ -622,13 +623,13 @@ class Transport {
   }
 
   // Read-only access to all sockets, for inspection by tests and debug tools.
-  // NOT synchronized: this does not acquire socketMutex_, so it must only be
-  // called when the simulation is paused (engine not running). While the sim
-  // runs, connect()/findOrMakeSocket() push into sockets_ under socketMutex_,
-  // so a concurrent call here would race and a reallocation could invalidate
-  // the returned reference. Pausing parks all PDES worker threads at the
-  // barrier, so no socket creation is in flight and sockets_ (and each Socket's
-  // state) forms a consistent snapshot.
+  // Call it only from events of this transport's context or while the
+  // simulation is paused (engine not running): while the sim runs, events of
+  // this context push into sockets_ in connect()/findOrMakeSocket(), and a
+  // push can reallocate sockets_, which invalidates iterators and element
+  // references taken from the returned vector. Pausing parks all PDES
+  // worker threads at the barrier, so sockets_ (and each Socket's state) forms
+  // a consistent snapshot.
   const std::vector<std::unique_ptr<Socket>>& getSockets() const {
     return sockets_;
   }
@@ -644,9 +645,9 @@ class Transport {
 
  protected:
   SimContext* const simCtx_;
-  // Mutex protecting sockets_, qpnToSocket_, and idToSocket_ from concurrent
-  // access during socket creation/lookup.
-  mutable std::mutex socketMutex_;
+  // Like the rest of the transport's state, the sockets and their maps are
+  // touched only by events of simCtx_, and outside a run by one thread at a
+  // time (setup, or inspection while paused), so they need no lock.
   std::vector<std::unique_ptr<Socket>> sockets_;
   std::unordered_map<uint32_t, Socket*> qpnToSocket_;
   folly::F14FastMap<std::tuple<FlexDeviceId, uint32_t>, packsim::Socket*>

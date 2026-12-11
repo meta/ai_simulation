@@ -12,7 +12,6 @@
 #include <iterator>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1972,7 +1971,6 @@ void RoceTransportBase::countEcnSent(const RocePacket& pkt) {
   // completes, while their packets can still be queued at the NIC, and a later
   // socket may reuse the QPN. Sockets are never destroyed, so a match on the
   // connection the packet was built with is exact.
-  const std::lock_guard<std::mutex> lock(socketMutex_);
   const auto it = qpnToSocket_.find(pkt.srcQPN());
   if (it == qpnToSocket_.end()) {
     return;
