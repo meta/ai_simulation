@@ -140,12 +140,7 @@ class GlobalManager {
    * pool, which deletes it if it already holds its maximum of that type.
    *
    * The pool is keyed on the packet's C++ type, which it reads off the object
-   * itself. It deliberately does not consult `pkt->pktType`: that is a mutable
-   * public field callers overwrite (`createPacket` assigns it, and tests
-   * reassign it to route a packet down a different code path), so it states
-   * what a packet is being *treated* as, not what it *is*. Trusting it would
-   * let a UdpPacket allocation be filed in RocePacket's pool and handed back
-   * as a RocePacket*.
+   * itself.
    *
    * @param pkt Pointer to the packet to return to the pool
    */

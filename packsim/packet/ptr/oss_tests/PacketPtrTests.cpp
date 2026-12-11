@@ -137,16 +137,15 @@ TEST(PtrTests, TestSelfCopyAssignmentKeepsPacket) {
   EXPECT_EQ(ptr->payloadSize, 1000);
 }
 
-TEST(PtrTests, TestCopyingPacketFieldsLeavesHoldersAlone) {
+TEST(PtrTests, TestCopyingAPacketLeavesHoldersAlone) {
   auto source = packsim::createPacket<packsim::PacketType::UDP>(
       /* payloadSize= */ 1000);
   const auto sourceCopy = source;
-  auto destination = packsim::createPacket<packsim::PacketType::UDP>();
 
-  *destination = *source;
+  const UdpPacket copy(*source.as<UdpPacket>());
 
-  EXPECT_EQ(destination->payloadSize, 1000);
-  EXPECT_EQ(destination->refs.holders(), 1);
+  EXPECT_EQ(copy.payloadSize, 1000);
+  EXPECT_EQ(copy.refs.holders(), 0);
   EXPECT_EQ(source->refs.holders(), 2);
 }
 

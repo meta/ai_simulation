@@ -110,20 +110,20 @@ TEST_F(FbSwitchTest, TestNonRecoverablePacketsThrowOnRoutingErrors) {
   packsim::IPConnection const connection{sourceId, destinationId};
 
   // Test ROCE packet - should throw
-  auto rocePacket = FbSwitchTestHelpers::createTestPacketWithConnection(
-      packsim::PacketType::ROCE, connection);
+  auto rocePacket = FbSwitchTestHelpers::createTestPacketWithConnection<
+      packsim::PacketType::ROCE>(connection);
 
   ASSERT_THAT(
       [&]() { testSwitch->routeSwitchPacket(mockPortPtr, rocePacket); },
       ThrowsMessage<packsim::thrift::PackSimRoutingException>(
           "Found no links to use on test_switch (1:2:3::) for destination 4:5:6::"));
 
-  // Test ETHERNET packet - should throw
-  auto ethernetPacket = FbSwitchTestHelpers::createTestPacketWithConnection(
-      packsim::PacketType::ETHERNET, connection);
+  // Test UDP packet - should throw
+  auto udpPacket =
+      FbSwitchTestHelpers::createTestPacketWithConnection(connection);
 
   ASSERT_THAT(
-      [&]() { testSwitch->routeSwitchPacket(mockPortPtr, ethernetPacket); },
+      [&]() { testSwitch->routeSwitchPacket(mockPortPtr, udpPacket); },
       ThrowsMessage<packsim::thrift::PackSimRoutingException>(
           "Found no links to use on test_switch (1:2:3::) for destination 4:5:6::"));
 }
@@ -213,7 +213,7 @@ TEST_F(FbSwitchTest, TestPacketDroppedOnSendRecordsDropEvent) {
   packsim::FlexDeviceId const destinationId({4, 5, 6});
   packsim::IPConnection const connection{sourceId, destinationId};
   auto packet = FbSwitchTestHelpers::createTestPacketWithConnection(
-      packsim::PacketType::UDP, connection, /* portNum= */ 1);
+      connection, /* portNum= */ 1);
   packet->tag.pg = 2; // Set priority group
 
   constexpr uint8_t queue = 2;
@@ -418,7 +418,7 @@ TEST_F(FbSwitchTest, TestPacketDroppedOnReceiveRecordsLinkError) {
   packsim::FlexDeviceId const destinationId({4, 5, 6});
   packsim::IPConnection const connection{sourceId, destinationId};
   auto packet = FbSwitchTestHelpers::createTestPacketWithConnection(
-      packsim::PacketType::UDP, connection, /* portNum= */ 1);
+      connection, /* portNum= */ 1);
 
   constexpr uint8_t queue = 0;
   uint32_t const expectedBytes = packet->getSize();
@@ -546,7 +546,7 @@ struct EgressRejectFixture {
     sw->adoptPort(outEthPort);
 
     packet = FbSwitchTestHelpers::createTestPacketWithConnection(
-        packsim::PacketType::UDP, connection, kInPort);
+        connection, kInPort);
   }
 };
 
@@ -569,8 +569,8 @@ void addQueuePerPriorityGroup(thrift::SwitchBufferConfig& bufCfg) {
 packsim::PacketPtr makeCs1Packet(
     packsim::IPConnection const& connection,
     uint16_t inPort) {
-  auto packet = FbSwitchTestHelpers::createTestPacketWithConnection(
-      packsim::PacketType::UDP, connection, inPort);
+  auto packet =
+      FbSwitchTestHelpers::createTestPacketWithConnection(connection, inPort);
   packet.as<packsim::UdpPacket>()->dscp =
       packsim::Ipv6Packet::DscpType::DSCP_CS1;
   return packet;
@@ -774,7 +774,7 @@ TEST_F(FbSwitchTest, SendDropNotifiesSchedulerObserver) {
   packsim::FlexDeviceId const destinationId({4, 5, 6});
   packsim::IPConnection const connection{sourceId, destinationId};
   auto packet = FbSwitchTestHelpers::createTestPacketWithConnection(
-      packsim::PacketType::UDP, connection, /*portNum=*/1);
+      connection, /*portNum=*/1);
   packet->tag.pg = 2;
 
   constexpr uint8_t queue = 2;
@@ -936,7 +936,7 @@ TEST_F(FbSwitchTest, PacketDroppedOnSendFreesTheCbfcCredit) {
   packsim::FlexDeviceId const destinationId({4, 5, 6});
   packsim::IPConnection const connection{sourceId, destinationId};
   auto packet = FbSwitchTestHelpers::createTestPacketWithConnection(
-      packsim::PacketType::UDP, connection, ingressPtr->getPortNum());
+      connection, ingressPtr->getPortNum());
   packet.as<packsim::UdpPacket>()->setDscpFromCos(3); // CS3 -> lossless VC1
   packet->tag.pg = 1;
   ASSERT_TRUE(cbfc->isLosslessPacket(*packet))
@@ -993,7 +993,7 @@ TEST_F(FbSwitchTest, DepartureClearsTheHeldCreditCount) {
   packsim::FlexDeviceId const destinationId({4, 5, 6});
   packsim::IPConnection const connection{sourceId, destinationId};
   auto packet = FbSwitchTestHelpers::createTestPacketWithConnection(
-      packsim::PacketType::UDP, connection, ingressPtr->getPortNum());
+      connection, ingressPtr->getPortNum());
   packet->tag.pg = 1;
   constexpr uint16_t kHeld = 2;
   packet->heldCredits = kHeld;
@@ -1140,7 +1140,7 @@ TEST_F(FbSwitchTest, SwitchPortMarksAPacketSentFromAVoqEcnQueue) {
       packsim::FlexDeviceId({1, 2, 3}), packsim::FlexDeviceId({4, 5, 6})};
   uint16_t const inPortNum = f.inPort->getPortNum();
   auto packet = FbSwitchTestHelpers::createTestPacketWithConnection(
-      packsim::PacketType::UDP, connection, inPortNum);
+      connection, inPortNum);
   // The switch releases a sent packet from its ingress buffer, so the packet
   // has to be in there first.
   f.sw->ingressBufs_.at(f.sw->getBuff(inPortNum, f.outPort->getPortNum()))

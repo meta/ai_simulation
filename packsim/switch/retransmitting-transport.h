@@ -63,11 +63,8 @@ namespace packsim {
   if (isAlwaysRetransmittingType(pkt.pktType)) {
     return true;
   }
-  // dynamic_cast, not a `pktType == ROCE` test plus static_cast: pktType is a
-  // mutable public field that callers do overwrite -- fb-switch-test.cpp in
-  // switch/oss_tests stamps ROCE on a UdpPacket to drive a RoCE path -- so the
-  // tag alone is not proof of the dynamic type and casting on it would read a
-  // member that is not there.
+  // dynamic_cast, not a `pktType == ROCE` test: the RoCE packet classes
+  // derived from RocePacket have types of their own.
   // This runs only after a routing failure, so the check costs nothing that
   // matters.
   const auto* rocePkt = dynamic_cast<const RocePacket*>(&pkt);

@@ -192,14 +192,16 @@ class FbSwitchTestHelpers {
     return config;
   }
 
+  template <packsim::PacketType packetType = packsim::PacketType::UDP>
   static packsim::PacketPtr createTestPacketWithConnection(
-      packsim::PacketType packetType,
       packsim::IPConnection const& connection,
       uint16_t portNum = 0) {
-    auto packet = packsim::createPacket<packsim::PacketType::UDP>(1000);
-    packet->pktType = packetType;
+    packsim::PacketPtr packet = packsim::createPacket<packetType>(1000);
 
-    auto udpPacket = packet.as<packsim::UdpPacket>();
+    // This conversion compiles only for a packet type whose class is a
+    // UdpPacket, which carries the connection.
+    packsim::UdpPacket* const udpPacket =
+        packet.as<packetType, /*UseDynamicCast=*/false>();
     udpPacket->conn = &connection;
     udpPacket->hopLimit = 64;
 

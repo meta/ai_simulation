@@ -217,7 +217,6 @@ PacketPtr createPacket(uint32_t const payloadSize) {
   auto pktPtr = PacketPtr(GlobalManager::takePacket<packetType>());
   pktPtr.as<packetType, /*UseDynamicCast=*/false>()->reset();
   pktPtr->payloadSize = payloadSize;
-  pktPtr->pktType = packetType;
   return pktPtr;
 }
 

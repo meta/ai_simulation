@@ -76,15 +76,4 @@ TEST(IsRetransmittingTransport, NonRetransmittingPacketIsUnrecoverable) {
   EXPECT_FALSE(isRetransmittingTransport(udp));
 }
 
-TEST(IsRetransmittingTransport, IgnoresAPktTypeThatLiesAboutTheObject) {
-  // `pktType` is a mutable public field and callers do overwrite it —
-  // fb-switch-test.cpp in this directory allocates a UdpPacket and stamps
-  // PacketType::ROCE on it to drive a RoCE code path. Classifying on the tag
-  // and casting would read `lossRecoveryEnabled` off an object that has no
-  // such member; the predicate asks the object what it is instead.
-  UdpPacket notReallyRoce;
-  notReallyRoce.pktType = PacketType::ROCE;
-  EXPECT_FALSE(isRetransmittingTransport(notReallyRoce));
-}
-
 } // namespace packsim

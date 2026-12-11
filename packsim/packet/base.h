@@ -148,9 +148,9 @@ struct Packet {
   virtual ~Packet() = default;
 
   Packet(const Packet&) = default;
-  Packet& operator=(const Packet&) = default;
+  Packet& operator=(const Packet&) = delete;
   Packet(Packet&&) = default;
-  Packet& operator=(Packet&&) = default;
+  Packet& operator=(Packet&&) = delete;
 
   virtual uint32_t getSize() const;
 
@@ -212,7 +212,10 @@ struct Packet {
   // the credited region. Packets are pooled, so `reset()` must clear it or a
   // recycled packet releases credits it never held.
   uint16_t heldCredits{0};
-  PacketType pktType;
+  // The packet's class, set by its constructor (see PacketEnumMapper) and
+  // never changed: `PacketTypeMatcher` and the packet pools read the class off
+  // it.
+  const PacketType pktType;
   // Header size in bytes
   uint16_t headerSize{0};
 
@@ -274,9 +277,9 @@ struct EthernetPacket : Packet {
   virtual ~EthernetPacket() override = default;
 
   EthernetPacket(const EthernetPacket&) = default;
-  EthernetPacket& operator=(const EthernetPacket&) = default;
+  EthernetPacket& operator=(const EthernetPacket&) = delete;
   EthernetPacket(EthernetPacket&&) = default;
-  EthernetPacket& operator=(EthernetPacket&&) = default;
+  EthernetPacket& operator=(EthernetPacket&&) = delete;
   uint32_t getSize() const override;
 
   /**
@@ -446,9 +449,9 @@ struct CtlosFrame : Packet {
   ~CtlosFrame() override = default;
 
   CtlosFrame(const CtlosFrame&) = default;
-  CtlosFrame& operator=(const CtlosFrame&) = default;
+  CtlosFrame& operator=(const CtlosFrame&) = delete;
   CtlosFrame(CtlosFrame&&) = default;
-  CtlosFrame& operator=(CtlosFrame&&) = default;
+  CtlosFrame& operator=(CtlosFrame&&) = delete;
 
   /**
    * The fixed size of every Control Ordered Set. `final` so no subclass can
@@ -478,9 +481,9 @@ struct CfUpdateFrame : CtlosFrame {
   ~CfUpdateFrame() override = default;
 
   CfUpdateFrame(const CfUpdateFrame&) = default;
-  CfUpdateFrame& operator=(const CfUpdateFrame&) = default;
+  CfUpdateFrame& operator=(const CfUpdateFrame&) = delete;
   CfUpdateFrame(CfUpdateFrame&&) = default;
-  CfUpdateFrame& operator=(CfUpdateFrame&&) = default;
+  CfUpdateFrame& operator=(CfUpdateFrame&&) = delete;
 
   void reset() override {
     CtlosFrame::reset();
@@ -506,9 +509,9 @@ struct LlrCtlosFrame : CtlosFrame {
   ~LlrCtlosFrame() override = default;
 
   LlrCtlosFrame(const LlrCtlosFrame&) = default;
-  LlrCtlosFrame& operator=(const LlrCtlosFrame&) = default;
+  LlrCtlosFrame& operator=(const LlrCtlosFrame&) = delete;
   LlrCtlosFrame(LlrCtlosFrame&&) = default;
-  LlrCtlosFrame& operator=(LlrCtlosFrame&&) = default;
+  LlrCtlosFrame& operator=(LlrCtlosFrame&&) = delete;
 
   void reset() override {
     CtlosFrame::reset();
@@ -549,9 +552,9 @@ struct Ipv6Packet : public EthernetPacket {
   ~Ipv6Packet() override = default;
 
   Ipv6Packet(const Ipv6Packet&) = default;
-  Ipv6Packet& operator=(const Ipv6Packet&) = default;
+  Ipv6Packet& operator=(const Ipv6Packet&) = delete;
   Ipv6Packet(Ipv6Packet&&) = default;
-  Ipv6Packet& operator=(Ipv6Packet&&) = default;
+  Ipv6Packet& operator=(Ipv6Packet&&) = delete;
 
   // Differentiated Services codepoints, carried in the upper six bits of the
   // Traffic Class byte: the class selectors of RFC 2474, the assured
@@ -636,9 +639,9 @@ struct UdpPacket : public Ipv6Packet {
   ~UdpPacket() override = default;
 
   UdpPacket(const UdpPacket&) = default;
-  UdpPacket& operator=(const UdpPacket&) = default;
+  UdpPacket& operator=(const UdpPacket&) = delete;
   UdpPacket(UdpPacket&&) = default;
-  UdpPacket& operator=(UdpPacket&&) = default;
+  UdpPacket& operator=(UdpPacket&&) = delete;
 
   static constexpr uint32_t kUdpHeaderSize = 8;
 

@@ -409,6 +409,9 @@ on `main` has the detail.
   in a 12,000-byte TSO frame (9 at a 1,428-byte MSS), so its bursts at low
   per-connection rates match the kernel's; other algorithms keep the
   sysctl floor.
+- `Packet::pktType` is `const`: each packet class's constructor sets its own
+  type, and nothing can change it afterwards. Packets can no longer be
+  assigned, and `createPacket` no longer writes the type.
 
 ### Deprecated
 

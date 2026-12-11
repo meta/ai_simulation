@@ -392,6 +392,29 @@ TEST(PacketTest, MatcherAgreesWithDynamicCast) {
   expectAgreesForEveryMappedBase<PingPacket>();
 }
 
+// Nothing can change `pktType` after construction, so each class's constructor
+// must set its own type: `PacketTypeMatcher` and the packet pools read the
+// class off it.
+template <typename Concrete>
+void expectConstructorSetsItsOwnType() {
+  EXPECT_EQ(Concrete{}.pktType, PacketEnumMapper<Concrete>::value);
+}
+
+TEST(PacketTest, EachConstructorSetsItsOwnType) {
+  expectConstructorSetsItsOwnType<Packet>();
+  expectConstructorSetsItsOwnType<CfUpdateFrame>();
+  expectConstructorSetsItsOwnType<LlrCtlosFrame>();
+  expectConstructorSetsItsOwnType<EthernetPacket>();
+  expectConstructorSetsItsOwnType<EthernetPfcPacket>();
+  expectConstructorSetsItsOwnType<EthernetCcPacket>();
+  expectConstructorSetsItsOwnType<Ipv6Packet>();
+  expectConstructorSetsItsOwnType<UdpPacket>();
+  expectConstructorSetsItsOwnType<RocePacket>();
+  expectConstructorSetsItsOwnType<RoceWritePacket>();
+  expectConstructorSetsItsOwnType<RoceRttProbePacket>();
+  expectConstructorSetsItsOwnType<PingPacket>();
+}
+
 // Endpoint and EthernetPort address a RoCE packet by port, and a WRITE's
 // packets are RoCE packets too.
 TEST(PacketTest, RoceWritePacketsAreAddressedByPortLikeRocePackets) {
@@ -420,7 +443,7 @@ TEST(PacketTest, CfUpdateFrameResetClearsThePayload) {
 
 // Stack-constructed frames skip the production path: `createPacket` draws from
 // the pool keyed on the mapped C++ type, calls `reset()`, then assigns
-// `pktType` and `payloadSize`. Only a round trip exercises the
+// `payloadSize`. Only a round trip exercises the
 // `PacketTypeMapper` / `PacketEnumMapper` entries and the pool binding at
 // runtime.
 TEST(PacketTest, CcUpdatePoolRoundTripYieldsAFreshFrame) {
