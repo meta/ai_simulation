@@ -25,8 +25,9 @@ namespace {
 /**
  * Cancel `event` at once: remove it from its context's queue and recycle it,
  * or, while it is outside the queue, mark it cancelled. Call it only on the
- * thread that runs the event's context, or between frames. Recycling can run
- * out of memory, which terminates the process.
+ * thread that runs the event's context, or between runs: the workers fill
+ * their queues between frames. Recycling can run out of memory, which
+ * terminates the process.
  *
  * @param event  Event to cancel, still under the version of the handle used.
  */
@@ -35,8 +36,10 @@ void cancelNow(RawEvent& event) noexcept {
     case RawEvent::kCancelled:
       return;
     case RawEvent::kNotQueued:
-      // Waiting in a backlog, which PdesEngine::drainEventBacklog() then drops
-      // it from, or running, after which the worker recycles it as usual.
+      // The event waits in a backlog or an outbox, and the thread that moves
+      // it into its context's queue recycles it instead (see
+      // PdesEngine::queueNewEvents()). Or it is running, and its worker
+      // recycles it after the callback returns.
       event.queueIndex = RawEvent::kCancelled;
       return;
     default:

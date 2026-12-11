@@ -45,7 +45,7 @@ class RunningContext {
    * Returns the context whose events the calling thread is running.
    *
    * @return  That context; nullptr between runs, off the pool, and while a
-   *          worker drains its backlog.
+   *          worker moves new events into their contexts' queues.
    */
   static const SimulationContext* get() noexcept;
 };

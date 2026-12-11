@@ -79,12 +79,12 @@ void SimCoordRoutedBarrier::Awaitable::await_suspend(
   // (rather than just release) for two reasons: (a) the acquire half
   // ensures the fetch_add is not reordered AFTER the subsequent
   // scheduleRemote queue write — preventing a destructor on a third
-  // thread from seeing inFlight_ at zero while the queued event still
-  // lives in the inbox; (b) the release half pairs with the dtor's
-  // acquire load. The cross-thread happens-before between this
-  // fetch_add and postArrival's fetch_sub is provided by PDES's
-  // cross-context inbox in scheduleRemote (NOT by inFlight_'s atomic
-  // ordering itself).
+  // thread from seeing inFlight_ at zero while the queued event has not
+  // run yet; (b) the release half pairs with the dtor's acquire load. The
+  // cross-thread happens-before between this fetch_add and postArrival's
+  // fetch_sub is provided by the frame barriers between the frame that
+  // schedules the event and the frame that runs it (NOT by inFlight_'s
+  // atomic ordering itself).
   barrier->inFlight_.fetch_add(1, std::memory_order_acq_rel);
   // scheduleRemote with a member-fn pointer binds `barrier.unwrap()`
   // as the `this` argument, then forwards (participantCtx, resumeCb)

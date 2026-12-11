@@ -6,9 +6,15 @@
  */
 
 #include <array>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -158,6 +164,61 @@ class CopyCounter {
 // Event body that keeps its argument, and so takes it by value.
 void keepCounter(std::optional<CopyCounter>* kept, CopyCounter counter) {
   kept->emplace(std::move(counter));
+}
+
+// Time and value of each token a context received, in the order it ran them.
+using TokenLog = std::vector<std::pair<uint64_t, uint64_t>>;
+
+/**
+ * Runs a model in which every context passes tokens on and logs each token it
+ * receives. A token goes either to the same context or, at least a lookahead
+ * later, to another context. All delays are multiples of 10 fs, so tokens
+ * often reach a context at the same time, and the logs also record the order
+ * of same-time events.
+ *
+ * @param numThreads  Number of worker threads.
+ *
+ * @return  Each context's log.
+ */
+std::vector<TokenLog> runTokenModel(const size_t numThreads) {
+  constexpr uint64_t kLookaheadFs = 100;
+  constexpr size_t kNumContexts = 32;
+  constexpr uint64_t kTokensPerContext = 3;
+  constexpr uint64_t kEndFs = 20'000;
+  auto pdes = PdesEngine(kLookaheadFs, numThreads);
+  std::vector<SimulationContext> contexts(kNumContexts);
+  std::vector<TokenLog> logs(kNumContexts);
+
+  std::function<void(size_t, uint64_t)> receive = [&](const size_t index,
+                                                      const uint64_t token) {
+    const uint64_t nowFs = pdes.nowFs();
+    logs[index].emplace_back(nowFs, token);
+    if (nowFs >= kEndFs) {
+      return;
+    }
+    const uint64_t next = (token * 31 + index) % 1'009;
+    if (token % 2 == 0) {
+      pdes.schedule(
+          /* delayFs= */ 10 * (1 + token % 3),
+          [&receive, index, next]() { receive(index, next); });
+      return;
+    }
+    const size_t peer = (index * 7 + token) % kNumContexts;
+    pdes.scheduleAt(
+        &contexts[peer],
+        nowFs + kLookaheadFs + 10 * (token % 4),
+        [&receive, peer, next]() { receive(peer, next); });
+  };
+  for (size_t index = 0; index < kNumContexts; ++index) {
+    for (uint64_t token = 0; token < kTokensPerContext; ++token) {
+      pdes.scheduleAt(
+          &contexts[index],
+          /* timeFs= */ 10 * token,
+          [&receive, index, token]() { receive(index, token); });
+    }
+  }
+  pdes.run();
+  return logs;
 }
 } // namespace
 
@@ -772,8 +833,8 @@ TEST(PdesEngine, CancelBetweenRunsRemovesTheEventAtOnce) {
   auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
   SimulationContext context;
   const Event event = pdes.scheduleAt(&context, /* timeFs= */ 100, []() {});
-  // The first frame moves the event from its worker's backlog to the context's
-  // queue.
+  // The run moves the event from its worker's backlog to the context's queue
+  // and ends long before the event's time.
   pdes.run(/* durationFs= */ 10);
   ASSERT_EQ(pdes.getEventCount(), 1);
 
@@ -789,8 +850,8 @@ TEST(PdesEngine, CancelBeforeAnyFrameDropsTheEventFromTheBacklog) {
   const Event event = pdes.scheduleAt(&context, /* timeFs= */ 100, []() {});
   event.cancel();
 
-  // One frame, which starts by draining the backlog and ends long before
-  // the event's time.
+  // The run drains the backlog, which recycles the cancelled event instead of
+  // queueing it.
   pdes.run(/* durationFs= */ 10);
 
   EXPECT_EQ(pdes.getEventCount(), 0);
@@ -1402,6 +1463,128 @@ TEST(PdesEngine, DestructorDoesNotPrintExitStats) {
   testing::internal::CaptureStdout();
   pdes.reset();
   EXPECT_EQ(testing::internal::GetCapturedStdout(), "");
+}
+
+TEST(PdesEngine, AFailureToFillTheQueuesIsRethrownAfterTheNextFrame) {
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
+  SimulationContext context;
+  bool ran = false;
+  pdes.scheduleAt(&context, /* timeFs= */ 5, [&ran]() { ran = true; });
+  // As if worker 0 had run out of memory filling its queues after a frame.
+  constexpr uint64_t kNoEventKey = std::numeric_limits<uint64_t>::max();
+  pdes.threadPool_.at(0)->fillFailure.emplace(
+      /* stackTrace= */ "",
+      /* exceptionPtr= */ std::make_exception_ptr(std::bad_alloc()),
+      /* eventKey= */ std::tuple{kNoEventKey, kNoEventKey, size_t{0}});
+
+  EXPECT_THROW(pdes.run(), std::bad_alloc);
+  // run() rethrows the failure only after the next frame has run.
+  EXPECT_TRUE(ran);
+}
+
+TEST(PdesEngine, ARunQueuesEventsLeftInAnOutbox) {
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
+  SimulationContext context;
+  bool ran = false;
+  pdes.scheduleAt(&context, /* timeFs= */ 5, [&ran]() { ran = true; });
+  // Only a worker that fails to fill its queues leaves events in an outbox, so
+  // the test moves the event there from its worker's backlog.
+  const size_t worker = pdes.contextToThreadNum(&context);
+  std::vector<RawEvent*>& backlog = pdes.threadPool_.at(worker)->eventBacklog;
+  ASSERT_EQ(backlog.size(), 1);
+  pdes.outboxes_.at(pdes.outboxIndex(/* producer= */ 1 - worker, worker))
+      .events.push_back(backlog.back());
+  backlog.pop_back();
+  EXPECT_EQ(pdes.getEventCount(), 1);
+
+  pdes.run();
+
+  EXPECT_TRUE(ran);
+  EXPECT_EQ(pdes.getEventCount(), 0);
+}
+
+TEST(PdesEngine, DestructorFreesEventsLeftInAnOutbox) {
+  auto held = std::make_shared<int>(0);
+  const std::weak_ptr<int> heldByTheEvent = held;
+  {
+    auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
+    SimulationContext context;
+    pdes.scheduleAt(&context, /* timeFs= */ 5, [held = std::move(held)]() {});
+    // As in ARunQueuesEventsLeftInAnOutbox.
+    const size_t worker = pdes.contextToThreadNum(&context);
+    std::vector<RawEvent*>& backlog = pdes.threadPool_.at(worker)->eventBacklog;
+    ASSERT_EQ(backlog.size(), 1);
+    pdes.outboxes_.at(pdes.outboxIndex(/* producer= */ 1 - worker, worker))
+        .events.push_back(backlog.back());
+    backlog.pop_back();
+    EXPECT_FALSE(heldByTheEvent.expired());
+  }
+
+  EXPECT_TRUE(heldByTheEvent.expired());
+}
+
+TEST(PdesEngine, AnEventForAnotherContextFromARunsLastFrameRunsInTheNextRun) {
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
+  SimulationContext sender;
+  SimulationContext receiver;
+  bool received = false;
+  pdes.scheduleAt(&sender, /* timeFs= */ 5, [&pdes, &receiver, &received]() {
+    pdes.scheduleAt(
+        &receiver, /* timeFs= */ 15, [&received]() { received = true; });
+  });
+
+  pdes.run(/* durationFs= */ 10);
+  EXPECT_FALSE(received);
+  // The workers moved the event out of the outbox before run() returned.
+  EXPECT_EQ(receiver.eventQ.size(), 1);
+  EXPECT_EQ(pdes.getEventCount(), 1);
+
+  pdes.run();
+  EXPECT_TRUE(received);
+  EXPECT_EQ(pdes.getEventCount(), 0);
+}
+
+TEST(PdesEngine, CancelBetweenRunsRemovesAnEventFromARunsLastFrame) {
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
+  SimulationContext sender;
+  SimulationContext receiver;
+  bool received = false;
+  Event handle;
+  pdes.scheduleAt(
+      &sender, /* timeFs= */ 5, [&pdes, &receiver, &received, &handle]() {
+        handle = pdes.scheduleAt(
+            &receiver, /* timeFs= */ 15, [&received]() { received = true; });
+      });
+  pdes.run(/* durationFs= */ 10);
+  ASSERT_TRUE(handle.isActive());
+
+  handle.cancel();
+  EXPECT_EQ(pdes.getEventCount(), 0);
+  pdes.run();
+
+  EXPECT_FALSE(received);
+}
+
+TEST(PdesEngine, SeveralThreadsKeepEveryContextsEventsAndTheirOrder) {
+  const std::vector<TokenLog> oneThread = runTokenModel(/* numThreads= */ 1);
+  size_t numEvents = 0;
+  for (const TokenLog& log : oneThread) {
+    numEvents += log.size();
+  }
+  ASSERT_GT(numEvents, 10'000);
+
+  EXPECT_EQ(runTokenModel(/* numThreads= */ 4), oneThread);
+}
+
+TEST(PdesEngine, RebalancingEveryFrameKeepsEveryContextsEventsAndTheirOrder) {
+  const std::vector<TokenLog> oneThread = runTokenModel(/* numThreads= */ 1);
+  // Due after every frame, the rebalancer moves contexts between workers right
+  // after the workers have moved the frame's events into their queues.
+  const gflags::FlagSaver flagSaver;
+  FLAGS_pdes_rebalance_seconds = 0;
+  FLAGS_pdes_rebalance_ratio = 0;
+
+  EXPECT_EQ(runTokenModel(/* numThreads= */ 4), oneThread);
 }
 
 } // namespace packsim::pdes

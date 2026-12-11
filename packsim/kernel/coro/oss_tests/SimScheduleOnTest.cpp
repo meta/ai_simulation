@@ -144,8 +144,9 @@ TEST_F(SimScheduleOnTest, BackAndForthMigration) {
 
 // Multi-thread (PDES_THREADS=8): N coroutines on ctxA all migrate to ctxB.
 // Since PDES guarantees per-context single-thread execution, ctxA's events
-// run on one thread, ctxB's on another. The migrate operation enqueues
-// resume on the other thread's queue.
+// run on one thread, ctxB's on another. The migrate operation puts the
+// resume event in the outbox from ctxA's worker to ctxB's worker, and ctxB's
+// worker moves it into ctxB's queue when the frame ends.
 TEST_F(SimScheduleOnMultiThreadTest, MultiThreadMigrationCountsCorrect) {
   Scheduler scheduler;
   scheduler.setLookaheadTimeFs(kOneMicrosecondFs);

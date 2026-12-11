@@ -30,13 +30,14 @@ namespace packsim::pdes {
  *
  * NOTE: Use a handle only from its event's own context, or between runs; debug
  * builds check this in cancel(), except for a cancel made during a run from a
- * thread outside the worker pool or while a worker drains its backlog (for
- * example by the destructor of something a cancelled callback held), which is
- * just as unsafe. To cancel another context's event, schedule an event on that
- * context, at least a lookahead ahead, that cancels it there. Destructors of
- * what a cancelled callback holds run inside cancel() or while a worker drains
- * its backlog, possibly outside any context, so they must not schedule events
- * or read the engine's clock (PdesEngine::nowFs()).
+ * thread outside the worker pool or while new events are moved into their
+ * queues (for example by the destructor of something a cancelled callback
+ * held), which is just as unsafe. To cancel another context's event, schedule
+ * an event on that context, at least a lookahead ahead, that cancels it there.
+ * Destructors of what a cancelled callback holds run inside cancel() or while
+ * new events are moved into their queues, possibly outside any context, so
+ * they must not schedule events or read the engine's clock
+ * (PdesEngine::nowFs()).
  * Every handle packsim keeps comes from scheduling on its owner's own context
  * and stays there, so the event is cancelled through it, run and recycled on
  * one worker, in program order. The frame barriers order the rare accesses made
@@ -55,12 +56,13 @@ struct Event {
   /**
    * Stop the event's callback from running: remove the event from its
    * context's queue and recycle it at once, which destroys the callback and
-   * everything it holds. An event still in a worker's backlog is only marked,
-   * and recycled when the backlog is drained. No-op on a default-constructed
-   * handle, on a stale handle (the event already ran or was cancelled and its
-   * slot was recycled), and on an already-cancelled event, so callers need not
-   * check isActive() first. Called from the event's own callback, it does not
-   * stop that run; it only makes isActive() return false.
+   * everything it holds. An event still waiting in a backlog or an outbox is
+   * only marked, and recycled when it is moved out of there. No-op on a
+   * default-constructed handle, on a stale handle (the event already ran or
+   * was cancelled and its slot was recycled), and on an already-cancelled
+   * event, so callers need not check isActive() first. Called from the event's
+   * own callback, it does not stop that run; it only makes isActive() return
+   * false.
    */
   void cancel() const noexcept;
 

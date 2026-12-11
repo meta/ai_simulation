@@ -56,9 +56,9 @@ namespace packsim::coro {
  *
  *   The barrier is reusable across iterations: the dispatcher resets
  *   `arrived_` to 0 after dispatch. The reset cannot race with K+1
- *   arrivals because PackSim's PDES is frame-based — cross-context
- *   resume events are buffered in per-worker eventBacklog queues and
- *   only flushed into priority queues at the next frame boundary.
+ *   arrivals because PackSim's PDES is frame-based — a resume event for
+ *   another context reaches that context's queue only after the frame
+ *   ends.
  *
  * Thread-safety
  * -------------

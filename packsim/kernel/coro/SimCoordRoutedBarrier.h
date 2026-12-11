@@ -23,8 +23,9 @@ namespace packsim::coro {
  * N-1-N collective barrier with a dedicated coordinator context.
  *
  * CROSS-CONTEXT: thread-safe by design (aggregation single-threaded on
- * coord; cross-thread arrivals via lock-free MPSC inbox). coordCtx_
- * MUST outlive every SimCoordRoutedBarrier and every in-flight callback.
+ * coord; arrivals from other threads are events scheduleRemote queues on
+ * coord). coordCtx_ MUST outlive every SimCoordRoutedBarrier and every
+ * in-flight callback.
  *
  * DESTRUCTION CONTRACT: SimCoordRoutedBarrier MUST be destroyed only
  * AFTER `Scheduler::run()` returns and no participant thread is mid-
@@ -38,10 +39,10 @@ namespace packsim::coro {
  * Coordinates N participant coroutines (potentially on N different
  * SimContexts) so they all resume together once every participant has
  * arrived. Aggregation state lives on a single dedicated SimContext (the
- * "coord context"); arrivals from any thread route through coord's
- * lock-free MPSC inbox via scheduleRemote, are aggregated single-threaded,
- * and on the Nth arrival coord dispatches release callbacks back to each
- * participant via a second scheduleRemote hop.
+ * "coord context"); arrivals from any thread reach coord as events queued
+ * by scheduleRemote, are aggregated single-threaded, and on the Nth
+ * arrival coord dispatches release callbacks back to each participant via
+ * a second scheduleRemote hop.
  *
  * The coord context is the only piece of cross-instance shared state. It
  * can be reused across multiple SimCoordRoutedBarrier instances and other
@@ -107,8 +108,8 @@ namespace packsim::coro {
  * -------------
  *   arrivals_ is mutated only from postArrival running on coordCtx_'s
  *   owning thread (PDES guarantees per-context single-thread execution),
- *   so no atomics or mutex are needed. Cross-thread arrival traffic is
- *   funneled through coordCtx_'s lock-free MPSC inbox by scheduleRemote.
+ *   so no atomics or mutex are needed. Arrivals from other threads reach
+ *   coordCtx_ as events that scheduleRemote queues on it.
  *
  * Compared to CollectiveBarrier (endpoint/runtime/collective-barrier.h)
  * ---------------------------------------------------------------------
@@ -312,8 +313,9 @@ class SimCoordRoutedBarrier {
   // postArrival on coord's thread. Atomic because the destructor and
   // await_suspend run on different threads — `inFlight_` exists ONLY
   // for the destructor's quiescence check, NOT to synchronize between
-  // await_suspend and postArrival (that happens-before is provided by
-  // PDES's cross-context inbox in scheduleRemote).
+  // await_suspend and postArrival (the frame barriers provide that
+  // happens-before: an event scheduleRemote queues reaches coord's queue
+  // only after the frame that schedules it ends).
   std::atomic<uint32_t> inFlight_{0};
 };
 

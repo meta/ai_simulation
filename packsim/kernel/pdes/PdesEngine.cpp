@@ -19,6 +19,8 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
+#include <optional>
 #include <queue>
 #include <stdexcept>
 #include <thread>
@@ -68,6 +70,9 @@ thread_local CurrentWorker tlsCurrentWorker;
 
 // Source of PdesEngine::engineId_; 0 is reserved for "no engine".
 std::atomic_uint64_t nextEngineId{1};
+
+// Time and sort id in the key of an exception that no event threw.
+constexpr uint64_t kNoEventKey = std::numeric_limits<uint64_t>::max();
 } // namespace
 
 PdesEngine::PdesEngine(const uint64_t lookaheadTimeFs, const size_t numThreads)
@@ -80,15 +85,25 @@ PdesEngine::PdesEngine(const uint64_t lookaheadTimeFs, const size_t numThreads)
     throw std::invalid_argument("Lookahead time must be a positive value.");
   }
   lastRebalanceTime_ = getTime();
+  outboxes_.resize(numThreads_ * numThreads_);
   createThreadPool();
 }
 
 PdesEngine::~PdesEngine() {
+  // The outboxes are freed below, so no worker may still be moving events out
+  // of them.
+  waitForQueueFill();
   // Signal worker threads to close.
   nextFrameTimeFs_ = kTerminationFs;
   // Release all worker threads to close themselves.
   // NOTE: Wrapping function call in void() to silence nodiscard warning.
   void(startSyncPointPtr_->arrive());
+  // Only a worker that failed to fill its queues leaves events here.
+  for (const detail::Outbox& outbox : outboxes_) {
+    for (RawEvent* const event : outbox.events) {
+      delete event;
+    }
+  }
 }
 
 void PdesEngine::printExitStats() const {
@@ -160,6 +175,19 @@ void PdesEngine::run(uint64_t const durationFs) {
   // function resets the running/stopping state and clears any pending pause
   // request so a request never carries over into the next run().
   SCOPE_EXIT {
+    // When a frame throws, the workers may still be filling their contexts'
+    // queues; nothing below may touch the engine before they finish. An
+    // exception from that filling cannot be rethrown while another one
+    // unwinds, so it is only logged.
+    waitForQueueFill();
+    for (const detail::ExceptionTrace& trace : takeQueuedExceptions()) {
+      XLOGF(
+          ERR,
+          "Exception queued after the last frame is not rethrown: {}. "
+          "Exception stack trace: \n{}",
+          folly::exceptionStr(trace.exceptionPtr),
+          trace.stackTrace);
+    }
     std::unique_lock startStopLock(startStopMutex_);
     nextFrameTimeFs_ = lastEventTimeFs_;
     for (const auto& thread : threadPool_) {
@@ -174,12 +202,15 @@ void PdesEngine::run(uint64_t const durationFs) {
     isStopping_ = false;
   };
 
+  prepareFrameOnMainThread();
+  uint64_t pendingEvents = getEventCount();
   if (durationFs > 0) {
     // Runs all events across all threads until we reach the requested time.
     // This advances time regardless of whether there are events to run.
     bool wasPaused = false;
-    while ((nextFrameTimeFs_ < finishTimeFs) && (getEventCount() > 0)) {
+    while ((nextFrameTimeFs_ < finishTimeFs) && (pendingEvents > 0)) {
       runFrame(std::min(lookaheadTimeFs_, finishTimeFs - nextFrameTimeFs_));
+      pendingEvents = pendingEventsAfterFrame_;
       const PostFrameAction action = handlePostFrame();
       if (action == PostFrameAction::STOPPED) {
         break;
@@ -198,13 +229,18 @@ void PdesEngine::run(uint64_t const durationFs) {
   } else {
     // Run util there are no events left in the system. If there are no events
     // to begin with, this returns right away without advancing time.
-    while (getEventCount() > 0) {
+    while (pendingEvents > 0) {
       runFrame(lookaheadTimeFs_);
+      pendingEvents = pendingEventsAfterFrame_;
       if (handlePostFrame() != PostFrameAction::CONTINUE) {
         break;
       }
     }
   }
+  // The workers move the last frame's events into their contexts' queues after
+  // it ends; wait for them, and report an exception from that.
+  waitForQueueFill();
+  rethrowQueuedExceptions();
 }
 
 void PdesEngine::requestPause() {
@@ -324,6 +360,9 @@ void PdesEngine::setLookaheadTimeFs(const uint64_t lookaheadTimeFs) {
 
 uint64_t PdesEngine::getEventCount() const {
   uint64_t events = 0;
+  for (const detail::Outbox& outbox : outboxes_) {
+    events += outbox.events.size();
+  }
   for (const auto& thread : threadPool_) {
     events += thread->eventBacklog.size();
     auto ctxs = thread->contexts.rlock();
@@ -392,6 +431,16 @@ void PdesEngine::runFrame(uint64_t const durationFs) {
   void(startSyncPointPtr_->arrive());
   // Wait until all threads finish.
   endSyncPointPtr_->arrive_and_wait();
+  // The workers now move this frame's events into their contexts' queues while
+  // this thread carries on. Until the next frame starts, it must not read or
+  // change the queues, the outboxes, the backlogs or the snapshots.
+  isQueueFillPending_ = true;
+  pendingEventsAfterFrame_ = std::transform_reduce(
+      threadPool_.begin(),
+      threadPool_.end(),
+      uint64_t{0},
+      std::plus<>(),
+      [](const auto& thread) { return thread->pendingEventsAtFrameEnd; });
 
   // Set the current time on all threads to the last event that was executed,
   // and set that as the next frame time.
@@ -412,50 +461,93 @@ void PdesEngine::runFrame(uint64_t const durationFs) {
     lastEventTimeFs_ = finishTimeFs;
   }
 
-  // Drain every exception the workers queued this frame, so none is left to
-  // surface from a later run(), and rethrow the one from the earliest event in
-  // simulation order. Workers catch each context's exception separately and
-  // carry on with their other contexts, and contexts do not affect each other
-  // within a frame, so every context that throws queues the same first
-  // exception whatever the thread count or which thread runs it.
+  // Workers catch each context's exception separately and carry on with their
+  // other contexts, and contexts do not affect each other within a frame, so
+  // every context that throws queues the same first exception whatever the
+  // thread count or which thread runs it. An exception from filling the queues
+  // after the previous frame is reported with this frame's.
+  rethrowQueuedExceptions();
+
+  // Rebalancing moves contexts between workers, so it waits until the workers
+  // have filled their queues, and then takes their snapshots again.
+  if (threadPool_.size() > 1 && shouldRebalance()) {
+    waitForQueueFill();
+    rebalanceContexts();
+    prepareFrameOnMainThread();
+  }
+}
+
+std::vector<detail::ExceptionTrace> PdesEngine::takeQueuedExceptions() {
   std::vector<detail::ExceptionTrace> traces;
   while (!exceptionBacklog_.empty()) {
     traces.emplace_back(exceptionBacklog_.dequeue());
   }
-  if (!traces.empty()) {
-    std::stable_sort(
-        traces.begin(), traces.end(), [](const auto& a, const auto& b) {
-          return a.eventKey < b.eventKey;
-        });
-    for (size_t i = 1; i < traces.size(); ++i) {
-      XLOGF(
-          ERR,
-          "Last frame's exception {} of {} is not rethrown: {}. Exception "
-          "stack trace from running callback: \n{}",
-          i + 1,
-          traces.size(),
-          folly::exceptionStr(traces[i].exceptionPtr),
-          traces[i].stackTrace);
-    }
+  std::stable_sort(
+      traces.begin(), traces.end(), [](const auto& a, const auto& b) {
+        return a.eventKey < b.eventKey;
+      });
+  return traces;
+}
+
+void PdesEngine::rethrowQueuedExceptions() {
+  // Every queued exception is taken, so none is left to surface from a later
+  // run(), and the one from the earliest event in simulation order is
+  // rethrown.
+  const std::vector<detail::ExceptionTrace> traces = takeQueuedExceptions();
+  if (traces.empty()) {
+    return;
+  }
+  for (size_t i = 1; i < traces.size(); ++i) {
     XLOGF(
         ERR,
-        "Last frame generated {} exceptions, rethrowing the earliest one: {}. "
-        "Exception stack trace from running callback: \n{}",
+        "Last frame's exception {} of {} is not rethrown: {}. Exception "
+        "stack trace from running callback: \n{}",
+        i + 1,
         traces.size(),
-        folly::exceptionStr(traces.front().exceptionPtr),
-        traces.front().stackTrace);
-    std::rethrow_exception(traces.front().exceptionPtr);
+        folly::exceptionStr(traces[i].exceptionPtr),
+        traces[i].stackTrace);
   }
+  XLOGF(
+      ERR,
+      "Last frame generated {} exceptions, rethrowing the earliest one: {}. "
+      "Exception stack trace from running callback: \n{}",
+      traces.size(),
+      folly::exceptionStr(traces.front().exceptionPtr),
+      traces.front().stackTrace);
+  std::rethrow_exception(traces.front().exceptionPtr);
+}
 
-  if (threadPool_.size() > 1) {
-    rebalanceContexts();
+void PdesEngine::prepareFrameOnMainThread() {
+  // The workers wait at the start barrier, so this thread is the only one
+  // touching the backlogs, the outboxes, the queues and the snapshots.
+  XDCHECK(!isQueueFillPending_);
+  // The outboxes still hold events only if a worker failed to fill its queues.
+  for (detail::Outbox& outbox : outboxes_) {
+    queueNewEvents(outbox.events);
   }
+  for (const auto& thread : threadPool_) {
+    drainEventBacklog(*thread);
+    thread->frameContexts = *thread->contexts.rlock();
+  }
+}
+
+void PdesEngine::waitForQueueFill() noexcept {
+  if (!isQueueFillPending_) {
+    return;
+  }
+  // In a sync-only frame each worker queues its fill exception, if any, and
+  // arrives at the end barrier as soon as it starts the frame, which it does
+  // only after filling its queues.
+  isSyncOnlyFrame_ = true;
+  void(startSyncPointPtr_->arrive());
+  endSyncPointPtr_->arrive_and_wait();
+  isSyncOnlyFrame_ = false;
+  isQueueFillPending_ = false;
 }
 
 void PdesEngine::queueWorkerException(
     const detail::WorkerThread& worker,
     RawEvent*& event) noexcept {
-  constexpr uint64_t kNoEventKey = std::numeric_limits<uint64_t>::max();
   exceptionBacklog_.enqueue(
       detail::ExceptionTrace(
           /* stackTrace= */ getCurrentExceptionStackTrace(),
@@ -472,13 +564,50 @@ void PdesEngine::queueWorkerException(
 }
 
 void PdesEngine::drainEventBacklog(detail::WorkerThread& worker) {
-  while (!worker.eventBacklog.empty()) {
-    RawEvent* event = worker.eventBacklog.dequeue();
+  queueNewEvents(worker.eventBacklog);
+}
+
+void PdesEngine::queueNewEvents(std::vector<RawEvent*>& events) {
+  // `next` moves past each event before it is queued, and the guard erases
+  // every event before `next` on any exit, so an event whose queueing runs out
+  // of memory never stays here for a later drain or a destructor to queue or
+  // free a second time.
+  auto next = events.begin();
+  SCOPE_EXIT {
+    events.erase(events.begin(), next);
+  };
+  while (next != events.end()) {
+    RawEvent* event = *next++;
     if (event->queueIndex == RawEvent::kCancelled) {
       EventPool::get().push(event);
     } else {
       event->context->eventQ.push(event);
     }
+  }
+}
+
+void PdesEngine::drainOutboxesTo(const size_t destination) {
+  for (size_t producer = 0; producer < numThreads_; ++producer) {
+    queueNewEvents(outboxes_[outboxIndex(producer, destination)].events);
+  }
+}
+
+void PdesEngine::fillQueuesForNextFrame(detail::WorkerThread& worker) noexcept {
+  try {
+    // No context's event runs until the next frame starts, so the drain
+    // destroys the callbacks of cancelled events outside any context.
+    worker.currentContext = nullptr;
+    drainOutboxesTo(worker.threadId);
+    // An event in the next frame may register a new context, so the worker
+    // runs from a snapshot of the list. Assigning keeps the capacity, so
+    // taking it stops allocating once it fits.
+    worker.frameContexts = *worker.contexts.rlock();
+  } catch (...) {
+    worker.fillFailure.emplace(
+        /* stackTrace= */ getCurrentExceptionStackTrace(),
+        /* exceptionPtr= */ std::current_exception(),
+        /* eventKey= */ std::tuple{kNoEventKey, kNoEventKey, worker.threadId});
+    worker.frameContexts.clear();
   }
 }
 
@@ -491,10 +620,6 @@ void PdesEngine::createThreadPool() {
                                                         this]() {
       tlsCurrentWorker = {.engine = this, .worker = workerPtr};
       RunningContext::trackThisThread(workerPtr->currentContext);
-      // This frame's snapshot of the worker's contexts. Each frame assigns it
-      // afresh, which replaces the previous frame's contents and keeps the
-      // capacity, so taking the snapshot stops allocating once it fits.
-      std::vector<SimulationContext*> contexts;
       for (;;) {
         // Wait for the main thread to signal run.
         startSyncPointPtr_->arrive_and_wait();
@@ -504,24 +629,22 @@ void PdesEngine::createThreadPool() {
           break;
         }
 
-        try {
-          // No context's event runs until the frame's events start, so the
-          // drain below destroys the callbacks of cancelled events outside
-          // any context.
-          workerPtr->currentContext = nullptr;
-          // Sync all the scheduled events into the priority queue.
-          drainEventBacklog(*workerPtr);
-          // It is possible new contexts are created within this iteration, so
-          // run from a snapshot of the list.
-          contexts = *workerPtr->contexts.rlock();
-        } catch (...) {
-          RawEvent* noEvent{nullptr};
-          queueWorkerException(*workerPtr, noEvent);
-          contexts.clear();
+        // The main thread takes this frame's exceptions only after its end
+        // barrier, so the exception from filling this worker's queues after
+        // the previous frame is reported with them, whatever the thread timing.
+        if (workerPtr->fillFailure.has_value()) {
+          exceptionBacklog_.enqueue(std::move(*workerPtr->fillFailure));
+          workerPtr->fillFailure.reset();
         }
+        if (isSyncOnlyFrame_) {
+          void(endSyncPointPtr_->arrive());
+          continue;
+        }
+
+        workerPtr->pendingEventsAtFrameEnd = 0;
         // A context's exception ends only that context's frame: the worker
         // still runs its other contexts, so each one that throws is reported.
-        for (auto context : contexts) {
+        for (auto context : workerPtr->frameContexts) {
           RawEvent* event{nullptr};
           try {
             auto& eventQ = context->eventQ;
@@ -589,6 +712,9 @@ void PdesEngine::createThreadPool() {
           } catch (...) {
             queueWorkerException(*workerPtr, event);
           }
+          // Events scheduled on other contexts wait in outboxes, so the
+          // context's queue does not change again until the frame ends.
+          workerPtr->pendingEventsAtFrameEnd += context->eventQ.size();
         }
 
         // Advance time to beginning of next frame once all events are
@@ -606,10 +732,11 @@ void PdesEngine::createThreadPool() {
           }
         }
 
-        // Tell main thread this frame is complete.
-        // NOTE: Wrapping function call in void() to silence nodiscard
-        // warning since return value is not useful here.
-        void(endSyncPointPtr_->arrive());
+        // Waits until every worker has finished the frame, so no worker
+        // still appends to an outbox of this worker's contexts while it
+        // drains them.
+        endSyncPointPtr_->arrive_and_wait();
+        fillQueuesForNextFrame(*workerPtr);
       }
     });
     worker->threadId = threadPool_.size();

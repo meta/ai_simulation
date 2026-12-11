@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -31,6 +32,7 @@
 #include <folly/Synchronized.h>
 #include <folly/concurrency/UnboundedQueue.h>
 #include <folly/container/F14Map.h>
+#include <folly/lang/Align.h>
 #include <folly/portability/GTestProd.h>
 #include <gflags/gflags.h>
 
@@ -48,49 +50,6 @@ namespace packsim::pdes {
 
 namespace detail {
 
-struct WorkerThread {
-  WorkerThread() = default;
-
-  WorkerThread(const WorkerThread&) = delete;
-  WorkerThread(WorkerThread&&) = delete;
-  WorkerThread& operator=(const WorkerThread&) = delete;
-  WorkerThread& operator=(WorkerThread&&) = delete;
-
-  ~WorkerThread() {
-    while (!eventBacklog.empty()) {
-      auto* event = eventBacklog.dequeue();
-      delete event;
-    }
-  }
-
-  // Thread that will back up this worker.
-  std::unique_ptr<std::jthread> threadPtr;
-
-  // All contexts this thread is responsible for
-  folly::Synchronized<std::vector<SimulationContext*>> contexts;
-
-  // Context from currently executing event.
-  SimulationContext* currentContext{};
-
-  // Index of the current thread in the pool.
-  size_t threadId{};
-
-  uint64_t lastEventTimeFs{0};
-
-  uint64_t eventsExecuted{0};
-
-  // Atomic queue to accept new events to this thread. Events are flushed into
-  // the priority queue after each event that is executed. The main goal is to
-  // avoid having to synchronize the priority queue and instead have the atomic
-  // queue take care of synchronization.
-  folly::UnboundedQueue<
-      RawEvent*,
-      /* SingleProducer= */ false,
-      /* SingleConsumer= */ true,
-      /* MayBlock= */ false>
-      eventBacklog;
-};
-
 struct ExceptionTrace {
   std::string stackTrace;
   std::exception_ptr exceptionPtr;
@@ -107,6 +66,69 @@ struct ExceptionTrace {
         exceptionPtr(std::move(exceptionPtr)),
         eventKey(eventKey) {}
 };
+
+// The events one worker sends to the contexts of another worker in a frame.
+// Each outbox has cache lines of its own: during a frame a worker appends to
+// the outboxes of its row, and after the frame each worker empties the
+// outboxes of its column, so the outboxes next to one belong to other threads.
+struct alignas(folly::hardware_destructive_interference_size) Outbox {
+  std::vector<RawEvent*> events;
+};
+
+struct WorkerThread {
+  WorkerThread() = default;
+
+  WorkerThread(const WorkerThread&) = delete;
+  WorkerThread(WorkerThread&&) = delete;
+  WorkerThread& operator=(const WorkerThread&) = delete;
+  WorkerThread& operator=(WorkerThread&&) = delete;
+
+  ~WorkerThread() {
+    for (RawEvent* const event : eventBacklog) {
+      delete event;
+    }
+  }
+
+  // Thread that will back up this worker.
+  std::unique_ptr<std::jthread> threadPtr;
+
+  // All contexts this thread is responsible for
+  folly::Synchronized<std::vector<SimulationContext*>> contexts;
+
+  // This frame's snapshot of `contexts`, taken before the frame's events
+  // start: by this worker after the previous frame ends, or by the main thread
+  // before a run's first frame and after a rebalance, while the workers wait.
+  std::vector<SimulationContext*> frameContexts;
+
+  // Context from currently executing event.
+  SimulationContext* currentContext{};
+
+  // Index of the current thread in the pool.
+  size_t threadId{};
+
+  uint64_t lastEventTimeFs{0};
+
+  uint64_t eventsExecuted{0};
+
+  // Events scheduled on this worker's contexts while the engine is not
+  // running. The main thread moves them into their contexts' queues before the
+  // next run's first frame. Between runs the engine is called from one thread
+  // at a time, so it needs no synchronization.
+  std::vector<RawEvent*> eventBacklog;
+
+  // The number of events this worker left pending at the end of the frame:
+  // those its running contexts scheduled on other contexts, and those left in
+  // the queues of the contexts it ran. The main thread adds them up instead of
+  // reading the queues, which the workers refill after the frame.
+  uint64_t pendingEventsAtFrameEnd{0};
+
+  // The exception thrown while this worker filled its contexts' queues after
+  // the previous frame. Only this worker touches it: it moves the exception
+  // into the engine's exception queue when the next frame starts, so the main
+  // thread reports it with that frame's exceptions, or at the end of the run,
+  // whatever the thread timing.
+  std::optional<ExceptionTrace> fillFailure;
+};
 } // namespace detail
 
 /// PDES engine is a general purpose parallel DES engine for all purposes.
@@ -115,10 +137,10 @@ struct ExceptionTrace {
 /// user can decide how they associate events to various in memory objects
 /// (i.e., contexts) based on their design. For example, whether events are
 /// pulled together per node, per pod, per region or per building for a network
-/// simulation is user's call. Scheduling avoids mutexes and relies on atomics:
-/// it locks only the first time it sees a context. The run/stop state has its
-/// own mutex, taken at frame boundaries and by `stop()` and
-/// `getLastEventTimeFs()`.
+/// simulation is user's call. Scheduling takes no lock except the first time
+/// the engine sees a context; during a run, an event for another context waits
+/// in an outbox until the frame ends. The run/stop state has its own mutex,
+/// taken at frame boundaries and by `stop()` and `getLastEventTimeFs()`.
 ///
 /// NOTE: `schedule(delayFs, ...)` and `scheduleNow` act on the calling thread's
 /// current context, so call them only from an event on a PDES worker thread.
@@ -199,10 +221,9 @@ class PdesEngine {
       uint64_t timeFs,
       TFunc&& func,
       TArgs&&... args) {
-    // If scheduleAt is called on the current context, shortcut the lock-free
-    // queue and schedule directly on the correct priority queue. This is
-    // required because we only check the lock free queue at the beginning of a
-    // frame.
+    // An event on the running context goes straight into its queue, because
+    // it may be due in the current frame: events for other contexts reach
+    // their queues only after the frame ends.
     if (isRunning_ && context == getCurrentThread()->currentContext) {
       const uint64_t nowFs = context->currentTimeFs;
       if (timeFs < nowFs) {
@@ -467,7 +488,10 @@ class PdesEngine {
    * into the future.
    *
    * @param  context   Context that will run this event.
-   * @param  threadId  Thread ID that will run this event.
+   * @param  threadId  Index of the worker `context` is assigned to. During a
+   *                   run, that worker moves the event into the context's
+   *                   queue when the frame ends; between runs, the main thread
+   *                   does so before the next run's first frame.
    * @param  timeFs    Absolute simulation time, in femtoseconds. Must be at
    *                   least `context`'s current time.
    * @param  func      Function to run for this event.
@@ -497,13 +521,16 @@ class PdesEngine {
     }
     auto eventPtr = EventPool::get().pop();
 
-    if (LIKELY(isRunning_)) {
-      SimulationContext* srcCtx = getCurrentThread()->currentContext;
+    // While the engine runs, only events on its worker threads schedule (see
+    // the class NOTE), and getCurrentThread() enforces it.
+    detail::WorkerThread* const producer =
+        LIKELY(isRunning_) ? getCurrentThread() : nullptr;
+    if (producer != nullptr) {
+      SimulationContext* srcCtx = producer->currentContext;
       eventPtr->setSortId(srcCtx->ctxIdx, srcCtx->nextEventId++);
     } else {
       eventPtr->setSortId(kDefaultCtxIdx, defaultEventCtr_++);
     }
-    auto thread = threadPool_.at(threadId).get();
 
     // Create a new event.
     eventPtr->timeFs = timeFs;
@@ -511,11 +538,17 @@ class PdesEngine {
         *eventPtr, std::forward<TFunc>(func), std::forward<TArgs>(args)...);
     eventPtr->context = context;
 
-    // Put the event into the right thread based on context. This approach
-    // guarantees that all events associated with the same context are always
-    // executed by the same thread.
-    //
-    thread->eventBacklog.enqueue(eventPtr);
+    // During a run the event waits in the outbox from this worker to the
+    // context's worker, which moves it into the context's queue when the frame
+    // ends, and this worker counts it as pending at the frame's end. Between
+    // runs it waits in the backlog of the context's worker.
+    if (producer != nullptr) {
+      outboxes_[outboxIndex(producer->threadId, threadId)].events.emplace_back(
+          eventPtr);
+      ++producer->pendingEventsAtFrameEnd;
+    } else {
+      threadPool_.at(threadId)->eventBacklog.emplace_back(eventPtr);
+    }
 
     return Event(eventPtr);
   }
@@ -548,12 +581,47 @@ class PdesEngine {
   detail::WorkerThread* getCurrentThread() const;
 
   /**
-   * Run the simulation for one frame.
+   * Run the simulation for one frame. Afterwards `pendingEventsAfterFrame_`
+   * holds the number of events still pending, and the workers may still be
+   * moving the frame's events into their contexts' queues: call
+   * waitForQueueFill() before reading the queues.
    *
    * @param  durationFs  Duration (in Femtoseconds) to run for which must
    *                     be <= lookahead time.
    */
   virtual void runFrame(uint64_t const durationFs);
+
+  /**
+   * Take every exception the workers queued, earliest in simulation order
+   * first. An exception from filling the queues sorts after every event
+   * exception. Call it only while no worker runs a frame.
+   *
+   * @return  The exceptions; empty if there are none.
+   */
+  [[nodiscard]] std::vector<detail::ExceptionTrace> takeQueuedExceptions();
+
+  /**
+   * Take the exceptions as takeQueuedExceptions() does, log all but the
+   * earliest, and rethrow the earliest. Does nothing if there are none.
+   *
+   * @throw  The earliest queued exception, if any.
+   */
+  void rethrowQueuedExceptions();
+
+  /**
+   * Prepare every worker's part of the next frame on this thread while the
+   * workers wait: move the backlogs, and any events left in the outboxes, into
+   * their contexts' queues, and take every worker's snapshot. Call it before a
+   * run's first frame and after a rebalance.
+   */
+  void prepareFrameOnMainThread();
+
+  /**
+   * Wait until every worker has moved the last frame's events into its
+   * contexts' queues and queued any exception from doing so. Does nothing if
+   * no frame ran since the last wait.
+   */
+  void waitForQueueFill() noexcept;
 
   /**
    * Creates a pool of threads ready to go at a signal from main thread. These
@@ -568,7 +636,8 @@ class PdesEngine {
   virtual void createThreadPool();
 
   /**
-   * Rebalance contexts among threads. Uses a greedy algorithm.
+   * Rebalance contexts among threads. Uses a greedy algorithm. Call it only
+   * while the workers wait at the start barrier.
    */
   void rebalanceContexts();
 
@@ -635,12 +704,50 @@ class PdesEngine {
 
   /**
    * Move `worker`'s backlog of new events into their contexts' queues,
-   * recycling those cancelled while they waited. Call it on that worker, or
-   * between frames.
+   * recycling those cancelled while they waited. Call it on the main thread
+   * while the workers wait.
    *
    * @param worker  Worker whose backlog to drain.
    */
   static void drainEventBacklog(detail::WorkerThread& worker);
+
+  /**
+   * Move the new events in `events` into their contexts' queues, recycling
+   * those cancelled while they waited in a backlog or an outbox, and remove
+   * them from `events`. If queueing one throws, `events` keeps only the events
+   * after it.
+   *
+   * @param events  Events to move; none is in a context's queue.
+   */
+  static void queueNewEvents(std::vector<RawEvent*>& events);
+
+  /**
+   * Move the events every worker sent to the contexts of worker `destination`
+   * in the last frame into their queues, recycling those cancelled while they
+   * waited. Call it on worker `destination` after every worker has reached
+   * the frame's end barrier.
+   *
+   * @param destination  Index of the worker whose contexts the events are for.
+   */
+  void drainOutboxesTo(size_t destination);
+
+  /**
+   * After a frame, on `worker`: move the events sent to its contexts into their
+   * queues and take its snapshot for the next frame. An exception is kept in
+   * `worker.fillFailure` for run() to rethrow, and leaves the snapshot empty. A
+   * failure while recording the exception (out of memory) has nowhere to be
+   * reported, so it terminates the process.
+   *
+   * @param worker  Worker whose contexts to prepare; no thread runs them until
+   *                the next frame.
+   */
+  void fillQueuesForNextFrame(detail::WorkerThread& worker) noexcept;
+
+  // Index in `outboxes_` of the events worker `producer` sends to the contexts
+  // of worker `destination`.
+  size_t outboxIndex(size_t producer, size_t destination) const {
+    return producer * numThreads_ + destination;
+  }
 
   // Returns true if the engine should pause between frames (an explicit pause
   // request or a reached breakpoint) and consumes that trigger. The caller must
@@ -653,7 +760,8 @@ class PdesEngine {
 
   // Shared post-frame bookkeeping: under startStopMutex_, checks for a stop
   // request and then consumePauseTrigger(). Returns what the run loop should do
-  // next.
+  // next. It may run while the workers still fill their queues after
+  // runFrame(), so it reads only the stop and pause state.
   FOLLY_ALWAYS_INLINE PostFrameAction handlePostFrame();
 
   // Frame time the destructor sets to release the worker threads. `runFrame`
@@ -666,14 +774,43 @@ class PdesEngine {
 
   uint64_t lookaheadTimeFs_;
   const size_t numThreads_;
+
+  // Every thread waits at the end barrier, and the workers then move the
+  // frame's events into their contexts' queues before arriving at the next
+  // start barrier. Every queue is therefore complete when the next frame
+  // starts.
   const std::unique_ptr<std::barrier<>> startSyncPointPtr_;
   const std::unique_ptr<std::barrier<>> endSyncPointPtr_;
+
+  // Set by the main thread for a frame that runs nothing: each worker only
+  // queues its fill exception, if any, and arrives at the end barrier, which
+  // tells the main thread that it has filled its queues. See
+  // waitForQueueFill().
+  bool isSyncOnlyFrame_ = false;
+
+  // Whether the workers may still be filling their queues after the last
+  // frame. Only the main thread reads and writes it.
+  bool isQueueFillPending_ = false;
+
+  // Events pending after the last frame, which runFrame() sets for the run
+  // loop.
+  uint64_t pendingEventsAfterFrame_ = 0;
 
   // Serializes assigning a context this engine has not seen to a thread.
   mutable folly::SharedMutex threadIdConstructMutex_;
   mutable size_t nextContextId_ = 0;
 
   std::vector<std::unique_ptr<detail::WorkerThread>> threadPool_;
+
+  // Events the workers send to other workers' contexts during a frame, one
+  // outbox per pair of sending and receiving worker (see outboxIndex()). While
+  // the frame runs, a worker appends only to the outboxes it sends through.
+  // After every worker has reached the end barrier, each worker moves the
+  // events sent to its contexts into their queues, before the next frame
+  // starts. No thread appends to an outbox while another drains it, so one set
+  // is enough.
+  std::vector<detail::Outbox> outboxes_;
+
   uint64_t nextFrameTimeFs_ = 0;
 
   // Variables for tracking calls to start/stop methods.
@@ -732,6 +869,11 @@ class PdesEngine {
   FOLLY_GTEST_FRIEND_TEST(PdesEngine, PdesEngineMultipleSequentialBreakpoints);
   FOLLY_GTEST_FRIEND_TEST(PdesEngine, PdesEnginePauseAndBreakpointInteraction);
   FOLLY_GTEST_FRIEND_TEST(PdesEngine, PdesEnginePauseWithBoundedDuration);
+  FOLLY_GTEST_FRIEND_TEST(
+      PdesEngine,
+      AFailureToFillTheQueuesIsRethrownAfterTheNextFrame);
+  FOLLY_GTEST_FRIEND_TEST(PdesEngine, ARunQueuesEventsLeftInAnOutbox);
+  FOLLY_GTEST_FRIEND_TEST(PdesEngine, DestructorFreesEventsLeftInAnOutbox);
 };
 
 } // namespace packsim::pdes
