@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <initializer_list>
 #include <map>
-#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -17,12 +16,6 @@
 
 #include <folly/container/F14Map.h>
 #include <folly/lang/Hint.h>
-#include <folly/logging/LogCategory.h>
-#include <folly/logging/LogHandler.h>
-#include <folly/logging/LogHandlerConfig.h>
-#include <folly/logging/LogLevel.h>
-#include <folly/logging/LogMessage.h>
-#include <folly/logging/LoggerDB.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <thrift/lib/cpp2/FieldRef.h>
@@ -33,6 +26,7 @@
 #include "packsim/if/gen-cpp2/topology_types.h"
 #include "packsim/if/gen-cpp2/workload_types.h"
 #include "packsim/kernel/random.h"
+#include "packsim/util/oss_tests/scoped-warning-collector.h"
 #include "packsim/util/oss_tests/sim-fix-test-fixture.h"
 #include "packsim/util/sim-fix.h"
 
@@ -138,36 +132,6 @@ void addRankNodes(packsim::thrift::Simulation& simCfg, uint32_t numEndpoints) {
     node.endpointCfgs()->resize(numEndpoints);
   }
 }
-
-/**
- * Collects the text of every WARN message logged to the category it is
- * attached to.
- */
-class WarningCollector : public folly::LogHandler {
- public:
-  void handleMessage(
-      const folly::LogMessage& message,
-      const folly::LogCategory* /* handlerCategory */) override {
-    if (message.getLevel() == folly::LogLevel::WARN) {
-      warnings_.emplace_back(message.getMessage());
-    }
-  }
-
-  void flush() override {}
-
-  folly::LogHandlerConfig getConfig() const override {
-    return folly::LogHandlerConfig("warning-collector");
-  }
-
-  // The text of each WARN message, oldest first.
-  const std::vector<std::string>& getWarnings() const noexcept {
-    return warnings_;
-  }
-
- private:
-  // The text of each WARN message this handler received, oldest first.
-  std::vector<std::string> warnings_;
-};
 
 } // namespace
 
@@ -591,19 +555,10 @@ TEST(FixWorkloadsNicWeightsPct, RejectsWeightsOfARankOutsideARailSplit) {
 // ---------------------------------------------------------------------------
 
 /**
- * Attaches a WarningCollector to the root log category for one test.
+ * Collects the warnings of one test.
  */
 class FixupSimCfgNicZeroWarningTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    savedHandlers_ = getRootCategory().getHandlers();
-    getRootCategory().addHandler(collector_);
-  }
-
-  void TearDown() override {
-    getRootCategory().replaceHandlers(savedHandlers_);
-  }
-
   /**
    * The warnings fixupSimCfg logged about using NIC 0 alone.
    *
@@ -622,7 +577,7 @@ class FixupSimCfgNicZeroWarningTest : public ::testing::Test {
   // The collected warnings that contain `text`, oldest first.
   std::vector<std::string> getWarningsWith(const std::string& text) const {
     std::vector<std::string> warnings;
-    for (const auto& warning : collector_->getWarnings()) {
+    for (const auto& warning : warnings_.getWarnings()) {
       if (warning.find(text) != std::string::npos) {
         warnings.emplace_back(warning);
       }
@@ -630,16 +585,8 @@ class FixupSimCfgNicZeroWarningTest : public ::testing::Test {
     return warnings;
   }
 
-  // The root log category, whose handlers see every warning.
-  static folly::LogCategory& getRootCategory() {
-    return *folly::LoggerDB::get().getCategory("");
-  }
-
   // Collects the warnings of the test.
-  std::shared_ptr<WarningCollector> collector_{
-      std::make_shared<WarningCollector>()};
-  // The root category's handlers before the test, put back after it.
-  std::vector<std::shared_ptr<folly::LogHandler>> savedHandlers_;
+  const ScopedWarningCollector warnings_;
 };
 
 TEST_F(FixupSimCfgNicZeroWarningTest, WarnsOfAMultiNicWorkloadOnNicZeroAlone) {
