@@ -122,6 +122,34 @@ class RingRank : public WorkloadRank {
       const;
 
   /**
+   * Order a ring edge's NIC paths for one period of its chunks: chunk j takes
+   * paths[order[j % order.size()]]. Each path weighs its source NIC's weight in
+   * the edge's nicWeightsPct entry, or 1 without an entry, and a smooth
+   * weighted round robin spreads them over the shortest period they split
+   * exactly: e.g. [1, 0, 1, 0, 1] for [40, 60], and the paths in turn without
+   * an entry.
+   *
+   * @param paths      The edge's NIC paths, from buildNicPaths().
+   * @param srcRank    Source rank of the ring edge.
+   * @param dstRank    Destination rank of the ring edge.
+   *
+   * @return           Indices into `paths`, one per chunk of a period.
+   * @throw            std::invalid_argument when the edge has a nicWeightsPct
+   *                   entry but a NIC without a path.
+   */
+  std::vector<uint32_t> buildNicPathOrder(
+      const std::vector<RingNicPath>& paths,
+      uint32_t srcRank,
+      uint32_t dstRank) const;
+
+  /**
+   * Warn of a weighted send edge whose chunks its weights do not split
+   * exactly: fewer chunks than the weights add up to, and not a whole number
+   * of periods of sendNicPathOrder_, e.g. 24 chunks for [10, 20, 30, 40].
+   */
+  void warnOfInexactWeightedSplit() const;
+
+  /**
    * Read and validate the number of NICs on a ring edge.
    *
    * @param srcRank    Source rank of the ring edge.
@@ -206,7 +234,8 @@ class RingRank : public WorkloadRank {
   void applyNicSelectionMode();
 
   /**
-   * Validate and initialize the paths used by this rank.
+   * Validate and initialize the paths used by this rank and the order its
+   * chunks take them in (see warnOfInexactWeightedSplit()).
    *
    * @throw std::invalid_argument when all-NIC mode is incompatible with the
    *        workload's routing or pipeline settings.
@@ -260,6 +289,10 @@ class RingRank : public WorkloadRank {
   std::vector<RingNicPath> sendNicPaths_;
   // Receiver-direction NIC paths indexed by the upstream source NIC.
   std::vector<RingNicPath> recvNicPaths_;
+  // Index into sendNicPaths_ of each chunk of a period (buildNicPathOrder).
+  std::vector<uint32_t> sendNicPathOrder_;
+  // Index into recvNicPaths_ of each chunk of a period (buildNicPathOrder).
+  std::vector<uint32_t> recvNicPathOrder_;
   // Skip sending to right neighbor when it is in the same NV domain,
   // as intra-domain data transfer is assumed to happen over NVLink.
   // Rank roles: ENTRY (skipSend only), EXIT (skipRecv only),

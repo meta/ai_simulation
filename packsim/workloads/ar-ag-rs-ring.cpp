@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -17,6 +18,7 @@
 #include <fmt/format.h>
 #include <folly/Conv.h>
 #include <folly/Utility.h>
+#include <folly/container/MapUtil.h>
 #include <folly/logging/xlog.h>
 
 #include "packsim/kernel/ceil-divide.h"
@@ -24,6 +26,49 @@
 using packsim::workload::thrift::WorkloadSpecificConfig;
 
 namespace packsim {
+
+namespace {
+/**
+ * One period of a smooth weighted round robin over the weights divided by
+ * their greatest common divisor g: sum(weights) / g steps, index i taking
+ * weights[i] / g of them, each step going to the index furthest behind its
+ * share (the lowest such index on a tie), e.g. [1, 0, 1, 0, 1] for [40, 60]
+ * and [0, 1, 2] for [1, 1, 1].
+ *
+ * @param weights    A positive weight per index.
+ *
+ * @return           The index each step goes to.
+ */
+std::vector<uint32_t> buildSmoothWeightedOrder(
+    const std::vector<int64_t>& weights) {
+  const int64_t divisor = std::accumulate(
+      weights.begin(),
+      weights.end(),
+      int64_t{0},
+      [](const int64_t gcd, const int64_t weight) {
+        return std::gcd(gcd, weight);
+      });
+  const int64_t totalWeight =
+      std::accumulate(weights.begin(), weights.end(), int64_t{0});
+  const int64_t numSteps = totalWeight / divisor;
+  std::vector<int64_t> credits(weights.size(), 0);
+  std::vector<uint32_t> order;
+  order.reserve(folly::to<size_t>(numSteps));
+  for (int64_t step = 0; step < numSteps; ++step) {
+    size_t best = 0;
+    for (size_t i = 0; i < weights.size(); ++i) {
+      credits[i] += weights[i];
+      if (credits[i] > credits[best]) {
+        best = i;
+      }
+    }
+    credits[best] -= totalWeight;
+    order.emplace_back(folly::to<uint32_t>(best));
+  }
+  return order;
+}
+} // namespace
+
 RingRank::RingRank(const WorkloadRankParams& params) : WorkloadRank(params) {
   // A one-rank ring makes the rank its own neighbor, so it would send to
   // itself, except with NV domains: its one neighbor then shares its domain,
@@ -468,6 +513,59 @@ std::vector<RingRank::RingNicPath> RingRank::buildNicPaths(
       buildNicPathCandidates(srcRank, dstRank, nicCount), srcRank, dstRank);
 }
 
+std::vector<uint32_t> RingRank::buildNicPathOrder(
+    const std::vector<RingNicPath>& paths,
+    const uint32_t srcRank,
+    const uint32_t dstRank) const {
+  const auto* const weightsPct = folly::get_ptr(
+      *getRoutingWorkloadConfig().nicWeightsPctMap(), srcRank, dstRank);
+  if (weightsPct == nullptr) {
+    return buildSmoothWeightedOrder(std::vector<int64_t>(paths.size(), 1));
+  }
+  if (weightsPct->size() != paths.size()) {
+    throw std::invalid_argument(
+        fmt::format(
+            "Ring edge {} -> {} has nicWeightsPct for {} NICs, but only {} of "
+            "them can be paired with a distinct NIC of the peer; a weighted "
+            "edge needs a NIC path on every NIC",
+            srcRank,
+            dstRank,
+            weightsPct->size(),
+            paths.size()));
+  }
+  std::vector<int64_t> weights;
+  weights.reserve(paths.size());
+  for (const auto& path : paths) {
+    weights.emplace_back(weightsPct->at(path.endpointId));
+  }
+  return buildSmoothWeightedOrder(weights);
+}
+
+void RingRank::warnOfInexactWeightedSplit() const {
+  const auto* const weightsPct = folly::get_ptr(
+      *getRoutingWorkloadConfig().nicWeightsPctMap(), rank_, right_);
+  if (skipSend_ || weightsPct == nullptr) {
+    return;
+  }
+  const auto totalWeight = folly::to<uint32_t>(
+      std::accumulate(weightsPct->begin(), weightsPct->end(), int64_t{0}));
+  if (totalChunks_ < totalWeight &&
+      totalChunks_ % sendNicPathOrder_.size() != 0) {
+    XLOGF(
+        WARN,
+        "Workload {}: ring edge {} -> {} sends {} chunks, which its "
+        "nicWeightsPct split exactly only in multiples of {}, so each NIC's "
+        "share of them is off its weight by up to about one chunk, {:.1f}% of "
+        "the edge's bytes",
+        workloadName_,
+        rank_,
+        right_,
+        totalChunks_,
+        sendNicPathOrder_.size(),
+        100.0 / totalChunks_);
+  }
+}
+
 void RingRank::initializeNicPaths() {
   if (hasChannelManagerInHierarchy()) {
     throw std::invalid_argument(
@@ -475,9 +573,11 @@ void RingRank::initializeNicPaths() {
   }
   if (!skipSend_) {
     sendNicPaths_ = buildNicPaths(rank_, right_);
+    sendNicPathOrder_ = buildNicPathOrder(sendNicPaths_, rank_, right_);
   }
   if (!skipRecv_) {
     recvNicPaths_ = buildNicPaths(left_, rank_);
+    recvNicPathOrder_ = buildNicPathOrder(recvNicPaths_, left_, rank_);
   }
 
   const size_t numNicPaths =
@@ -499,13 +599,15 @@ void RingRank::initializeNicPaths() {
             numNicPaths,
             maxChunksInFlight_));
   }
+  warnOfInexactWeightedSplit();
 }
 
 std::unique_ptr<Message> RingRank::sendChunk(const uint32_t chunkId) {
   if (nicSelectionMode_ == workload::thrift::RingNicSelectionMode::SINGLE_NIC) {
     return send(right_, chunkSizeBytes_, chunkId);
   }
-  const auto& path = sendNicPaths_.at(chunkId % sendNicPaths_.size());
+  const auto& path = sendNicPaths_.at(
+      sendNicPathOrder_.at(chunkId % sendNicPathOrder_.size()));
   return sendWithQPN(
       right_,
       chunkSizeBytes_,
@@ -520,7 +622,8 @@ std::unique_ptr<Message> RingRank::recvChunk(const uint32_t chunkId) {
   if (nicSelectionMode_ == workload::thrift::RingNicSelectionMode::SINGLE_NIC) {
     return recv(left_, chunkSizeBytes_, chunkId);
   }
-  const auto& path = recvNicPaths_.at(chunkId % recvNicPaths_.size());
+  const auto& path = recvNicPaths_.at(
+      recvNicPathOrder_.at(chunkId % recvNicPathOrder_.size()));
   return recvWithQPN(
       left_,
       chunkSizeBytes_,
