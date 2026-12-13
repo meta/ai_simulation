@@ -108,7 +108,8 @@ enum RingNicSelectionMode {
   // Send every chunk through the first compatible NIC pair.
   SINGLE_NIC = 0,
   // Distribute chunks round-robin across one compatible path per NIC, using
-  // every NIC that can be paired with a distinct NIC of the peer.
+  // every NIC that can be paired with a distinct NIC of the peer; a rank pair
+  // with a Workload.nicWeightsPct entry weights the round robin by it.
   ALL_AVAILABLE_NICS = 1,
 }
 
@@ -553,10 +554,16 @@ struct Workload {
   // @oss-disable
   // @oss-disable
   53: optional ChannelSettings channelSettings;
-  // How the channels of a rank pair split their data over the pair's NICs, in
-  // whole percent per NIC: one entry per ordered rank pair, e.g.
-  // [{ranks: {srcRank: 0, dstRank: 1}, weightsPct: [40, 60]}] for 40% of the
-  // data rank 0 sends rank 1 on NIC 0 and 60% on NIC 1. Only channels read it.
+  // How a rank pair's channels, or its ring edge, split their data over the
+  // pair's NICs, in whole percent per NIC: one entry per ordered rank pair,
+  // e.g. [{ranks: {srcRank: 0, dstRank: 1}, weightsPct: [40, 60]}] for 40% of
+  // the data rank 0 sends rank 1 on NIC 0 and 60% on NIC 1. Channels read it,
+  // and so does a RING AllReduce or AllGather with nicSelectionMode
+  // ALL_AVAILABLE_NICS, for the ring edge from srcRank to dstRank, which must
+  // be the next rank of srcRank's ring: a smooth weighted round robin gives
+  // each NIC of srcRank its weight's share of the edge's chunks, exact over
+  // every 100 of them, on the NIC pair that NIC is matched to (RingRank), and
+  // the edge needs a NIC path on every NIC.
   // A channel's QP q uses NIC q % M at both ranks, M being the number of NIC
   // addresses each rank of the pair has in rankToIdList, and every M of a
   // channel's messages form a step of M * channelMessageSizeBytes, its last
@@ -571,16 +578,16 @@ struct Workload {
   // multiple of 128. An entry's ranks must be ranks of the workload (in
   // rankToId) with queue pairs from srcRank to dstRank in qpnPairMap and M of
   // at least 2, a rank pair can have only one entry, and its weightsPct must
-  // have M weights, each in [1, 100], summing to 100. A workload without
-  // channelSettings cannot set it, nor can a batch child: a child's sends go
-  // through the top-level workload's channels. In a rail-split collective
-  // (see AllReduce.numRails) both ranks of an entry must be on one rail.
-  // Building the simulation throws otherwise.
+  // have M weights, each in [1, 100], summing to 100. No other workload can set
+  // it, nor can a batch child: a child sends through the top-level workload's
+  // channels or ring edges, by the top-level workload's weights. In a
+  // rail-split collective (see AllReduce.numRails) both ranks of an entry must
+  // be on one rail. Building the simulation throws otherwise.
   61: list<RankPairNicWeights> nicWeightsPct;
   // nicWeightsPct by rank pair, srcRank -> dstRank -> weightsPct, e.g.
-  // {0: {1: [40, 60]}}, which channels read. It is derived: building the
-  // simulation rebuilds it from nicWeightsPct, replacing whatever a config
-  // gives, so only nicWeightsPct is input.
+  // {0: {1: [40, 60]}}, which channels and all-NIC RINGs read. It is derived:
+  // building the simulation rebuilds it from nicWeightsPct, replacing whatever
+  // a config gives, so only nicWeightsPct is input.
   62: NicWeightsPctMapMap nicWeightsPctMap;
 
   // Rank -> NV domain index, e.g. {0: 0, 1: 0, 2: 1, 3: 1} puts ranks 0 and 1
@@ -630,8 +637,8 @@ struct Workload {
   2: uint32 workloadId = 0;
 }
 
-// One rank pair's share of each NIC in the data its channels send; see
-// Workload.nicWeightsPct.
+// One rank pair's share of each NIC in the data its channels or its ring edge
+// send; see Workload.nicWeightsPct.
 struct RankPairNicWeights {
   // The ordered rank pair, e.g. {srcRank: 0, dstRank: 1} for the data rank 0
   // sends rank 1.
@@ -689,8 +696,8 @@ typedef map<qp_pair_config.NicPair, list<QPNPair>> NicPairToQPNList
 @thrift.AllowUnsafeNonSealedKeyType
 typedef map<qp_pair_config.RankPair, NicPairToQPNList> NicQPNPairMapMap
 
-// Map of dstRank -> percentage of the channel data sent to it on each NIC, by
-// NIC index; see Workload.nicWeightsPctMap
+// Map of dstRank -> percentage of the channel or ring data sent to it on each
+// NIC, by NIC index; see Workload.nicWeightsPctMap
 typedef map<uint32, list<i16>> NicWeightsPctMap
 
 // Map of srcRank -> NicWeightsPctMap; see Workload.nicWeightsPctMap

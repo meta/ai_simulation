@@ -122,6 +122,34 @@ packsim::workload::thrift::Workload& getOnlyWorkload(
   return simCfg.newWorkloadSchedule()->workloads()->at(0);
 }
 
+// A RING all-gather "ag" on rails 0 (ranks 0 and 2) and 1 (ranks 1 and 3)
+// whose ranks have 2 NIC addresses each and queue pairs on NIC pairs (0, 0) and
+// (1, 1), with nicSelectionMode `mode`.
+packsim::thrift::Simulation makeTwoRailRingSimCfg(
+    packsim::workload::thrift::RingNicSelectionMode mode) {
+  auto simCfg = SimFixTestFixture::makeTwoRailAllGatherSimCfg(
+      makeQpTemplates({makeRankPair(0, 2), makeRankPair(1, 3)}, {0, 1}));
+  auto& wkld = getOnlyWorkload(simCfg);
+  wkld.config()->allGather()->nicSelectionMode() = mode;
+  setNumNics(wkld, /*numNics=*/2);
+  return simCfg;
+}
+
+// makeTwoRailRingSimCfg as an all-reduce "ar" instead of an all-gather.
+packsim::thrift::Simulation makeTwoRailAllReduceRingSimCfg(
+    packsim::workload::thrift::RingNicSelectionMode mode) {
+  auto simCfg = makeTwoRailRingSimCfg(mode);
+  auto& wkld = getOnlyWorkload(simCfg);
+  wkld.name() = "ar";
+  packsim::workload::thrift::AllReduce allReduce;
+  allReduce.sizeBytes() = *wkld.config()->allGather()->sizeBytes();
+  allReduce.numRails() = 2;
+  allReduce.algorithm() = packsim::workload::thrift::AllReduceAlgorithm::RING;
+  allReduce.nicSelectionMode() = mode;
+  wkld.config()->allReduce() = std::move(allReduce);
+  return simCfg;
+}
+
 // Put each rank of `simCfg`'s only workload on its own node of the topology,
 // with `numEndpoints` NIC endpoints.
 void addRankNodes(packsim::thrift::Simulation& simCfg, uint32_t numEndpoints) {
@@ -462,8 +490,94 @@ TEST(FixupSimCfgChannelNics, RejectsWeightsWithoutChannelSettings) {
       [&] { fixupSimCfg(simCfg, random); },
       ThrowsMessage<std::invalid_argument>(HasSubstr(
           "Workload a2a: nicWeightsPct has rank pair (0, 1), but only "
-          "channels read nicWeightsPct and the workload has no "
-          "channelSettings")));
+          "channels and a RING AllReduce or AllGather with nicSelectionMode "
+          "ALL_AVAILABLE_NICS read nicWeightsPct, and the workload has no "
+          "channelSettings and is not such a RING")));
+}
+
+TEST(FixupSimCfgChannelNics, MapsWeightsOfAnAllGatherRingOverAllNics) {
+  auto simCfg = makeTwoRailRingSimCfg(
+      packsim::workload::thrift::RingNicSelectionMode::ALL_AVAILABLE_NICS);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 2, {40, 60}));
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  const packsim::workload::thrift::NicWeightsPctMapMap expectedRail0{
+      {0, {{1, {40, 60}}}}};
+  EXPECT_EQ(
+      *simCfg.newWorkloadSchedule()->workloads()->at(0).nicWeightsPctMap(),
+      expectedRail0);
+}
+
+TEST(FixupSimCfgChannelNics, MapsWeightsOfAnAllReduceRingOverAllNics) {
+  auto simCfg = makeTwoRailAllReduceRingSimCfg(
+      packsim::workload::thrift::RingNicSelectionMode::ALL_AVAILABLE_NICS);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(3, 1, {40, 60}));
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  const packsim::workload::thrift::NicWeightsPctMapMap expectedRail1{
+      {1, {{0, {40, 60}}}}};
+  EXPECT_EQ(
+      *simCfg.newWorkloadSchedule()->workloads()->at(1).nicWeightsPctMap(),
+      expectedRail1);
+}
+
+TEST(FixupSimCfgChannelNics, RejectsWeightsOnARingPairThatIsNoRingEdge) {
+  // One rail of 4 ranks, whose ring sends 0 -> 1 -> 2 -> 3 -> 0.
+  auto simCfg = SimFixTestFixture::makeTwoRailAllGatherSimCfg(makeQpTemplates(
+      {makeRankPair(0, 1),
+       makeRankPair(1, 2),
+       makeRankPair(2, 3),
+       makeRankPair(3, 0)},
+      {0, 1}));
+  auto& wkld = getOnlyWorkload(simCfg);
+  wkld.config()->allGather()->numRails() = 1;
+  wkld.config()->allGather()->nicSelectionMode() =
+      packsim::workload::thrift::RingNicSelectionMode::ALL_AVAILABLE_NICS;
+  setNumNics(wkld, /*numNics=*/2);
+  wkld.nicWeightsPct()->emplace_back(makeNicWeights(1, 0, {40, 60}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "nicWeightsPct has rank pair (1, 0), but its RING sends from rank 1 "
+          "only to rank 2, so no ring edge reads it")));
+}
+
+TEST(FixupSimCfgChannelNics, RejectsWeightsOnASingleNicAllReduceRing) {
+  auto simCfg = makeTwoRailAllReduceRingSimCfg(
+      packsim::workload::thrift::RingNicSelectionMode::SINGLE_NIC);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(3, 1, {40, 60}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload ar-rail1: nicWeightsPct has rank pair (1, 0), but only "
+          "channels and a RING AllReduce or AllGather with nicSelectionMode "
+          "ALL_AVAILABLE_NICS read nicWeightsPct")));
+}
+
+TEST(FixupSimCfgChannelNics, RejectsWeightsOnASingleNicRing) {
+  auto simCfg = makeTwoRailRingSimCfg(
+      packsim::workload::thrift::RingNicSelectionMode::SINGLE_NIC);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 2, {40, 60}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "Workload ag-rail0: nicWeightsPct has rank pair (0, 1), but only "
+          "channels and a RING AllReduce or AllGather with nicSelectionMode "
+          "ALL_AVAILABLE_NICS read nicWeightsPct")));
 }
 
 TEST(FixupSimCfgChannelNics, RejectsWeightsOfRanksWithOneNicAddress) {

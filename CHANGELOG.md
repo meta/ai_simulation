@@ -134,12 +134,23 @@ on `main` has the detail.
   carries its share of each step rounded up to 128 bytes, the last NIC the
   rest, as NCCL's net_ib splits a request over the devices of a merged NIC. A
   rank pair it does not list splits evenly. Building the simulation rejects it
-  without `channelSettings` or on a batch child, on ranks with one NIC address,
-  for a rank outside the workload or a rank pair without queue pairs, for a
-  rank pair listed twice, and unless it gives each NIC a weight in [1, 100] and
-  the weights sum to 100; it then fills `Workload.nicWeightsPctMap`, which
-  channels read and a config leaves empty. A rail-split collective keeps the
-  entries of each rail, renumbered, and rejects one between ranks of two rails.
+  on a workload that neither has `channelSettings` nor is a RING that reads it
+  (see below), on a batch child, on ranks with one NIC address, for a rank
+  outside the workload or a rank pair without queue pairs, for a rank pair
+  listed twice, and unless it gives each NIC a weight in [1, 100] and the
+  weights sum to 100; it then fills `Workload.nicWeightsPctMap`, which channels
+  and those RINGs read and a config leaves empty. A rail-split collective keeps
+  the entries of each rail, renumbered, and rejects one between ranks of two
+  rails.
+- A RING `AllReduce` or `AllGather` with `nicSelectionMode`
+  `ALL_AVAILABLE_NICS` reads `Workload.nicWeightsPct` too, for each ring edge,
+  whose rank pair is a rank and the next rank of its ring: a smooth weighted
+  round robin gives each NIC of the sending rank its weight's share of the
+  edge's chunks, exact over every 100 of them, and a weighted edge needs a NIC
+  path on every NIC. Building the simulation rejects an entry for any other
+  rank pair, and an edge of fewer than 100 chunks that its weights do not split
+  exactly logs a warning. A rank pair without an entry still takes the NICs in
+  turn, so results without weights do not change.
 - A warning when a workload's ranks have several NIC addresses in
   `rankToIdList` but it sends on NIC 0 alone: it has no `channelSettings`, and
   every queue pair it sends on across the network is on NIC pair (0, 0). An

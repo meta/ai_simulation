@@ -961,40 +961,99 @@ void rejectBatchChildNicWeightsPct(const Workload& w) {
   }
 }
 
+template <typename TCollectiveCfg>
+bool isRingOverAllNics(const TCollectiveCfg& cfg);
+
 /**
- * Check a workload's nicWeightsPct and rebuild nicWeightsPctMap, which
- * channels read, from it, replacing what the config held: a result echoes the
- * built config, map included, and must run again. Only channels read the
- * weights, so the workload needs channelSettings; a rank pair can have one
- * entry, and each entry is checked as validateNicWeightsPctRanks and
- * validateNicWeightsPctValues do. Runs after buildQPNMap and fixRankToIdList.
+ * Whether `w` reads its nicWeightsPct: its channels do, and so does an
+ * AllReduce or AllGather RING over all NICs (isRingOverAllNics), by its ring
+ * edges.
  *
  * @param w  The workload.
  *
- * @throw std::invalid_argument  If the workload sets nicWeightsPct without
- *                               channelSettings, lists a rank pair twice, or
- *                               has an invalid entry.
+ * @return   True if `w` has channelSettings or is such a RING.
+ */
+bool readsNicWeightsPct(const Workload& w) {
+  if (w.channelSettings().has_value()) {
+    return true;
+  }
+  const auto& config = *w.config();
+  if (config.getType() == WorkloadSpecificConfig::Type::allReduce) {
+    return isRingOverAllNics(*config.allReduce());
+  }
+  return config.getType() == WorkloadSpecificConfig::Type::allGather &&
+      isRingOverAllNics(*config.allGather());
+}
+
+/**
+ * Check that a RING over all NICs reads a nicWeightsPct entry. It runs on each
+ * rail, after the split renumbers its ranks, whose ring sends from srcRank only
+ * to the next rank, e.g. on a rail of 4 ranks from rank 3 only to rank 0.
+ *
+ * @param w        A rail of a RING AllReduce or AllGather over all NICs.
+ * @param srcRank  Source rank of the entry.
+ * @param dstRank  Destination rank of the entry.
+ *
+ * @throw std::invalid_argument  If dstRank is not that next rank.
+ */
+void validateRingNicWeightsPctRanks(
+    const Workload& w,
+    const uint32_t srcRank,
+    const uint32_t dstRank) {
+  const uint32_t nextRank = (srcRank + 1) % *w.numEndpoints();
+  if (dstRank != nextRank) {
+    throw std::invalid_argument(
+        fmt::format(
+            "Workload {}: nicWeightsPct has rank pair ({}, {}), but its RING "
+            "sends from rank {} only to rank {}, so no ring edge reads it",
+            *w.name(),
+            srcRank,
+            dstRank,
+            srcRank,
+            nextRank));
+  }
+}
+
+/**
+ * Check a workload's nicWeightsPct and rebuild nicWeightsPctMap, which
+ * channels and RINGs over all NICs read, from it, replacing what the config
+ * held: a result echoes the built config, map included, and must run again.
+ * The workload must read the weights (see readsNicWeightsPct); a rank pair can
+ * have one entry, and each entry is checked as validateNicWeightsPctRanks,
+ * validateRingNicWeightsPctRanks for a RING, and validateNicWeightsPctValues
+ * do. Runs after buildQPNMap and fixRankToIdList.
+ *
+ * @param w  The workload.
+ *
+ * @throw std::invalid_argument  If the workload sets nicWeightsPct but does not
+ *                               read it, lists a rank pair twice, or has an
+ *                               invalid entry.
  */
 void fixNicWeightsPct(Workload& w) {
   w.nicWeightsPctMap()->clear();
   if (w.nicWeightsPct()->empty()) {
     return;
   }
-  if (!w.channelSettings().has_value()) {
+  if (!readsNicWeightsPct(w)) {
     const auto& firstRanks = *w.nicWeightsPct()->front().ranks();
     throw std::invalid_argument(
         fmt::format(
             "Workload {}: nicWeightsPct has rank pair ({}, {}), but only "
-            "channels read nicWeightsPct and the workload has no "
-            "channelSettings",
+            "channels and a RING AllReduce or AllGather with nicSelectionMode "
+            "ALL_AVAILABLE_NICS read nicWeightsPct, and the workload has no "
+            "channelSettings and is not such a RING",
             *w.name(),
             *firstRanks.srcRank(),
             *firstRanks.dstRank()));
   }
+  const bool isAllNicRing = !w.channelSettings().has_value();
   for (const auto& entry : *w.nicWeightsPct()) {
     const uint32_t srcRank = *entry.ranks()->srcRank();
     const uint32_t dstRank = *entry.ranks()->dstRank();
     validateNicWeightsPctRanks(w, srcRank, dstRank);
+    if (isAllNicRing) {
+      validateRingNicWeightsPctRanks(w, srcRank, dstRank);
+    }
     auto& weightsByDstRank = (*w.nicWeightsPctMap())[srcRank];
     if (weightsByDstRank.contains(dstRank)) {
       throw std::invalid_argument(
@@ -1095,8 +1154,8 @@ bool hasNetworkQps(const Workload& w) {
 
 /**
  * Whether a collective config sets algorithm RING with nicSelectionMode
- * ALL_AVAILABLE_NICS, so that its chunks take turns on one NIC pair per NIC of
- * each ring edge (see RingRank::buildNicPaths).
+ * ALL_AVAILABLE_NICS, so that each ring edge sends its chunks over one NIC pair
+ * per NIC, in turn or by the edge's NIC weights (RingRank::buildNicPathOrder).
  *
  * @param cfg  An AllReduce or AllGather config.
  *
