@@ -198,9 +198,8 @@ class RingRank : public WorkloadRank {
       uint32_t dstRank);
 
   /**
-   * Set the chunk size, chunk counts, in-flight window and exit-rank release
-   * schedule from the workload's collective config, and for all-reduce and
-   * all-gather the NIC selection mode.
+   * Set the chunk size, chunk counts, in-flight window, exit-rank release
+   * schedule and NIC selection mode from the workload's collective config.
    *
    * @throw std::invalid_argument for a workload that is not all-reduce,
    *        all-gather or reduce-scatter, a numChunks or maxChunksInFlight of

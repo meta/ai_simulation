@@ -13,6 +13,7 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -21,7 +22,9 @@
 #include <folly/container/MapUtil.h>
 #include <folly/logging/xlog.h>
 
+#include "packsim/if/gen-cpp2/qp_pair_config_types.h"
 #include "packsim/kernel/ceil-divide.h"
+#include "packsim/kernel/time.h"
 
 using packsim::workload::thrift::WorkloadSpecificConfig;
 
@@ -149,6 +152,8 @@ void RingRank::initFromCollectiveConfig() {
       XLOGF(DBG, "Workload {} is ReduceScatter", *workCfg_->workloadId());
       initChunks(
           *workCfg_->config()->reduceScatter(), /*numSteps=*/numRanks_ - 1);
+      nicSelectionMode_ =
+          *workCfg_->config()->reduceScatter()->nicSelectionMode();
       return;
     case WorkloadSpecificConfig::Type::__EMPTY__:
     case WorkloadSpecificConfig::Type::allToAll:

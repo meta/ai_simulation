@@ -29,7 +29,9 @@ using packsim::workload::thrift::RingNicSelectionMode;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
+using ::testing::Pair;
 using ::testing::ThrowsMessage;
+using ::testing::UnorderedElementsAre;
 
 namespace packsim {
 
@@ -45,6 +47,10 @@ class RingNicStripingTest : public WorkloadRankTestHarness,
   // 2 * (kNumRanks - 1) steps.
   static constexpr uint32_t kNumAllReduceChunks =
       kNumChunks * 2 * (kNumRanks - 1);
+  // Chunks each rank sends in a reduce-scatter: kNumChunks per step over
+  // kNumRanks - 1 steps.
+  static constexpr uint32_t kNumReduceScatterChunks =
+      kNumChunks * (kNumRanks - 1);
   // Bytes per chunk.
   static constexpr uint32_t kChunkBytes = 1024;
 
@@ -150,6 +156,17 @@ class RingNicStripingTest : public WorkloadRankTestHarness,
     workCfg_.config()->allGather() = std::move(allGather);
   }
 
+  // A RING ReduceScatter whose nicSelectionMode is left at its default.
+  void configureReduceScatter() {
+    packsim::workload::thrift::ReduceScatter reduceScatter;
+    reduceScatter.sizeBytes() = kNumRanks * kNumChunks * kChunkBytes;
+    reduceScatter.algorithm() = AllReduceAlgorithm::RING;
+    reduceScatter.numChunks() = kNumChunks;
+    reduceScatter.maxChunksInFlight() = kNumChunks;
+    reduceScatter.numRails() = 1;
+    workCfg_.config()->reduceScatter() = std::move(reduceScatter);
+  }
+
   void wrapAllReduceInBatch() {
     packsim::workload::thrift::Workload child;
     child.name() = "RING_CHILD";
@@ -172,6 +189,18 @@ class RingNicStripingTest : public WorkloadRankTestHarness,
         EXPECT_EQ(stats.sentMsgsByEndpoint.at(nic), sentPerNic);
         EXPECT_EQ(stats.rcvdMsgsByEndpoint.at(nic), receivedPerNic);
       }
+    }
+  }
+
+  // Every rank sends and receives on endpoint 0 alone.
+  void expectOnlyFirstNicUsed() const {
+    for (const auto& stats : rankStats_) {
+      EXPECT_THAT(
+          stats.sentMsgsByEndpoint,
+          UnorderedElementsAre(Pair(0u, stats.sentMsgs)));
+      EXPECT_THAT(
+          stats.rcvdMsgsByEndpoint,
+          UnorderedElementsAre(Pair(0u, stats.rcvdMsgs)));
     }
   }
 
@@ -216,6 +245,29 @@ TEST_F(RingNicStripingTest, AllGatherUsesEveryNic) {
 
   validateStats();
   expectEveryNicUsedEqually();
+}
+
+TEST_F(RingNicStripingTest, ReduceScatterUsesEveryNic) {
+  configureTopology(/*isAsymmetric=*/false);
+  configureReduceScatter();
+  workCfg_.config()->reduceScatter()->nicSelectionMode() =
+      RingNicSelectionMode::ALL_AVAILABLE_NICS;
+
+  run();
+
+  validateStats();
+  expectEveryNicUsedEqually();
+  EXPECT_EQ(sentNicsByRank_.at(0), getNicsInTurn(kNumReduceScatterChunks));
+}
+
+TEST_F(RingNicStripingTest, ReduceScatterDefaultsToTheFirstNicPair) {
+  configureTopology(/*isAsymmetric=*/false);
+  configureReduceScatter();
+
+  run();
+
+  validateStats();
+  expectOnlyFirstNicUsed();
 }
 
 TEST_F(RingNicStripingTest, FindsFullNicMatchingWhenGreedyChoiceWouldFail) {
@@ -387,12 +439,7 @@ TEST_F(RingNicStripingTest, SingleNicModePreservesExistingRouting) {
   run();
 
   validateStats();
-  for (const auto& stats : rankStats_) {
-    EXPECT_EQ(stats.sentMsgsByEndpoint.size(), 1);
-    EXPECT_EQ(stats.sentMsgsByEndpoint.at(0), stats.sentMsgs);
-    EXPECT_EQ(stats.rcvdMsgsByEndpoint.size(), 1);
-    EXPECT_EQ(stats.rcvdMsgsByEndpoint.at(0), stats.rcvdMsgs);
-  }
+  expectOnlyFirstNicUsed();
 }
 
 TEST_F(RingNicStripingTest, RejectsTooFewChunksToUseEveryNic) {

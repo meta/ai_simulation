@@ -10,6 +10,13 @@ on `main` has the detail.
 
 ### Added
 
+- `ReduceScatter.nicSelectionMode` in `packsim/if/workload.thrift`: with
+  `ALL_AVAILABLE_NICS`, a RING `ReduceScatter` sends its chunks round-robin over
+  every NIC that can be paired with a distinct NIC of the peer, as an
+  `AllReduce` or `AllGather` RING with that mode does for a rank pair without a
+  `Workload.nicWeightsPct` entry. Unlike theirs, its ring edges do not read
+  `Workload.nicWeightsPct`, so its NICs always take equal shares. The default,
+  `SINGLE_NIC`, keeps every chunk on the first compatible NIC pair, as before.
 - `AllReduce`, `AllGather` and `ReduceScatter` `exitPacing`
   (`RingExitPacing` in `packsim/if/workload.thrift`): when a RING collective's
   NV-domain exit rank may send its chunks. It releases the first chunk

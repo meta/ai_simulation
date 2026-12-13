@@ -108,8 +108,9 @@ enum RingNicSelectionMode {
   // Send every chunk through the first compatible NIC pair.
   SINGLE_NIC = 0,
   // Distribute chunks round-robin across one compatible path per NIC, using
-  // every NIC that can be paired with a distinct NIC of the peer; a rank pair
-  // with a Workload.nicWeightsPct entry weights the round robin by it.
+  // every NIC that can be paired with a distinct NIC of the peer; in an
+  // AllReduce or AllGather, a rank pair with a Workload.nicWeightsPct entry
+  // weights the round robin by it (a ReduceScatter does not read it).
   ALL_AVAILABLE_NICS = 1,
 }
 
@@ -185,6 +186,8 @@ struct ReduceScatter {
   // Not read by the simulator, which splits the collective by `numRails`.
   // @oss-disable
   6: ShardingOptions shardingOptions;
+  // Select how ring chunks are distributed across compatible NICs.
+  7: RingNicSelectionMode nicSelectionMode = RingNicSelectionMode.SINGLE_NIC;
   // Release schedule of an NV-domain exit rank's chunks; see RingExitPacing.
   8: RingExitPacing exitPacing;
 }

@@ -1157,7 +1157,7 @@ bool hasNetworkQps(const Workload& w) {
  * ALL_AVAILABLE_NICS, so that each ring edge sends its chunks over one NIC pair
  * per NIC, in turn or by the edge's NIC weights (RingRank::buildNicPathOrder).
  *
- * @param cfg  An AllReduce or AllGather config.
+ * @param cfg  An AllReduce, AllGather or ReduceScatter config.
  *
  * @return     True if `cfg` is a RING over all available NICs.
  */
@@ -1171,8 +1171,7 @@ bool isRingOverAllNics(const TCollectiveCfg& cfg) {
  * Whether `w` sends on the first NIC pair of each rank pair alone, in
  * (srcNicIdx, dstNicIdx) order: an AllReduce, AllGather or ReduceScatter
  * sends with WorkloadRank::send, which takes that NIC pair's queue pairs,
- * unless it is a RING over all available NICs (see isRingOverAllNics).
- * ReduceScatter has no nicSelectionMode, so every ReduceScatter does. Every
+ * unless it is a RING over all available NICs (see isRingOverAllNics). Every
  * other workload counts as sending on every NIC pair, which can miss a workload
  * on NIC 0 alone but never warns of one that is not: AllToAll, incast and
  * permutation, for example, rotate their chunks over the data queue pairs of
@@ -1193,7 +1192,10 @@ bool sendsOnFirstNicPairAlone(const Workload& w) {
   if (type == WorkloadSpecificConfig::Type::allGather) {
     return !isRingOverAllNics(*config.allGather());
   }
-  return type == WorkloadSpecificConfig::Type::reduceScatter;
+  if (type == WorkloadSpecificConfig::Type::reduceScatter) {
+    return !isRingOverAllNics(*config.reduceScatter());
+  }
+  return false;
 }
 
 /**

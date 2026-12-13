@@ -150,6 +150,24 @@ packsim::thrift::Simulation makeTwoRailAllReduceRingSimCfg(
   return simCfg;
 }
 
+// A one-rail RING ReduceScatter "rs" between ranks 0 and 1, each with 2 NIC
+// addresses, with QP templates on NIC pairs (0, 0) and (1, 1) and `mode`.
+packsim::thrift::Simulation makeRingReduceScatterSimCfg(
+    packsim::workload::thrift::RingNicSelectionMode mode) {
+  auto simCfg =
+      makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/std::nullopt);
+  auto& wkld = getOnlyWorkload(simCfg);
+  wkld.name() = "rs";
+  auto& reduceScatter = wkld.config()->reduceScatter().ensure();
+  reduceScatter.sizeBytes() = 1000000;
+  reduceScatter.numRails() = 1;
+  reduceScatter.algorithm() =
+      packsim::workload::thrift::AllReduceAlgorithm::RING;
+  reduceScatter.nicSelectionMode() = mode;
+  wkld.qpTemplates() = makeQpTemplates({makeRankPair(0, 1)}, {0, 1});
+  return simCfg;
+}
+
 // Put each rank of `simCfg`'s only workload on its own node of the topology,
 // with `numEndpoints` NIC endpoints.
 void addRankNodes(packsim::thrift::Simulation& simCfg, uint32_t numEndpoints) {
@@ -580,6 +598,21 @@ TEST(FixupSimCfgChannelNics, RejectsWeightsOnASingleNicRing) {
           "ALL_AVAILABLE_NICS read nicWeightsPct")));
 }
 
+TEST(FixupSimCfgChannelNics, RejectsWeightsOnAReduceScatterRingOverAllNics) {
+  auto simCfg = makeRingReduceScatterSimCfg(
+      packsim::workload::thrift::RingNicSelectionMode::ALL_AVAILABLE_NICS);
+  getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
+      makeNicWeights(0, 1, {40, 60}));
+  Random random(/* seed= */ 0);
+
+  EXPECT_THAT(
+      [&] { fixupSimCfg(simCfg, random); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "nicWeightsPct has rank pair (0, 1), but only channels and a RING "
+          "AllReduce or AllGather with nicSelectionMode ALL_AVAILABLE_NICS "
+          "read nicWeightsPct")));
+}
+
 TEST(FixupSimCfgChannelNics, RejectsWeightsOfRanksWithOneNicAddress) {
   auto simCfg = makeAllToAllSimCfg(/*numNics=*/1, /*numQPsPerChannel=*/2);
   getOnlyWorkload(simCfg).nicWeightsPct()->emplace_back(
@@ -810,27 +843,31 @@ TEST_F(
   EXPECT_THAT(getNicZeroWarnings(), IsEmpty());
 }
 
-// ReduceScatter has no nicSelectionMode, so a RING ReduceScatter sends on the
-// first NIC pair of each rank pair alone.
+// A SINGLE_NIC RING ReduceScatter, the default, sends on the first NIC pair of
+// each rank pair alone.
 TEST_F(
     FixupSimCfgNicZeroWarningTest,
     WarnsOfARingReduceScatterWithQpsOnAnotherNicPair) {
-  auto simCfg =
-      makeAllToAllSimCfg(/*numNics=*/2, /*numQPsPerChannel=*/std::nullopt);
-  auto& wkld = getOnlyWorkload(simCfg);
-  wkld.name() = "rs";
-  auto& reduceScatter = wkld.config()->reduceScatter().ensure();
-  reduceScatter.sizeBytes() = 1000000;
-  reduceScatter.numRails() = 1;
-  reduceScatter.algorithm() =
-      packsim::workload::thrift::AllReduceAlgorithm::RING;
-  wkld.qpTemplates() = makeQpTemplates({makeRankPair(0, 1)}, {0, 1});
+  auto simCfg = makeRingReduceScatterSimCfg(
+      packsim::workload::thrift::RingNicSelectionMode::SINGLE_NIC);
   Random random(/* seed= */ 0);
 
   fixupSimCfg(simCfg, random);
 
   EXPECT_THAT(
       getNicZeroWarnings(), ElementsAre(HasSubstr("Workload rs-rail0: ")));
+}
+
+TEST_F(
+    FixupSimCfgNicZeroWarningTest,
+    DoesNotWarnOfARingReduceScatterOverAllNicsWithQpsOnAnotherNicPair) {
+  auto simCfg = makeRingReduceScatterSimCfg(
+      packsim::workload::thrift::RingNicSelectionMode::ALL_AVAILABLE_NICS);
+  Random random(/* seed= */ 0);
+
+  fixupSimCfg(simCfg, random);
+
+  EXPECT_THAT(getNicZeroWarnings(), IsEmpty());
 }
 
 // A DOUBLE_BINARY_TREE AllReduce sends on the first NIC pair of each rank pair
