@@ -11,6 +11,8 @@
 
 namespace packsim {
 
+struct IPConnection;
+
 /**
  * Per-packet send metadata recorded by RoCE sockets and replayed by the
  * Go-Back-N error-recovery component. Kept in its own leaf header (rather than
@@ -47,6 +49,9 @@ struct RoceSendInfo {
   bool coalescedAckReq{false};
   // A coalesced ACK: it acknowledges every PSN below `psn`, completing nothing.
   bool isCoalescedAck{false};
+  // In a coalesced ACK, the connection of the data packets it acknowledges,
+  // which their sending socket built them with (Socket::getConnection).
+  IPConnection const* ackedConn{nullptr};
   uint32_t writeImmData{0};
   uint32_t sendOrWriteData{0};
 

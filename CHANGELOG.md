@@ -479,6 +479,15 @@ on `main` has the detail.
 
 ### Fixed
 
+- Runs that repeat a DAG (`minIterationsPerDag` in `packsim/if/config.thrift`)
+  with a RoCEv2 `maxUnackedPktsPerQp` window no longer stall in a repeated
+  iteration. A coalesced ACK of an iteration's data could arrive after its
+  queue pair had finished and reach the next iteration's queue pair, which
+  reuses that queue pair's number. That queue pair then counted more PSNs
+  acknowledged than it had sent, and its window never opened again. A
+  coalesced ACK now moves a queue pair's window only when it acknowledges that
+  queue pair's own data. Runs without a window, and runs where no queue pair
+  reuses the number of an earlier one, give the same results.
 - With both `DcqcnConfig.byteCntEnable` and `rpTimersRunWhileLimited`, a DCQCN
   queue pair that went idle below the line rate kept its timers running to the
   end of the run; they now stop once it is back at the line rate, as with

@@ -675,6 +675,7 @@ void RoceSocketBase::roceEncap(
   }
   rocePkt->isAck = info.isAck;
   rocePkt->isCoalescedAck = info.isCoalescedAck;
+  rocePkt->ackedConn = info.ackedConn;
   rocePkt->coalescesAcks = transport()->ackCoalescingFactor_.has_value();
   rocePkt->isNack = info.isNack;
   rocePkt->isCnp = info.isCnp;
@@ -814,6 +815,13 @@ void RoceSocketBase::onPacketRcvd(const PacketPtr& pktPtr) {
     // It completes no message (RoceSendInfo::isCoalescedAck).
     *stats_.recvdAckPkts() += 1;
     *transport()->cosStats_.at(ackCos_).recvdAckPkts() += 1;
+    // A coalesced ACK of the data of an earlier socket with this QPN, which an
+    // iterative workload unregistered (Transport::unregisterSocket),
+    // acknowledges none of this socket's PSNs. A run destroys no socket, so no
+    // later socket's connection can take an earlier one's address.
+    if (pkt->ackedConn != conn_.get()) {
+      return;
+    }
     if (maxUnackedPkts_ > 0) {
       ackedPsn_ = std::max(ackedPsn_, pkt->psn);
       transport()->socketReady(this);
@@ -1114,6 +1122,10 @@ void RoceSocketBase::trackCoalescedAckRequest(
     return;
   }
   rxCoalescedAckReqPsns_.erase(rxCoalescedAckReqPsns_.begin(), answered);
+  // Port-level addressing moves the sending socket's connection to
+  // socketLevelConn (Endpoint::routePacket).
+  const IPConnection* const ackedConn =
+      pkt.socketLevelConn != nullptr ? pkt.socketLevelConn : pkt.conn;
   createAndSendPkt(SendInfo({
       .packetSize = kControlPacketBytes,
       .isFirstPkt = true,
@@ -1122,6 +1134,7 @@ void RoceSocketBase::trackCoalescedAckRequest(
       .psn = rxInOrderPsn_,
       .sequenceNum = pkt.sequenceNum,
       .isCoalescedAck = true,
+      .ackedConn = ackedConn,
   }));
 }
 

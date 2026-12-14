@@ -48,18 +48,24 @@ class RoceTransportSimTest : public ::testing::Test {
   static constexpr uint64_t kWireDelayNs = 100;
 
   /**
-   * Deliver @p pkt, which @p from sent, to @p to after kWireDelayNs.
+   * Deliver @p pkt, which @p from sent, to @p to after kWireDelayNs and
+   * @p extraNs more.
    *
-   * @param from  The transport that sent the packet.
-   * @param to    The transport at the other end of the wire.
-   * @param pkt   The packet.
+   * @param from     The transport that sent the packet.
+   * @param to       The transport at the other end of the wire.
+   * @param pkt      The packet.
+   * @param extraNs  The delay beyond kWireDelayNs, in ns.
    *
-   * @return      True: the wire takes every packet.
+   * @return         True: the wire takes every packet.
    */
-  bool deliver(RoceTransportBase& from, Transport& to, const PacketPtr& pkt) {
+  bool deliver(
+      RoceTransportBase& from,
+      Transport& to,
+      const PacketPtr& pkt,
+      const uint64_t extraNs = 0) {
     from.onPacketSent(pkt, nullptr);
     simCtx_.schedule(
-        Time::fromNs(kWireDelayNs),
+        Time::fromNs(kWireDelayNs + extraNs),
         &Transport::onPacketRcvd,
         &to,
         pkt,

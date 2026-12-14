@@ -5,8 +5,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -16,6 +18,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "packsim/if/gen-cpp2/nic_config_types.h"
 #include "packsim/kernel/time.h"
 #include "packsim/packet/pfc.h"
 #include "packsim/packet/ptr/PacketPtr.h"
@@ -35,6 +38,11 @@ namespace {
 constexpr auto kPacketBytes = static_cast<uint32_t>(kMaxRdmaPayload);
 // The longest a loopback runs.
 constexpr uint64_t kRunLimitNs = 10'000'000;
+// The QPN (queue pair number) of both sockets, local and remote, at either NIC.
+constexpr uint32_t kQpn = 0;
+// How much longer than kWireDelayNs the second iteration's PSN 1 takes to
+// arrive, in the tests where it holds back that queue pair's own ACK, in ns.
+constexpr uint64_t kSecondPsn1DelayNs = 30'000;
 } // namespace
 
 // One SEND between two RoCEv2 transports over a loopback wire.
@@ -64,15 +72,7 @@ class RoceAckCoalescingTest : public RoceTransportSimTest {
       const uint32_t psn = pkt.as<RocePacket>()->psn;
       dataSentNs_.try_emplace(psn, simCtx_.nowNs());
       const auto it = extraDelayNs_.find(psn);
-      const uint64_t extraNs = it == extraDelayNs_.end() ? 0 : it->second;
-      src.onPacketSent(pkt, nullptr);
-      simCtx_.schedule(
-          Time::fromNs(kWireDelayNs + extraNs),
-          &Transport::onPacketRcvd,
-          &dst,
-          pkt,
-          nullptr);
-      return true;
+      return deliver(src, dst, pkt, it == extraDelayNs_.end() ? 0 : it->second);
     });
     dst.setSendPacketFn([this, &src, &dst, &acks](const PacketPtr& pkt) {
       const RocePacket& roce = *pkt.as<RocePacket>();
@@ -103,8 +103,8 @@ class RoceAckCoalescingTest : public RoceTransportSimTest {
       ackedNs_ = simCtx_.nowNs();
     });
     dst.setOnMessageReceivedCallback([](Message*) {});
-    srcSocket = src.connect(dstId_, 1234, 0, 0);
-    Socket* const dstSocket = dst.connect(srcId_, 2345, 0, 0);
+    srcSocket = src.connect(dstId_, 1234, kQpn, kQpn);
+    Socket* const dstSocket = dst.connect(srcId_, 2345, kQpn, kQpn);
     std::vector<Message> recvs = sends;
     simCtx_.scheduleNow([&] {
       for (Message& recv : recvs) {
@@ -119,14 +119,99 @@ class RoceAckCoalescingTest : public RoceTransportSimTest {
     return acks;
   }
 
+  /**
+   * Run two iterations of a DAG that sends one SEND each, as a node runs them:
+   * the sender unregisters its queue pair (Transport::unregisterSocket) once
+   * its SEND is acknowledged, the receiver once it has the SEND, and the second
+   * iteration finds queue pairs by the same numbers again.
+   *
+   * @param sizesBytes    Each iteration's SEND size in bytes.
+   * @param secondPostNs  When the second iteration posts its SEND, in ns.
+   * @param factor        The sender's NicConfig.ackCoalescingFactor.
+   *
+   * @return              Whether the second SEND was acknowledged.
+   */
+  bool sendTwoIterations(
+      const std::array<uint32_t, 2>& sizesBytes,
+      const uint64_t secondPostNs,
+      const int32_t factor) {
+    const packsim::thrift::NicConfig dstNicCfg = nicCfg_;
+    nicCfg_.ackCoalescingFactor() = factor;
+    RoceTransportBase src(&simCtx_, srcId_, &nicCfg_, roceCfg_);
+    RoceTransportBase dst(&simCtx_, dstId_, &dstNicCfg, dstRoceCfg_);
+    bool isFirstIteration = true;
+    Socket* firstReceiver = nullptr;
+    src.setSendPacketFn([&, this](const PacketPtr& pkt) {
+      const uint32_t psn = pkt.as<RocePacket>()->psn;
+      const auto& delaysNs =
+          isFirstIteration ? extraDelayNs_ : secondExtraDelayNs_;
+      const auto it = delaysNs.find(psn);
+      if (!isFirstIteration) {
+        secondDataSentNs_.try_emplace(psn, simCtx_.nowNs());
+      }
+      return deliver(src, dst, pkt, it == delaysNs.end() ? 0 : it->second);
+    });
+    dst.setSendPacketFn([&, this](const PacketPtr& pkt) {
+      const bool isLate = !isFirstIteration &&
+          pkt.as<RocePacket>()->conn == firstReceiver->getConnection();
+      if (isLate && !lateAckArrivalNs_.has_value()) {
+        lateAckArrivalNs_ =
+            simCtx_.nowNs() + kWireDelayNs + lateAckExtraDelayNs_;
+      }
+      return deliver(dst, src, pkt, isLate ? lateAckExtraDelayNs_ : 0);
+    });
+    src.setOnPfcStateChangedCallback([](uint8_t, PfcState) {});
+    dst.setOnPfcStateChangedCallback([](uint8_t, PfcState) {});
+    std::array<Message, 2> sends;
+    for (size_t i = 0; i < sends.size(); ++i) {
+      sends[i].sizeBytes = sizesBytes[i];
+      sends[i].srcIdx = srcId_;
+      sends[i].dstIdx = dstId_;
+    }
+    std::array<Message, 2> recvs = sends;
+    bool isSecondAcked = false;
+    src.setOnMessageAckedCallback([&](Message* msg) {
+      if (msg != &sends[0]) {
+        isSecondAcked = true;
+        return;
+      }
+      isFirstIteration = false;
+      src.unregisterSocket(dstId_, kQpn);
+    });
+    dst.setOnMessageReceivedCallback([&](Message* msg) {
+      if (msg == &recvs[0]) {
+        dst.unregisterSocket(srcId_, kQpn);
+      }
+    });
+    const auto post = [&](const size_t i) {
+      Socket* const receiver = dst.findOrMakeSocket(srcId_, kQpn, kQpn);
+      receiver->recv(&recvs[i]);
+      src.findOrMakeSocket(dstId_, kQpn, kQpn)->send(&sends[i]);
+      return receiver;
+    };
+    simCtx_.scheduleNow([&] { firstReceiver = post(0); });
+    simCtx_.schedule(Time::fromNs(secondPostNs), [&] { post(1); });
+    scheduler_.run(Time::fromNs(kRunLimitNs));
+    return isSecondAcked;
+  }
+
   // The receiver's transport config.
   RoceTransportConfig dstRoceCfg_;
   // SENDs the sender posts from its first completion, as a collective does.
   std::vector<uint32_t> postOnFirstAckBytes_;
 
   // How much longer than kWireDelayNs the data packet with each PSN takes to
-  // arrive, in ns; none for the rest.
+  // arrive, in ns; none for the rest. In sendTwoIterations, the first
+  // iteration's packets only.
   std::map<uint32_t, uint64_t> extraDelayNs_;
+  // The same for the second iteration's packets in sendTwoIterations.
+  std::map<uint32_t, uint64_t> secondExtraDelayNs_;
+  // How much longer than kWireDelayNs each packet takes that the first
+  // iteration's receiver sends after the first SEND is acknowledged, in ns.
+  uint64_t lateAckExtraDelayNs_{0};
+  // In sendTwoIterations, when the first packet the first iteration's receiver
+  // sends after the first SEND is acknowledged reaches the sender, in ns.
+  std::optional<uint64_t> lateAckArrivalNs_;
   // When the sender saw its last SEND acked, in ns.
   uint64_t ackedNs_{0};
   // When the receiver's last ACK reached the sender, in ns.
@@ -137,6 +222,8 @@ class RoceAckCoalescingTest : public RoceTransportSimTest {
   std::optional<uint64_t> firstCoalescedAckArrivalNs_;
   // When the sender sent each data packet, by PSN, in ns.
   std::map<uint32_t, uint64_t> dataSentNs_;
+  // The same for the second iteration's data packets in sendTwoIterations.
+  std::map<uint32_t, uint64_t> secondDataSentNs_;
   // The sender's transport config.
   RoceTransportConfig roceCfg_;
 };
@@ -276,6 +363,46 @@ TEST_F(RoceAckCoalescingTest, AnAckOpensTheWindowBeforeItsCompletions) {
   send({1}, /*factor=*/2);
 
   EXPECT_LT(dataSentNs_.at(3), dataSentNs_.at(2) + 2 * kWireDelayNs);
+}
+
+// The first SEND's ACK comes back before its late PSN 3 arrives, and PSN 3 then
+// answers PSN 4's request with a coalesced ACK for PSN 7, which reaches the
+// sender after both queue pairs have left and before the second iteration
+// posts. The second iteration's queue pair reuses their number and has sent
+// nothing, so taking that ACK would leave it more PSNs acknowledged than sent.
+TEST_F(RoceAckCoalescingTest, ACoalescedAckOfAnEarlierIterationOpensNoWindow) {
+  nicCfg_.outofOrderPktSupport() = true;
+  extraDelayNs_[3] = 10'000;
+  roceCfg_.maxUnackedPktsPerQp = 8;
+
+  EXPECT_TRUE(sendTwoIterations(
+      {6 * kPacketBytes, 2 * kPacketBytes},
+      /*secondPostNs=*/20'000,
+      /*factor=*/4))
+      << "the second iteration's SEND never completed";
+  ASSERT_TRUE(lateAckArrivalNs_.has_value());
+  EXPECT_LT(*lateAckArrivalNs_, 20'000);
+}
+
+// The same coalesced ACK for PSN 7 comes back 10 us late instead, when the
+// second iteration's queue pair has sent PSNs 1 to 8 and waits for the ACK its
+// PSN 4 or 8 asks for, which its late PSN 1 holds back. The late ACK
+// acknowledges none of those PSNs, so PSN 9 still waits for that ACK.
+TEST_F(RoceAckCoalescingTest, ACoalescedAckOfAnEarlierIterationAcksNoNewPsn) {
+  nicCfg_.outofOrderPktSupport() = true;
+  extraDelayNs_[3] = 10'000;
+  secondExtraDelayNs_[1] = kSecondPsn1DelayNs;
+  lateAckExtraDelayNs_ = 10'000;
+  roceCfg_.maxUnackedPktsPerQp = 8;
+
+  ASSERT_TRUE(sendTwoIterations(
+      {6 * kPacketBytes, 12 * kPacketBytes},
+      /*secondPostNs=*/12'000,
+      /*factor=*/4));
+  ASSERT_TRUE(lateAckArrivalNs_.has_value());
+  EXPECT_GT(*lateAckArrivalNs_, secondDataSentNs_.at(8));
+  EXPECT_GT(
+      secondDataSentNs_.at(9), secondDataSentNs_.at(1) + kSecondPsn1DelayNs);
 }
 
 TEST_F(RoceAckCoalescingTest, AWindowWithoutAFactorIsRejected) {

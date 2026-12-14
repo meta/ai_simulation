@@ -78,6 +78,7 @@ TEST(RocePacketQpn, ReadsQpnsFromConnection) {
 }
 
 TEST(RocePacketReset, RestoresRoceFieldDefaults) {
+  const IPConnection ackedConn;
   RocePacket pkt;
   // Set every RoCE-owned field to a non-default value so reset() is exercised
   // for all of them.
@@ -97,6 +98,7 @@ TEST(RocePacketReset, RestoresRoceFieldDefaults) {
   pkt.egressNicPort = 3;
   pkt.dstNicPort = 5;
   pkt.isCoalescedAck = true;
+  pkt.ackedConn = &ackedConn;
   pkt.coalescesAcks = true;
 
   pkt.reset();
@@ -117,6 +119,7 @@ TEST(RocePacketReset, RestoresRoceFieldDefaults) {
   EXPECT_FALSE(pkt.egressNicPort.has_value());
   EXPECT_FALSE(pkt.dstNicPort.has_value());
   EXPECT_FALSE(pkt.isCoalescedAck);
+  EXPECT_EQ(pkt.ackedConn, nullptr);
   EXPECT_FALSE(pkt.coalescesAcks);
 }
 

@@ -103,6 +103,7 @@ struct RocePacket : public UdpPacket {
     lossRecoveryEnabled = false;
     egressNicPort = std::nullopt;
     dstNicPort = std::nullopt;
+    ackedConn = nullptr;
   }
 
   // Get source Queue Pair Number from connection.
@@ -154,6 +155,9 @@ struct RocePacket : public UdpPacket {
   // Physical NIC ports selected by the transport. Port numbers are 0-based.
   std::optional<uint16_t> egressNicPort;
   std::optional<uint16_t> dstNicPort;
+
+  // See RoceSendInfo::ackedConn.
+  IPConnection const* ackedConn{nullptr};
 
   [[nodiscard]] std::optional<uint16_t> chosenEgressNicPort()
       const noexcept override {
