@@ -71,7 +71,7 @@ enum class PacketType : uint8_t {
   // @oss-disable
   // @oss-disable
   // @oss-disable
-  // @oss-disable
+  LSMR_FRAME,
   PING,
   // An RTT probe or its echo; see RoceRttProbePacket. Last, so that adding it
   // renumbered no other type.
@@ -92,11 +92,10 @@ enum class PacketType : uint8_t {
 [[nodiscard]] constexpr bool usesPortLevelAddressing(
     const PacketType type) noexcept {
   if (type == PacketType::ROCE || type == PacketType::ROCE_WRITE ||
-      type == PacketType::ROCE_RTT_PROBE) {
+      type == PacketType::ROCE_RTT_PROBE || type == PacketType::LSMR_FRAME) {
     return true;
   }
   // @oss-disable
-      // @oss-disable
       // @oss-disable
       // @oss-disable
   return false; // @oss-enable

@@ -26,9 +26,11 @@ namespace packsim {
  * @return           True if the type always retransmits.
  */
 [[nodiscard]] constexpr bool isAlwaysRetransmittingType(
-    [[maybe_unused]] const PacketType pktType) noexcept {
+    const PacketType pktType) noexcept {
+  if (pktType == PacketType::LSMR_FRAME) {
+    return true;
+  }
   // @oss-disable
-      // @oss-disable
       // @oss-disable
       // @oss-disable
       // @oss-disable

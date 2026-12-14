@@ -407,17 +407,16 @@ RoceTransportConfig RoceTransportConfig::fromThrift(
       config.sendQuota = checkSendQuota(*roceThriftConfig.sendQuota());
       return config;
     }
+    case TransportType::lsmr:
     // @oss-disable
     // @oss-disable
     // @oss-disable
     // @oss-disable
-    // @oss-disable
-      // @oss-disable
+      break;
     case TransportType::__EMPTY__:
       throw std::invalid_argument("transport config is unset");
   }
-  // @oss-disable
-  // The out-of-range-enum guard after an exhaustive switch. // @oss-enable
+  // Reached when the config selects a transport other than RoCEv2.
   throw std::invalid_argument("not a RoCE-family transport config");
 }
 

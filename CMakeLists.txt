@@ -45,6 +45,10 @@
 # is not something the configure can catch. The configure prints the real figure
 # as `packsim: N test executables`. With GCC or Clang on Linux, outside a Debug
 # build they are built without debug info unless `-DPACKSIM_TEST_DEBUG_INFO=ON`.
+#
+# `-DPACKSIM_METAROCE_SOURCE_DIR=<dir>` also builds the lsmr transport, against
+# the libsoftmetaroce of the facebookincubator/metaroce checkout at <dir>. See
+# "The lsmr transport" below.
 
 cmake_minimum_required(VERSION 3.20)
 
@@ -66,6 +70,8 @@ option(BUILD_TESTS "Build packsim's unit tests" ON)
 option(BUILD_DEMOS "Build the coroutine demo binary" ON)
 option(PACKSIM_TEST_DEBUG_INFO "Keep debug info in non-Debug unit-test executables" OFF)
 option(PACKSIM_HEAVY_TESTS "Also run PACKSIM_HEAVY_TEST_SOURCES (always built)" OFF)
+set(PACKSIM_METAROCE_SOURCE_DIR "" CACHE PATH
+  "facebookincubator/metaroce checkout to build the lsmr transport against; empty builds packsim without lsmr")
 
 # packsim uses C++20 coroutines (folly::coro), std::source_location and
 # std::barrier. Nothing in the export needs C++23 -- the one `std::expected`
@@ -83,8 +89,9 @@ endif()
 
 # getdeps and CI build in RelWithDebInfo, which CMake compiles at -O2; packsim's
 # own sources get -O3 there, as in Release. Compile options come after
-# CMAKE_CXX_FLAGS_<CONFIG>, so this -O3 overrides that -O2. Dependencies keep
-# their own flags.
+# CMAKE_CXX_FLAGS_<CONFIG>, so this -O3 overrides that -O2. Dependencies built
+# outside this project keep their own flags; libsoftmetaroce, which this project
+# compiles for the lsmr transport, gets -O3 as well.
 if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
   add_compile_options(
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:RelWithDebInfo>>:-O3>)
@@ -133,7 +140,11 @@ list(APPEND CMAKE_MODULE_PATH
 # BSL-1.0, BSD-3-Clause and MIT). None of them is part of this repository, and
 # each keeps its own licence. The list is exhaustive:
 # every angled include under packsim/ resolves to one of these, to the C++
-# standard library, or to <fcntl.h>/<unistd.h>/<sys/resource.h>.
+# standard library, or to <fcntl.h>/<unistd.h>/<sys/resource.h>. The exception
+# is packsim/transport/lsmr/, which also includes libsoftmetaroce (Apache-2.0),
+# the verbs header of rdma-core (GPL-2.0 or the OpenIB.org BSD licence, at the
+# user's choice) and <netinet/in.h>, and is built only on request; see "The lsmr
+# transport" below.
 # ---------------------------------------------------------------------------
 
 # CMake 3.30 removed FindBoost; Boost 1.70+ ships its own config package.
@@ -217,12 +228,59 @@ if(NOT COMMAND thrift_generate)
 endif()
 
 # ---------------------------------------------------------------------------
+# The lsmr transport
+#
+# packsim/transport/lsmr/ runs libsoftmetaroce, the MetaRoCE implementation
+# published in facebookincubator/metaroce. That repository installs no CMake
+# package for the library, so this build compiles it from a checkout, with the
+# library's own CMakeLists.txt, which requires GCC 13 or newer, Boost 1.78 or
+# newer, glog and rdma-core's verbs library. Without a checkout, packsim builds
+# without lsmr, and a NIC configured for lsmr fails when the simulation is
+# built.
+# ---------------------------------------------------------------------------
+
+# A function, so that BUILD_TESTS is OFF for the library alone: libsoftmetaroce
+# adds its own unit tests to the build whenever BUILD_TESTS is defined and true,
+# and packsim's build and test run leave them out.
+function(packsim_add_libsoftmetaroce checkout_dir)
+  set(BUILD_TESTS OFF)
+  add_subdirectory("${checkout_dir}/libsoftmetaroce"
+    "${CMAKE_CURRENT_BINARY_DIR}/libsoftmetaroce")
+endfunction()
+
+if(PACKSIM_METAROCE_SOURCE_DIR)
+  if(NOT EXISTS "${PACKSIM_METAROCE_SOURCE_DIR}/libsoftmetaroce/CMakeLists.txt")
+    message(FATAL_ERROR
+      "PACKSIM_METAROCE_SOURCE_DIR is not a facebookincubator/metaroce "
+      "checkout: it has no libsoftmetaroce/CMakeLists.txt.\n"
+      "  ${PACKSIM_METAROCE_SOURCE_DIR}")
+  endif()
+  if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+     OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13)
+    message(FATAL_ERROR
+      "the lsmr transport needs GCC 13 or newer, as libsoftmetaroce does; this "
+      "is ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}. Leave "
+      "PACKSIM_METAROCE_SOURCE_DIR empty to build packsim without lsmr.")
+  endif()
+  packsim_add_libsoftmetaroce("${PACKSIM_METAROCE_SOURCE_DIR}")
+  set(PACKSIM_WITH_LSMR TRUE)
+  message(STATUS "packsim: building the lsmr transport against "
+    "${PACKSIM_METAROCE_SOURCE_DIR}")
+else()
+  set(PACKSIM_WITH_LSMR FALSE)
+  message(STATUS "packsim: building without the lsmr transport; "
+    "-DPACKSIM_METAROCE_SOURCE_DIR=<facebookincubator/metaroce checkout> "
+    "builds it")
+endif()
+
+# ---------------------------------------------------------------------------
 # Thrift codegen
 #
 # One object library per .thrift file, all folded into packsim_thrift. The
-# generated headers land at ${PACKSIM_GENERATED_ROOT}/packsim/if/gen-cpp2/,
-# which is what the sources' `#include "packsim/if/gen-cpp2/..._types.h"`
-# expects once that root is on the include path.
+# generated headers land at ${PACKSIM_GENERATED_ROOT}/packsim/if/gen-cpp2/ and
+# ${PACKSIM_GENERATED_ROOT}/packsim/transport/lsmr/if/gen-cpp2/, which is what
+# the sources' `#include "packsim/.../gen-cpp2/..._types.h"` expects once that
+# root is on the include path.
 #
 # The `json` option is required: without it the generated types lose the JSON
 # (de)serialisation the simulator's config and result files depend on.
@@ -242,11 +300,18 @@ set(PACKSIM_GENERATED_ROOT "${CMAKE_CURRENT_BINARY_DIR}/gen")
 
 set(PACKSIM_THRIFT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/packsim/if")
 set(PACKSIM_THRIFT_OUT "${PACKSIM_GENERATED_ROOT}/packsim/if")
+# The lsmr transport keeps its two schemas beside its sources. They are
+# generated whether or not lsmr is built: transport_config.thrift and
+# transport_stats.thrift include them, and they need nothing but fbthrift.
+set(PACKSIM_LSMR_THRIFT_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/packsim/transport/lsmr/if")
+set(PACKSIM_LSMR_THRIFT_OUT
+  "${PACKSIM_GENERATED_ROOT}/packsim/transport/lsmr/if")
 
 # thrift1 refuses to create its own output directory ("Output path ... is
 # unusable or not a directory") and thrift_generate does not create it
 # either, so every generator step fails on a clean build tree without this.
-file(MAKE_DIRECTORY "${PACKSIM_THRIFT_OUT}")
+file(MAKE_DIRECTORY "${PACKSIM_THRIFT_OUT}" "${PACKSIM_LSMR_THRIFT_OUT}")
 
 # Kept in sync with packsim/if/*.thrift. Listed rather than globbed so that a
 # new IDL file is a deliberate edit here -- see the source-inventory note at
@@ -268,44 +333,57 @@ set(PACKSIM_THRIFT_FILES
   transport_stats
   workload
 )
+set(PACKSIM_LSMR_THRIFT_FILES
+  lsmr_config
+  lsmr_stats
+)
 
-# Checked BEFORE the codegen loop below, because the loop consumes the same list
-# and one of the two drift directions reaches it first. A .thrift ADDED to the
+# Checked BEFORE the codegen loops below, because they consume the same lists
+# and one of the two drift directions reaches them first. A .thrift ADDED to the
 # tree is inert until something asks for it, so either order catches that. One
-# REMOVED or RENAMED is a path in this list that no longer exists, and handing
+# REMOVED or RENAMED is a path in a list that no longer exists, and handing
 # that to `thrift_generate` fails inside the generator step with an error naming
-# neither list -- which is precisely the diagnostic this block exists to replace.
-file(GLOB packsim_thrift_on_disk CONFIGURE_DEPENDS
-  "${PACKSIM_THRIFT_DIR}/*.thrift")
-set(packsim_thrift_expected "")
-foreach(thrift_base IN LISTS PACKSIM_THRIFT_FILES)
-  list(APPEND packsim_thrift_expected "${PACKSIM_THRIFT_DIR}/${thrift_base}.thrift")
-endforeach()
-list(SORT packsim_thrift_on_disk)
-list(SORT packsim_thrift_expected)
-if(NOT packsim_thrift_on_disk STREQUAL packsim_thrift_expected)
-  message(FATAL_ERROR
-    "PACKSIM_THRIFT_FILES is out of sync with packsim/if/*.thrift.\n"
-    "  on disk: ${packsim_thrift_on_disk}\n"
-    "  listed : ${packsim_thrift_expected}")
-endif()
+# neither list -- which is precisely the diagnostic this check exists to replace.
+function(packsim_check_thrift_list list_name thrift_dir)
+  file(GLOB on_disk CONFIGURE_DEPENDS "${thrift_dir}/*.thrift")
+  set(expected "")
+  foreach(thrift_base IN LISTS ARGN)
+    list(APPEND expected "${thrift_dir}/${thrift_base}.thrift")
+  endforeach()
+  list(SORT on_disk)
+  list(SORT expected)
+  if(NOT on_disk STREQUAL expected)
+    message(FATAL_ERROR
+      "${list_name} is out of sync with ${thrift_dir}/*.thrift.\n"
+      "  on disk: ${on_disk}\n"
+      "  listed : ${expected}")
+  endif()
+endfunction()
+packsim_check_thrift_list(PACKSIM_THRIFT_FILES
+  "${PACKSIM_THRIFT_DIR}" ${PACKSIM_THRIFT_FILES})
+packsim_check_thrift_list(PACKSIM_LSMR_THRIFT_FILES
+  "${PACKSIM_LSMR_THRIFT_DIR}" ${PACKSIM_LSMR_THRIFT_FILES})
 
+# Adds the object library `<thrift_base>-cpp2-obj` for one schema and sets
+# `<thrift_base>-cpp2-SOURCES` to the sources it generates. A macro rather than
+# a function, so that the variables it sets are this directory's.
+#
 # fbthrift from before October 15, 2026 has only the positional
 # `thrift_generate`, wrapped by `thrift_object`, and the fbthrift revision the
 # export pins is one of those. The other branch takes the target first, as
 # fbthrift requires since the change that made it the first argument; the
 # file-first form in between is not supported. Drop the `thrift_object` branch
 # once the pin moves past it.
-foreach(thrift_base IN LISTS PACKSIM_THRIFT_FILES)
+macro(packsim_generate_thrift thrift_base thrift_dir thrift_out include_prefix)
   if(COMMAND thrift_object)
     thrift_object(
       "${thrift_base}"    # file_name
       ""                  # services -- packsim declares none
       "cpp2"              # language
       "json"              # options
-      "${PACKSIM_THRIFT_DIR}"
-      "${PACKSIM_THRIFT_OUT}"
-      "packsim/if"        # include_prefix
+      "${thrift_dir}"
+      "${thrift_out}"
+      "${include_prefix}"
       THRIFT_INCLUDE_DIRECTORIES
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${FBTHRIFT_INCLUDE_DIR}"
@@ -314,23 +392,34 @@ foreach(thrift_base IN LISTS PACKSIM_THRIFT_FILES)
     add_library("${thrift_base}-cpp2-obj" OBJECT)
     thrift_generate(
       "${thrift_base}-cpp2-obj"
-      "${PACKSIM_THRIFT_DIR}/${thrift_base}.thrift"
+      "${thrift_dir}/${thrift_base}.thrift"
       LANGUAGE cpp2
       OPTIONS json
       INCLUDE_DIRECTORIES
-        # Resolves `include "packsim/if/<other>.thrift"`.
+        # Resolves `include "packsim/<path>.thrift"` of another schema.
         "${CMAKE_CURRENT_SOURCE_DIR}"
         # Resolves `include "thrift/annotation/{thrift,cpp}.thrift"`, which
         # come from fbthrift itself and are deliberately not rewritten on
         # export.
         "${FBTHRIFT_INCLUDE_DIR}"
-      OUTPUT_DIRECTORY "${PACKSIM_THRIFT_OUT}"
-      INCLUDE_PREFIX "packsim/if"
+      OUTPUT_DIRECTORY "${thrift_out}"
+      INCLUDE_PREFIX "${include_prefix}"
     )
     get_target_property("${thrift_base}-cpp2-SOURCES" "${thrift_base}-cpp2-obj"
       SOURCES)
   endif()
+endmacro()
+
+foreach(thrift_base IN LISTS PACKSIM_THRIFT_FILES)
+  packsim_generate_thrift("${thrift_base}" "${PACKSIM_THRIFT_DIR}"
+    "${PACKSIM_THRIFT_OUT}" "packsim/if")
 endforeach()
+foreach(thrift_base IN LISTS PACKSIM_LSMR_THRIFT_FILES)
+  packsim_generate_thrift("${thrift_base}" "${PACKSIM_LSMR_THRIFT_DIR}"
+    "${PACKSIM_LSMR_THRIFT_OUT}" "packsim/transport/lsmr/if")
+endforeach()
+set(packsim_all_thrift_files
+  ${PACKSIM_THRIFT_FILES} ${PACKSIM_LSMR_THRIFT_FILES})
 
 # The thrift compiler only reads .thrift sources, so the codegen steps are
 # independent of each other -- but compiling one file's generated .cpp needs
@@ -340,13 +429,13 @@ endforeach()
 # matter. Depending on the generated sources runs the generator, which writes
 # the headers too.
 set(packsim_thrift_generated "")
-foreach(thrift_base IN LISTS PACKSIM_THRIFT_FILES)
+foreach(thrift_base IN LISTS packsim_all_thrift_files)
   list(APPEND packsim_thrift_generated ${${thrift_base}-cpp2-SOURCES})
 endforeach()
 add_custom_target(packsim_thrift_codegen DEPENDS ${packsim_thrift_generated})
 
 set(packsim_thrift_objects "")
-foreach(thrift_base IN LISTS PACKSIM_THRIFT_FILES)
+foreach(thrift_base IN LISTS packsim_all_thrift_files)
   add_dependencies("${thrift_base}-cpp2-obj" packsim_thrift_codegen)
   target_include_directories("${thrift_base}-cpp2-obj" PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -408,11 +497,18 @@ file(GLOB_RECURSE packsim_headers CONFIGURE_DEPENDS
 # `packsim/`, because that is what the glob above asked for, so `oss_tests` can
 # never be its first component and nothing above the source root can reach this
 # decision.
+#
+# Without lsmr, every source under packsim/transport/lsmr/ stays out, its tests
+# included: most of them include libsoftmetaroce, and the rest serve only lsmr.
 set(packsim_sources "")
 set(packsim_test_sources "")
 foreach(packsim_source IN LISTS packsim_all_sources)
   file(RELATIVE_PATH packsim_source_rel
     "${CMAKE_CURRENT_SOURCE_DIR}" "${packsim_source}")
+  if(NOT PACKSIM_WITH_LSMR
+     AND packsim_source_rel MATCHES "^packsim/transport/lsmr/")
+    continue()
+  endif()
   if(packsim_source_rel MATCHES "/oss_tests/")
     list(APPEND packsim_test_sources "${packsim_source}")
   else()
@@ -429,6 +525,10 @@ set(packsim_library_headers "")
 foreach(packsim_header IN LISTS packsim_headers)
   file(RELATIVE_PATH packsim_header_rel
     "${CMAKE_CURRENT_SOURCE_DIR}" "${packsim_header}")
+  if(NOT PACKSIM_WITH_LSMR
+     AND packsim_header_rel MATCHES "^packsim/transport/lsmr/")
+    continue()
+  endif()
   if(NOT packsim_header_rel MATCHES "/oss_tests/")
     list(APPEND packsim_library_headers "${packsim_header}")
   endif()
@@ -545,6 +645,15 @@ target_link_libraries(packsim_core PUBLIC
 target_compile_definitions(packsim_core PUBLIC
   FOLLY_XLOG_STRIP_PREFIXES="${CMAKE_CURRENT_SOURCE_DIR}"
 )
+
+# PUBLIC, because lsmr's headers include libsoftmetaroce's and the tests include
+# lsmr's.
+if(PACKSIM_WITH_LSMR)
+  target_link_libraries(packsim_core PUBLIC libsoftmetaroce::softmetaroce)
+else()
+  # transport-factory.cpp then refuses an lsmr NIC instead of building one.
+  target_compile_definitions(packsim_core PRIVATE PACKSIM_NO_LSMR)
+endif()
 
 # ---------------------------------------------------------------------------
 # Binaries
@@ -801,10 +910,11 @@ endif()
 #
 # The globs above track the export by themselves: a new source, a new test, even
 # a new `oss_tests/` directory needs nothing here. The one thing they do not
-# cover is the IDL list, which has to be enumerated because each file gets its
-# own codegen step. Left to drift, a .thrift added to `packsim/if/` would simply
-# not be generated, and the first symptom would be a missing header in some
-# unrelated translation unit -- so it fails at configure time instead, naming
-# both lists. That check is up beside `PACKSIM_THRIFT_FILES` itself, ahead of
-# the codegen loop it has to beat; see the note there.
+# cover is the IDL lists, which have to be enumerated because each file gets its
+# own codegen step. Left to drift, a .thrift added to `packsim/if/` or
+# `packsim/transport/lsmr/if/` would simply not be generated, and the first
+# symptom would be a missing header in some unrelated translation unit -- so it
+# fails at configure time instead, naming both lists. That check is up beside
+# `PACKSIM_THRIFT_FILES` itself, ahead of the codegen loops it has to beat; see
+# the note there.
 # ---------------------------------------------------------------------------

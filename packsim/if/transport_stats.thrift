@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// @oss-disable
+include "packsim/transport/lsmr/if/lsmr_stats.thrift"
 // @oss-disable
 include "thrift/annotation/cpp.thrift"
 include "thrift/annotation/thrift.thrift"
@@ -83,12 +83,12 @@ struct RoceV2TransportStats {
 // Ids 1 and 2 held fields that were removed.
 // Ids reserved below are never reused for a different type. // @oss-enable
 // @oss-disable
-@thrift.ReserveIds{ids = [1, 2, 3, 4, 6]} // @oss-enable
+@thrift.ReserveIds{ids = [1, 2, 3, 4]} // @oss-enable
 union TransportStats {
   // @oss-disable
   // @oss-disable
   5: RoceV2TransportStats roceV2;
-  // @oss-disable
+  6: lsmr_stats.LsmrTransportStats lsmr;
 }
 
 @thrift.ReserveIds{ids = [14]}

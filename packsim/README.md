@@ -27,7 +27,7 @@ The simulator core, its Thrift schemas, and its unit tests:
 |---|---|
 | `kernel/` | The parallel discrete-event simulation (PDES) engine and scheduler, and the random number generator |
 | `endpoint/` | Endpoints and their runtime |
-| `transport/` | RoCEv2 transport, Go-Back-N error recovery, DCQCN congestion control |
+| `transport/` | RoCEv2 transport, Go-Back-N error recovery, DCQCN congestion control, and the lsmr transport (`lsmr/`) |
 | `nic/` | NIC receive buffers and a memory model |
 | `switch/` | Switch model, buffer accounting, port and queue trackers |
 | `queues/` | Queue models and scheduling disciplines |
@@ -50,7 +50,11 @@ defined in `CMakeLists.txt`.
 PackSim is developed inside Meta and this repository is a subset of that tree.
 The omissions are deliberate, not accidental:
 
-- **RoCEv2 is the only transport.** The transport layer is designed to be
+- **Only two transports, RoCEv2 and lsmr.** lsmr (`transport/lsmr/`) runs
+  libsoftmetaroce, the MetaRoCE implementation published in
+  [facebookincubator/metaroce](https://github.com/facebookincubator/metaroce),
+  on simulated time, and is built only from a checkout of that repository (see
+  *The lsmr transport* under *Building*). The transport layer is designed to be
   extended — see *Extending the transport* below.
 - **No multi-port NIC statistics.** `SimulationResult.multiPortNicStats` and
   the `MultiPortNicStats` / `WiringPortPairBytes` / `PortPairBytes` /
@@ -58,19 +62,22 @@ The omissions are deliberate, not accidental:
   `WiringType` has no values here, and no transport in this repository
   overrides `Transport::getMultiPortNicStats()`, whose base returns `nullopt`.
   The map stays empty on every run, including multi-port ones.
-- **No straggler report, per-QP stall dump or transport completion check.**
+- **No straggler report or per-QP stall dump, and no RoCEv2 completion check.**
   `SimulationStats.lastStraggler` (`if/results.thrift`) is filled from
   `Transport::getLastStraggler()`, and `--packsim_detect_stall` prints per-QP
   state through `Transport::logWorstIncompleteQP()`. No transport in this
   repository overrides either, so `lastStraggler` is never set and a detected
   stall stops the run without naming a QP.
   `RoceTransportBase::verifyComplete()` always returns true, so an unfinished
-  run is caught only by the workload-rank and byte-count checks, which fail it
-  unless `Simulation.allowIncompleteWorkloads` is set.
-- **No RDMA READ.** RoCEv2 models SEND/RECV and WRITE. A `PULL` workload
-  (`WorkloadMode.PULL` on an all-to-all or permutation workload) posts READs,
-  and the transport throws at the first one; with `channelSettings` set on it
-  or on a batch that contains it, building its ranks throws instead. Use
+  RoCEv2 run is caught only by the workload-rank and byte-count checks, which
+  fail it unless `Simulation.allowIncompleteWorkloads` is set. lsmr's
+  `verifyComplete()` returns false while a queue pair has send work that has
+  not completed, and logs the first such queue pair.
+- **No RDMA READ over RoCEv2.** RoCEv2 models SEND/RECV and WRITE. A `PULL`
+  workload (`WorkloadMode.PULL` on an all-to-all or permutation workload) posts
+  READs, and RoCEv2 throws at the first one. lsmr carries READs. With
+  `channelSettings` set on a `PULL` workload or on a batch that contains it,
+  building its ranks throws, whatever the transport. Over RoCEv2, use
   `SENDRCV`, or `PUSH` where the receiving NICs leave `outofOrderPktSupport`
   off (with it on, a received WRITE throws; see
   `NicConfig.outofOrderPktSupport`).
@@ -83,12 +90,15 @@ The omissions are deliberate, not accidental:
   (`if/config.thrift`) and `--all_conditional_traces_interval_us` trace
   nothing. A zero interval in the map is still rejected when the simulation is
   built.
-- **No per-packet port selection.** RoCEv2 pins each device pair to one egress
-  port (see *Known limitations*), so no endpoint builds the per-queue-pair port
-  table that `NicConfig.allowReachableRoutesOnly` filters, and the field has no
-  effect, although `examples/incast-2host.json` sets it. The port-reachability
-  tracer the topology builds for port-addressed endpoints, which is why they
-  must all use one `portIdx`, is never queried.
+- **No per-packet port selection over RoCEv2.** RoCEv2 pins each device pair
+  to one egress port (see *Known limitations*), so a RoCEv2 endpoint builds no
+  per-queue-pair port table for `NicConfig.allowReachableRoutesOnly` to filter,
+  and the field has no effect there, although `examples/incast-2host.json` sets
+  it. RoCEv2 never queries the port-reachability tracer the topology builds for
+  port-addressed endpoints, which is why they must all use one `portIdx`. lsmr
+  does: it pairs each NIC port with the peer's port of the same number, spreads
+  a queue pair's frames over those pairs, and checks with the tracer that the
+  fabric connects each pair.
 - **No data in some result fields.** `WorkloadResult.rankToHost`,
   `childrenResults` and `batchWorkloadResult`, `SimulationStats.workloadEvents`,
   `SimulationResult.requestStats` and `Switch.egressQueues`
@@ -287,17 +297,42 @@ exist. getdeps also folds the define into every dependency's build hash, and
 passes it to each one it builds with CMake, so it builds them all again, folly
 and fbthrift included.
 
+### The lsmr transport
+
+The lsmr transport (`transport/lsmr/`) needs libsoftmetaroce from
+[facebookincubator/metaroce](https://github.com/facebookincubator/metaroce).
+That repository installs no CMake package for the library, so neither build
+above includes lsmr. To build it, give CMake a checkout of the repository:
+
+```sh
+git clone https://github.com/facebookincubator/metaroce.git ../metaroce
+cmake -S . -B _build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DPACKSIM_METAROCE_SOURCE_DIR="$PWD/../metaroce"
+```
+
+lsmr follows libsoftmetaroce's interfaces as they change, so check out the
+metaroce commit from the same date as the PackSim commit you build. PackSim
+builds libsoftmetaroce using the build rules from that checkout. The library
+needs GCC 13 or newer, Boost 1.78 or newer, glog, and the verbs library from
+rdma-core (`libibverbs-dev` on Debian and Ubuntu, `rdma-core-devel` on Fedora
+and CentOS). PackSim also builds lsmr's unit tests. With getdeps, install the
+verbs library yourself and pass
+`--extra-cmake-defines '{"PACKSIM_METAROCE_SOURCE_DIR": "<checkout>"}'` to both
+`build` and `test`, as for `PACKSIM_HEAVY_TESTS` above. In a build without
+lsmr, a NIC configured with the `lsmr` transport fails when the simulation is
+built.
+
 ### Continuous integration
 
 `.github/workflows/getdeps_linux.yml` builds the getdeps path above on
 `ubuntu-24.04` and runs the tests, on every push and pull request against
 `main`. That is the whole matrix, and Linux-only is a decision rather than an
-omission: every angled include under `packsim/` resolves to one of the seven
-dependencies, to the C++ standard library, or to
-`<fcntl.h>`/`<unistd.h>`/`<sys/resource.h>`, so a job on another platform would
-mostly compile the same code again. It would not be a supported build either:
-`util/memory-usage.cpp`, for one, reads the peak RSS from `getrusage` as
-kibibytes, the unit Linux uses.
+omission: outside `transport/lsmr/`, which CI does not build, every angled
+include under `packsim/` resolves to one of the seven dependencies, to the C++
+standard library, or to `<fcntl.h>`/`<unistd.h>`/`<sys/resource.h>`, so a job
+on another platform would mostly compile the same code again. It would not be
+a supported build either: `util/memory-usage.cpp`, for one, reads the peak RSS
+from `getrusage` as kibibytes, the unit Linux uses.
 
 The workflow file is generated — it says so in its header — so an edit to it
 will be overwritten. Regenerate it instead, from the repository root:
@@ -508,19 +543,21 @@ lines, naming its own path.
 
 ## Known limitations
 
-**A device pair is pinned to one egress port.** When an endpoint with a port
-index (`EndpointConfig.portIdx > 0`) owns several ports, the transport selects
-one from the source and destination device IDs: the sum of both IDs' fields,
-modulo the number of ports. The sum is symmetric under the source/destination
-swap, so when both endpoints register the same ordered port set, both
-directions and every queue pair between the devices use the same physical port.
-This keeps QP packets on one path and makes selection independent of QPN
-allocation stride. `QueuePairTemplate.ports` (`if/qp_pair_config.thrift`) and
-`Workload.qpnPortConfigs` do not change that selection. An endpoint without a
-port index registers only its first port with the transport, and routes every
-packet by device address through its LPM table, whose tiebreak picks the link.
+**Over RoCEv2, a device pair is pinned to one egress port.** When an endpoint
+with a port index (`EndpointConfig.portIdx > 0`) owns several ports, the RoCEv2
+transport selects one from the source and destination device IDs: the sum of
+both IDs' fields, modulo the number of ports. The sum is symmetric under the
+source/destination swap, so when both endpoints register the same ordered port
+set, both directions and every queue pair between the devices use the same
+physical port. This keeps QP packets on one path and makes selection independent
+of QPN allocation stride. `QueuePairTemplate.ports` (`if/qp_pair_config.thrift`)
+and `Workload.qpnPortConfigs` do not change that selection. The lsmr transport
+instead spreads each queue pair's frames over port pairs that join each NIC port
+to the peer's port of the same number. An endpoint without a port index
+registers only its first port with the transport, and routes every packet by
+device address through its LPM table, whose tiebreak picks the link.
 
-The consequence is that aggregate bandwidth across ports comes from
+The consequence is that over RoCEv2, aggregate bandwidth across ports comes from
 communicating with *several device peers*, not from opening several QPs to one
 peer. A point-to-point workload is confined to the port its device pair selects,
 and adding ports does not make it faster — between two accelerators with one QP

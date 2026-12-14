@@ -13,7 +13,7 @@ namespace cpp2 packsim.thrift
 namespace py3 packsim
 
 include "packsim/if/roce_v2_config.thrift"
-// @oss-disable
+include "packsim/transport/lsmr/if/lsmr_config.thrift"
 // @oss-disable
 // @oss-disable
 // @oss-disable
@@ -52,12 +52,12 @@ typedef i64 uint64
 // at.
 // Ids reserved below are never reused for a different type. // @oss-enable
 // @oss-disable
-@thrift.ReserveIds{ids = [1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13]} // @oss-enable
+@thrift.ReserveIds{ids = [1, 2, 3, 4, 6, 7, 8, 9, 10, 12]} // @oss-enable
 union TransportConfig {
   // @oss-disable
   // @oss-disable
   // @oss-disable
   11: roce_v2_config.RoceV2TransportConfig roceV2;
   // @oss-disable
-  // @oss-disable
+  13: lsmr_config.LsmrTransportConfig lsmr;
 }

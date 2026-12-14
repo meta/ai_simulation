@@ -10,6 +10,14 @@ on `main` has the detail.
 
 ### Added
 
+- The lsmr transport (`packsim/transport/lsmr/`), which runs libsoftmetaroce
+  from facebookincubator/metaroce on simulated time. A NIC selects it with the
+  `lsmr` field of `TransportConfig` (`packsim/if/transport_config.thrift`), and
+  its counts are in the `lsmr` field of `TransportStats`. CMake builds it only
+  when `-DPACKSIM_METAROCE_SOURCE_DIR` names a checkout of that repository,
+  which needs GCC 13 or newer and Boost 1.78 or newer; see `packsim/README.md`.
+  In a build without it, a NIC configured for lsmr fails when the simulation is
+  built.
 - `ReduceScatter.nicSelectionMode` in `packsim/if/workload.thrift`: with
   `ALL_AVAILABLE_NICS`, a RING `ReduceScatter` sends its chunks round-robin over
   every NIC that can be paired with a distinct NIC of the peer, as an
@@ -323,6 +331,9 @@ on `main` has the detail.
 
 ### Changed
 
+- Wire traces (`--packsim_trace_wire_events`) number `PING` and
+  `ROCE_RTT_PROBE` packets one higher, because the new `LSMR_FRAME` packet type
+  comes before them in `PacketType` (`packsim/packet/base.h`).
 - In a `RelWithDebInfo` build, the build type getdeps and the GitHub Actions
   workflow use, PackSim's own sources compile at `-O3`, as in `Release`,
   instead of CMake's `-O2`. The dependencies keep their own flags.

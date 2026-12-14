@@ -211,6 +211,7 @@ struct NicConfig {
   // SimpleNicDatapath times the writes itself. No effect with RoCEv2, which
   // never charges it.
   // @oss-disable
+  // Only the lsmr transport charges it. // @oss-enable
   180: optional double writeLatencyNs;
   4: i64 maxQpDepth = -1;
   // No effect with RoCEv2, which ignores QpnPortConfig
