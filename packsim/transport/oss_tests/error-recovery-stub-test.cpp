@@ -5,9 +5,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -15,10 +17,18 @@
 #include <thrift/lib/cpp2/FieldRef.h>
 
 #include "packsim/if/gen-cpp2/config_types.h"
+#include "packsim/if/gen-cpp2/nic_config_types.h"
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/scheduler.h"
+#include "packsim/kernel/sim-context.h"
+#include "packsim/kernel/trace.h"
+#include "packsim/packet/base.h"
+#include "packsim/packet/ptr/PacketPtr.h"
 #include "packsim/packet/roce.h"
 #include "packsim/transport/error-recovery.h"
 #include "packsim/transport/roce-base.h"
+#include "packsim/transport/roce-send-info.h"
+#include "packsim/transport/transport.h"
 
 using ::testing::AllOf;
 using ::testing::HasSubstr;
@@ -195,10 +205,12 @@ class ErrorRecoveryAdpHooksTest : public ::testing::Test {
     return makeSocket(factory);
   }
 
-  static PacketPtr makeAckPacket(uint32_t seqNum, uint32_t psn) {
+  static PacketPtr
+  makeAckPacket(const RoceSocketBase& socket, uint32_t seqNum, uint32_t psn) {
     auto pkt = createPacket<PacketType::ROCE>(0);
     auto* rocePkt = pkt.as<RocePacket>();
     rocePkt->isAck = true;
+    rocePkt->ackedConn = socket.getConnection();
     rocePkt->sequenceNum = seqNum;
     rocePkt->psn = psn;
     return pkt;
@@ -364,6 +376,7 @@ TEST_F(ErrorRecoveryAdpHooksTest, FailedRecoveryIgnoresAckPacket) {
   auto pkt = createPacket<PacketType::ROCE>(0);
   auto* rocePkt = pkt.as<RocePacket>();
   rocePkt->isAck = true;
+  rocePkt->ackedConn = socket->getConnection();
   rocePkt->psn = 1;
   rocePkt->sequenceNum = 0;
 
@@ -427,7 +440,7 @@ TEST_F(
   scheduler_.run();
   const int sendNextCallsBeforeAck = transport_->sendNextCalls();
 
-  socket->onPacketRcvd(makeAckPacket(/*seqNum=*/0, /*psn=*/1));
+  socket->onPacketRcvd(makeAckPacket(*socket, /*seqNum=*/0, /*psn=*/1));
 
   EXPECT_TRUE(madeProgress);
   EXPECT_EQ(sentBytes, msg.sizeBytes);
@@ -437,7 +450,7 @@ TEST_F(
 
   ASSERT_NE(stubPtr_, nullptr);
   stubPtr_->setAckResult({});
-  socket->onPacketRcvd(makeAckPacket(/*seqNum=*/0, /*psn=*/1));
+  socket->onPacketRcvd(makeAckPacket(*socket, /*seqNum=*/0, /*psn=*/1));
 
   EXPECT_EQ(ackedSequenceNums_, std::vector<uint32_t>{0u});
 }
@@ -456,7 +469,7 @@ TEST_F(
   const auto [madeProgress, sentBytes] = socket->sendBytes(192);
   scheduler_.run();
 
-  socket->onPacketRcvd(makeAckPacket(/*seqNum=*/0, /*psn=*/1));
+  socket->onPacketRcvd(makeAckPacket(*socket, /*seqNum=*/0, /*psn=*/1));
 
   EXPECT_TRUE(madeProgress);
   EXPECT_EQ(sentBytes, 192u);
@@ -464,7 +477,7 @@ TEST_F(
 
   ASSERT_NE(stubPtr_, nullptr);
   stubPtr_->setAckResult({});
-  socket->onPacketRcvd(makeAckPacket(/*seqNum=*/2, /*psn=*/2));
+  socket->onPacketRcvd(makeAckPacket(*socket, /*seqNum=*/2, /*psn=*/2));
 
   EXPECT_EQ(ackedSequenceNums_, (std::vector<uint32_t>{0u, 1u, 2u}));
 }
@@ -486,12 +499,12 @@ TEST_F(
   EXPECT_TRUE(madeProgress);
   EXPECT_EQ(sentBytes, 192u);
 
-  socket->onPacketRcvd(makeAckPacket(/*seqNum=*/0, /*psn=*/1));
+  socket->onPacketRcvd(makeAckPacket(*socket, /*seqNum=*/0, /*psn=*/1));
   EXPECT_EQ(ackedSequenceNums_, (std::vector<uint32_t>{0u}));
 
   ASSERT_NE(stubPtr_, nullptr);
   stubPtr_->setAckResult({.nextIncompleteSeqNum = 3});
-  socket->onPacketRcvd(makeAckPacket(/*seqNum=*/0, /*psn=*/2));
+  socket->onPacketRcvd(makeAckPacket(*socket, /*seqNum=*/0, /*psn=*/2));
 
   EXPECT_EQ(ackedSequenceNums_, (std::vector<uint32_t>{0u, 1u, 2u}));
 }
@@ -500,10 +513,37 @@ TEST_F(ErrorRecoveryAdpHooksTest, CumulativeAckOnEmptySentMsgsIsNoOp) {
   auto socket = makeSocketWithStub({.ackNextIncompleteSeqNum = 5});
   const int sendNextCallsBeforeAck = transport_->sendNextCalls();
 
-  EXPECT_NO_THROW(socket->onPacketRcvd(makeAckPacket(/*seqNum=*/0, /*psn=*/1)));
+  EXPECT_NO_THROW(
+      socket->onPacketRcvd(makeAckPacket(*socket, /*seqNum=*/0, /*psn=*/1)));
   EXPECT_TRUE(ackedSequenceNums_.empty());
   EXPECT_EQ(*socket->getStats().recvdAckPkts(), 1u);
   EXPECT_EQ(transport_->sendNextCalls(), sendNextCallsBeforeAck + 1);
+}
+
+// An ACK of another socket's data reaches neither error recovery nor the
+// cumulative watermark that would complete m0 and m1.
+TEST_F(ErrorRecoveryAdpHooksTest, AnAckOfAnotherSocketsDataCompletesNothing) {
+  auto socket = makeSocketWithStub({.ackNextIncompleteSeqNum = 2});
+  Message m0{.sizeBytes = 64, .srcIdx = srcId_, .dstIdx = dstId_};
+  Message m1{.sizeBytes = 64, .srcIdx = srcId_, .dstIdx = dstId_};
+  socket->send(&m0);
+  socket->send(&m1);
+  const auto [madeProgress, sentBytes] = socket->sendBytes(128);
+  scheduler_.run();
+  ASSERT_TRUE(madeProgress);
+  ASSERT_EQ(sentBytes, 128u);
+  const IPConnection otherConn;
+  auto ack = makeAckPacket(*socket, /*seqNum=*/0, /*psn=*/1);
+  ack.as<RocePacket>()->ackedConn = &otherConn;
+  const int sendNextCallsBeforeAck = transport_->sendNextCalls();
+
+  socket->onPacketRcvd(ack);
+
+  ASSERT_NE(stubPtr_, nullptr);
+  EXPECT_EQ(stubPtr_->onAckCalls(), 0);
+  EXPECT_TRUE(ackedSequenceNums_.empty());
+  EXPECT_EQ(*socket->getStats().recvdAckPkts(), 1);
+  EXPECT_EQ(transport_->sendNextCalls(), sendNextCallsBeforeAck);
 }
 
 TEST_F(ErrorRecoveryAdpHooksTest, ExactAckOnEmptySentMsgsThrows) {
@@ -513,7 +553,10 @@ TEST_F(ErrorRecoveryAdpHooksTest, ExactAckOnEmptySentMsgsThrows) {
   RoceSocketBase& socketRef = *socket;
 
   EXPECT_THAT(
-      [&]() { socketRef.onPacketRcvd(makeAckPacket(/*seqNum=*/0, /*psn=*/1)); },
+      [&]() {
+        socketRef.onPacketRcvd(
+            makeAckPacket(socketRef, /*seqNum=*/0, /*psn=*/1));
+      },
       ThrowsMessage<std::runtime_error>(AllOf(
           HasSubstr(
               "Received ACK with no outstanding sent messages: ACK of "
@@ -556,7 +599,10 @@ TEST_F(ErrorRecoveryAdpHooksTest, ExactAckWithMismatchedFifoSequenceThrows) {
   ASSERT_TRUE(madeProgress);
   ASSERT_EQ(sentBytes, msg.sizeBytes);
   EXPECT_THAT(
-      [&]() { socketRef.onPacketRcvd(makeAckPacket(/*seqNum=*/1, /*psn=*/1)); },
+      [&]() {
+        socketRef.onPacketRcvd(
+            makeAckPacket(socketRef, /*seqNum=*/1, /*psn=*/1));
+      },
       ThrowsMessage<std::runtime_error>(
           HasSubstr("Sequence number doesn't match ACK")));
   EXPECT_TRUE(ackedSequenceNums_.empty());
@@ -576,7 +622,10 @@ TEST_F(ErrorRecoveryAdpHooksTest, ExactAckWithMissingOOOSequenceThrows) {
   ASSERT_TRUE(madeProgress);
   ASSERT_EQ(sentBytes, msg.sizeBytes);
   EXPECT_THAT(
-      [&]() { socketRef.onPacketRcvd(makeAckPacket(/*seqNum=*/1, /*psn=*/1)); },
+      [&]() {
+        socketRef.onPacketRcvd(
+            makeAckPacket(socketRef, /*seqNum=*/1, /*psn=*/1));
+      },
       ThrowsMessage<std::runtime_error>(
           HasSubstr("Expected sequence number not found")));
   EXPECT_TRUE(ackedSequenceNums_.empty());
@@ -596,10 +645,10 @@ TEST_F(ErrorRecoveryAdpHooksTest, LowerPsnAckCompletesEarlierMessage) {
   const auto [madeProgress, sentBytes] = socket->sendBytes(128);
   scheduler_.run();
 
-  socket->onPacketRcvd(makeAckPacket(/*seqNum=*/1, /*psn=*/2));
+  socket->onPacketRcvd(makeAckPacket(*socket, /*seqNum=*/1, /*psn=*/2));
   EXPECT_TRUE(ackedSequenceNums_.empty());
 
-  socket->onPacketRcvd(makeAckPacket(/*seqNum=*/0, /*psn=*/1));
+  socket->onPacketRcvd(makeAckPacket(*socket, /*seqNum=*/0, /*psn=*/1));
 
   EXPECT_TRUE(madeProgress);
   EXPECT_EQ(sentBytes, 128u);

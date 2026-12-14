@@ -31,6 +31,7 @@
 #include "packsim/kernel/duration.h"
 #include "packsim/kernel/time.h"
 #include "packsim/nic/nic-rx-buffer.h"
+#include "packsim/packet/base.h"
 #include "packsim/packet/ptr/PacketPtr.h"
 #include "packsim/packet/roce-rtt-probe.h"
 #include "packsim/packet/roce.h"
@@ -316,8 +317,8 @@ class RoceSocketBase : public Socket,
    * Check a received PSN and apply the resulting receive-path side effects
    * (deferred-ACK release, duplicate ACK, NACK request).
    *
-   * @param seqNum           Sequence number of the received packet.
-   * @param psn              PSN of the received packet.
+   * @param pkt              The received packet: its message's sequence
+   *                         number and PSN, and the connection its ACKs name.
    * @param packetTakesRecv  Whether the packet's message holds a posted
    *                         receive that still waits for the rest of it,
    *                         which a duplicate's re-ACK leaves out of its
@@ -329,15 +330,25 @@ class RoceSocketBase : public Socket,
    * @return                 True if the caller should keep processing the
    *                         packet.
    */
-  virtual bool isPsnOk(
-      uint32_t seqNum,
-      uint32_t psn,
-      bool packetTakesRecv,
-      bool& ackRequested);
+  virtual bool
+  isPsnOk(const RocePacket& pkt, bool packetTakesRecv, bool& ackRequested);
   virtual void sendRnr(uint32_t psn);
   virtual void createAndSendPkt(const SendInfo& info);
   virtual RoceTransportBase* transport() const;
-  void emitAckPacket(uint32_t seqNum, uint32_t psn, uint16_t recvCredit);
+  /**
+   * Send an ACK of a data packet.
+   *
+   * @param seqNum      The sequence number of the packet's message.
+   * @param psn         The PSN it acknowledges.
+   * @param recvCredit  This side's receive credit (getRecvCredit()).
+   * @param ackedConn   The connection the ACK names: the sender of the packet
+   *                    it answers, or of the one that releases it if deferred.
+   */
+  void emitAckPacket(
+      uint32_t seqNum,
+      uint32_t psn,
+      uint16_t recvCredit,
+      IPConnection const* FOLLY_NULLABLE ackedConn);
   /**
    * Record a data packet from a sender that coalesces ACKs, and send the
    * coalesced ACK its arrival makes due, if any.
@@ -546,6 +557,10 @@ class RoceSocketBase : public Socket,
 
   Message* removeSentMessage(uint32_t seqNum);
   void completeAckedMessages(uint32_t seqNum, const AckResult& result);
+  // Count a received ACK or coalesced ACK.
+  void countAckRcvd();
+  // Count, and drop, an ACK or coalesced ACK that names another connection.
+  void staleAckRcvd();
 
   // Cancel congestion control timers when all send and receive work is done.
   void cancelTimersIfComplete();
@@ -797,6 +812,8 @@ class RoceTransportBase : public Transport {
   RoceTransportConfig roceCfg_;
   // NicConfig.ackCoalescingFactor; std::nullopt for its default.
   const std::optional<uint32_t> ackCoalescingFactor_;
+  // ACKs this NIC's sockets dropped as another socket's (staleAckRcvd).
+  uint64_t staleAckPkts_{0};
 
   // Encapsulation overhead in bytes (computed in constructor).
   uint32_t encapBytes_{0};

@@ -342,6 +342,12 @@ std::string describeQp(const Socket& socket) {
       workload != nullptr ? workload->name()->c_str() : "none");
 }
 
+// The connection of the socket that sent a data packet, which port-level
+// addressing moves to socketLevelConn (Endpoint::routePacket).
+IPConnection const* getSenderConnection(const RocePacket& pkt) noexcept {
+  return pkt.socketLevelConn != nullptr ? pkt.socketLevelConn : pkt.conn;
+}
+
 } // namespace
 
 RoceTransportConfig RoceTransportConfig::fromThrift(
@@ -811,17 +817,16 @@ void RoceSocketBase::onPacketRcvd(const PacketPtr& pktPtr) {
   const auto sendSeqNum = pkt->sequenceNum;
   const bool isLastPkt = pkt->isLastPkt();
 
+  // An ACK names the sender of the packet it answers, or of the packet that
+  // releases it if deferred (ackedConn). One naming another connection answers
+  // or was released by an earlier socket's data. Sockets live for the run.
+  if (pkt->isAck && pkt->ackedConn != conn_.get()) {
+    return staleAckRcvd();
+  }
+
   if (pkt->isCoalescedAck) {
     // It completes no message (RoceSendInfo::isCoalescedAck).
-    *stats_.recvdAckPkts() += 1;
-    *transport()->cosStats_.at(ackCos_).recvdAckPkts() += 1;
-    // A coalesced ACK of the data of an earlier socket with this QPN, which an
-    // iterative workload unregistered (Transport::unregisterSocket),
-    // acknowledges none of this socket's PSNs. A run destroys no socket, so no
-    // later socket's connection can take an earlier one's address.
-    if (pkt->ackedConn != conn_.get()) {
-      return;
-    }
+    countAckRcvd();
     if (maxUnackedPkts_ > 0) {
       ackedPsn_ = std::max(ackedPsn_, pkt->psn);
       transport()->socketReady(this);
@@ -850,8 +855,7 @@ void RoceSocketBase::onPacketRcvd(const PacketPtr& pktPtr) {
   // has already completed and left expectedMsgs_.
   if (errorRecovery_ && pkt->psn < expectedPsn_ &&
       !isPsnOk(
-          sendSeqNum,
-          pkt->psn,
+          *pkt,
           /*packetTakesRecv=*/!pkt->isWrite && isRecvPosted(receiveSeqNum),
           ackRequested)) {
     return;
@@ -870,11 +874,7 @@ void RoceSocketBase::onPacketRcvd(const PacketPtr& pktPtr) {
     return sendRnr(pkt->psn);
   }
 
-  if (!isPsnOk(
-          sendSeqNum,
-          pkt->psn,
-          /*packetTakesRecv=*/!pkt->isWrite,
-          ackRequested)) {
+  if (!isPsnOk(*pkt, /*packetTakesRecv=*/!pkt->isWrite, ackRequested)) {
     XLOGF(
         DBG,
         "Got out of order packet Seq Num: {}, PSN: {}",
@@ -906,7 +906,10 @@ void RoceSocketBase::onPacketRcvd(const PacketPtr& pktPtr) {
   trackCoalescedAckRequest(*pkt, ackRequested);
   if (ackRequested) {
     emitAckPacket(
-        sendSeqNum, pkt->psn, getRecvCredit(/*packetTakesRecv=*/!pkt->isWrite));
+        sendSeqNum,
+        pkt->psn,
+        getRecvCredit(/*packetTakesRecv=*/!pkt->isWrite),
+        getSenderConnection(*pkt));
   }
 
   if (pkt->isWrite) {
@@ -1001,10 +1004,12 @@ std::unique_ptr<Message> RoceSocketBase::makeDeliveredWrite(
 }
 
 bool RoceSocketBase::isPsnOk(
-    const uint32_t seqNum,
-    const uint32_t psn,
+    const RocePacket& pkt,
     const bool packetTakesRecv,
     bool& ackRequested) {
+  const uint32_t seqNum = pkt.sequenceNum;
+  const uint32_t psn = pkt.psn;
+  IPConnection const* const sender = getSenderConnection(pkt);
   if (errorRecovery_) {
     const auto result =
         errorRecovery_->checkPsn(expectedPsn_, psn, outOfOrderPktSupport_);
@@ -1018,7 +1023,8 @@ bool RoceSocketBase::isPsnOk(
             ackPsn,
             getRecvCredit(
                 /*packetTakesRecv=*/isRecvPosted(
-                    ackSeqNum - rxWritesReceived_)));
+                    ackSeqNum - rxWritesReceived_)),
+            sender);
       }
     };
     switch (result) {
@@ -1056,7 +1062,7 @@ bool RoceSocketBase::isPsnOk(
           // cumulative watermark instead overrides ErrorRecovery::adjustAckPsn,
           // which createAndSendPkt() applies to every outgoing ACK; Go-Back-N
           // deliberately keeps per-packet PSNs.
-          emitAckPacket(seqNum, psn, getRecvCredit(packetTakesRecv));
+          emitAckPacket(seqNum, psn, getRecvCredit(packetTakesRecv), sender);
         }
         return false;
       case PsnAction::DROP:
@@ -1082,7 +1088,8 @@ bool RoceSocketBase::isPsnOk(
 void RoceSocketBase::emitAckPacket(
     const uint32_t seqNum,
     const uint32_t psn,
-    const uint16_t recvCredit) {
+    const uint16_t recvCredit,
+    IPConnection const* FOLLY_NULLABLE const ackedConn) {
   const SendInfo info({
       .packetSize = kControlPacketBytes,
       .isFirstPkt = true,
@@ -1092,6 +1099,7 @@ void RoceSocketBase::emitAckPacket(
       .recvCredit = recvCredit,
       .psn = psn,
       .sequenceNum = seqNum,
+      .ackedConn = ackedConn,
   });
   createAndSendPkt(info);
 }
@@ -1122,10 +1130,6 @@ void RoceSocketBase::trackCoalescedAckRequest(
     return;
   }
   rxCoalescedAckReqPsns_.erase(rxCoalescedAckReqPsns_.begin(), answered);
-  // Port-level addressing moves the sending socket's connection to
-  // socketLevelConn (Endpoint::routePacket).
-  const IPConnection* const ackedConn =
-      pkt.socketLevelConn != nullptr ? pkt.socketLevelConn : pkt.conn;
   createAndSendPkt(SendInfo({
       .packetSize = kControlPacketBytes,
       .isFirstPkt = true,
@@ -1134,7 +1138,7 @@ void RoceSocketBase::trackCoalescedAckRequest(
       .psn = rxInOrderPsn_,
       .sequenceNum = pkt.sequenceNum,
       .isCoalescedAck = true,
-      .ackedConn = ackedConn,
+      .ackedConn = getSenderConnection(pkt),
   }));
 }
 
@@ -1473,11 +1477,20 @@ void RoceSocketBase::ackRcvd(
   if (!result.isStale && !completionAlreadyApplied && mayComplete) {
     completeAckedMessages(seqNum, result);
   }
-  *stats_.recvdAckPkts() += 1;
-  *transport()->cosStats_.at(ackCos_).recvdAckPkts() += 1;
+  countAckRcvd();
 
   cancelTimersIfComplete();
   transport()->socketReady(this);
+}
+
+void RoceSocketBase::countAckRcvd() {
+  *stats_.recvdAckPkts() += 1;
+  *transport()->cosStats_.at(ackCos_).recvdAckPkts() += 1;
+}
+
+void RoceSocketBase::staleAckRcvd() {
+  countAckRcvd();
+  ++transport()->staleAckPkts_;
 }
 
 void RoceSocketBase::nackRcvd(
@@ -2093,7 +2106,10 @@ packsim::thrift::NicSummary RoceTransportBase::getNicStatsSummaryResults()
   if (isZtrRtt) {
     roceV2Stats.ztrRtt() = std::move(ztrRttStats);
   }
-  if (isZtrRtt ||
+  if (staleAckPkts_ > 0) {
+    roceV2Stats.staleAckPkts() = staleAckPkts_;
+  }
+  if (isZtrRtt || staleAckPkts_ > 0 ||
       roceCfg_.errorRecovery == RoceTransportConfig::ErrorRecovery::GO_BACK_N) {
     summary.nicStats()->transport()->roceV2() = std::move(roceV2Stats);
   }

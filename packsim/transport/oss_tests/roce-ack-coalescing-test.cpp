@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -19,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include "packsim/if/gen-cpp2/nic_config_types.h"
+#include "packsim/if/gen-cpp2/results_types.h"
 #include "packsim/kernel/time.h"
 #include "packsim/packet/pfc.h"
 #include "packsim/packet/ptr/PacketPtr.h"
@@ -43,6 +45,11 @@ constexpr uint32_t kQpn = 0;
 // How much longer than kWireDelayNs the second iteration's PSN 1 takes to
 // arrive, in the tests where it holds back that queue pair's own ACK, in ns.
 constexpr uint64_t kSecondPsn1DelayNs = 30'000;
+// When the second iteration posts its SEND in the tests where the late ACK must
+// arrive before it, in ns.
+constexpr uint64_t kSecondPostAfterLateAckNs = 20'000;
+// NicConfig.ackCoalescingFactor's default, which turns coalescing off.
+constexpr int32_t kNoAckCoalescing = std::numeric_limits<int32_t>::max();
 } // namespace
 
 // One SEND between two RoCEv2 transports over a loopback wire.
@@ -122,8 +129,9 @@ class RoceAckCoalescingTest : public RoceTransportSimTest {
   /**
    * Run two iterations of a DAG that sends one SEND each, as a node runs them:
    * the sender unregisters its queue pair (Transport::unregisterSocket) once
-   * its SEND is acknowledged, the receiver once it has the SEND, and the second
-   * iteration finds queue pairs by the same numbers again.
+   * its SEND is acknowledged, or as its last packet leaves with
+   * isSenderDoneOnLastPacket_, the receiver once it has the SEND, and the
+   * second iteration finds queue pairs by the same numbers again.
    *
    * @param sizesBytes    Each iteration's SEND size in bytes.
    * @param secondPostNs  When the second iteration posts its SEND, in ns.
@@ -141,13 +149,19 @@ class RoceAckCoalescingTest : public RoceTransportSimTest {
     RoceTransportBase dst(&simCtx_, dstId_, &dstNicCfg, dstRoceCfg_);
     bool isFirstIteration = true;
     Socket* firstReceiver = nullptr;
+    const auto endFirstIteration = [&] {
+      isFirstIteration = false;
+      src.unregisterSocket(dstId_, kQpn);
+    };
     src.setSendPacketFn([&, this](const PacketPtr& pkt) {
-      const uint32_t psn = pkt.as<RocePacket>()->psn;
+      const RocePacket& roce = *pkt.as<RocePacket>();
       const auto& delaysNs =
           isFirstIteration ? extraDelayNs_ : secondExtraDelayNs_;
-      const auto it = delaysNs.find(psn);
+      const auto it = delaysNs.find(roce.psn);
       if (!isFirstIteration) {
-        secondDataSentNs_.try_emplace(psn, simCtx_.nowNs());
+        secondDataSentNs_.try_emplace(roce.psn, simCtx_.nowNs());
+      } else if (isSenderDoneOnLastPacket_ && roce.isLastPkt()) {
+        simCtx_.scheduleNow(endFirstIteration);
       }
       return deliver(src, dst, pkt, it == delaysNs.end() ? 0 : it->second);
     });
@@ -157,6 +171,8 @@ class RoceAckCoalescingTest : public RoceTransportSimTest {
       if (isLate && !lateAckArrivalNs_.has_value()) {
         lateAckArrivalNs_ =
             simCtx_.nowNs() + kWireDelayNs + lateAckExtraDelayNs_;
+        lateAckPsn_ = pkt.as<RocePacket>()->psn;
+        isLateAckCoalesced_ = pkt.as<RocePacket>()->isCoalescedAck;
       }
       return deliver(dst, src, pkt, isLate ? lateAckExtraDelayNs_ : 0);
     });
@@ -170,13 +186,13 @@ class RoceAckCoalescingTest : public RoceTransportSimTest {
     }
     std::array<Message, 2> recvs = sends;
     bool isSecondAcked = false;
-    src.setOnMessageAckedCallback([&](Message* msg) {
-      if (msg != &sends[0]) {
-        isSecondAcked = true;
+    src.setOnMessageAckedCallback([&, this](Message* msg) {
+      if (msg == &sends[0]) {
+        endFirstIteration();
         return;
       }
-      isFirstIteration = false;
-      src.unregisterSocket(dstId_, kQpn);
+      isSecondAcked = true;
+      secondAckedNs_ = simCtx_.nowNs();
     });
     dst.setOnMessageReceivedCallback([&](Message* msg) {
       if (msg == &recvs[0]) {
@@ -192,6 +208,10 @@ class RoceAckCoalescingTest : public RoceTransportSimTest {
     simCtx_.scheduleNow([&] { firstReceiver = post(0); });
     simCtx_.schedule(Time::fromNs(secondPostNs), [&] { post(1); });
     scheduler_.run(Time::fromNs(kRunLimitNs));
+    const packsim::thrift::NicSummary summary = src.getNicStatsSummaryResults();
+    auto roceV2Stats = summary.nicStats()->transport()->roceV2();
+    srcStaleAckPkts_ =
+        roceV2Stats.has_value() ? roceV2Stats->staleAckPkts().value_or(0) : 0;
     return isSecondAcked;
   }
 
@@ -207,11 +227,24 @@ class RoceAckCoalescingTest : public RoceTransportSimTest {
   // The same for the second iteration's packets in sendTwoIterations.
   std::map<uint32_t, uint64_t> secondExtraDelayNs_;
   // How much longer than kWireDelayNs each packet takes that the first
-  // iteration's receiver sends after the first SEND is acknowledged, in ns.
+  // iteration's receiver sends after the sender's first iteration ends, in ns.
   uint64_t lateAckExtraDelayNs_{0};
   // In sendTwoIterations, when the first packet the first iteration's receiver
-  // sends after the first SEND is acknowledged reaches the sender, in ns.
+  // sends after the sender's first iteration ends reaches the sender, in ns.
   std::optional<uint64_t> lateAckArrivalNs_;
+  // That packet's PSN, and whether it is a coalesced ACK.
+  uint32_t lateAckPsn_{0};
+  bool isLateAckCoalesced_{false};
+  // In sendTwoIterations, whether the sender's first iteration ends as its
+  // SEND's last packet leaves instead of once the SEND is acknowledged, as a
+  // rank ends whose workload does not wait for the ACK of a notification it
+  // sent (WorkloadRank::notify, WorkloadRank::checkNotifyAcked).
+  bool isSenderDoneOnLastPacket_{false};
+  // When the sender saw the second iteration's SEND acknowledged, in ns.
+  uint64_t secondAckedNs_{0};
+  // The ACKs the sender dropped as another socket's
+  // (RoceV2TransportStats.staleAckPkts).
+  uint64_t srcStaleAckPkts_{0};
   // When the sender saw its last SEND acked, in ns.
   uint64_t ackedNs_{0};
   // When the receiver's last ACK reached the sender, in ns.
@@ -377,11 +410,14 @@ TEST_F(RoceAckCoalescingTest, ACoalescedAckOfAnEarlierIterationOpensNoWindow) {
 
   EXPECT_TRUE(sendTwoIterations(
       {6 * kPacketBytes, 2 * kPacketBytes},
-      /*secondPostNs=*/20'000,
+      /*secondPostNs=*/kSecondPostAfterLateAckNs,
       /*factor=*/4))
       << "the second iteration's SEND never completed";
   ASSERT_TRUE(lateAckArrivalNs_.has_value());
-  EXPECT_LT(*lateAckArrivalNs_, 20'000);
+  EXPECT_LT(*lateAckArrivalNs_, kSecondPostAfterLateAckNs);
+  EXPECT_EQ(lateAckPsn_, 7U);
+  EXPECT_TRUE(isLateAckCoalesced_);
+  EXPECT_EQ(srcStaleAckPkts_, 1U);
 }
 
 // The same coalesced ACK for PSN 7 comes back 10 us late instead, when the
@@ -401,8 +437,52 @@ TEST_F(RoceAckCoalescingTest, ACoalescedAckOfAnEarlierIterationAcksNoNewPsn) {
       /*factor=*/4));
   ASSERT_TRUE(lateAckArrivalNs_.has_value());
   EXPECT_GT(*lateAckArrivalNs_, secondDataSentNs_.at(8));
+  EXPECT_LT(*lateAckArrivalNs_, secondDataSentNs_.at(1) + kSecondPsn1DelayNs);
+  EXPECT_EQ(lateAckPsn_, 7U);
+  EXPECT_TRUE(isLateAckCoalesced_);
   EXPECT_GT(
       secondDataSentNs_.at(9), secondDataSentNs_.at(1) + kSecondPsn1DelayNs);
+}
+
+// The sender's first iteration ends as its SEND's last packet leaves. The ACK
+// of that SEND comes back 10 us late, after both queue pairs have left and
+// before the second iteration posts, and finds no queue pair under their
+// number. The queue pair it opens has sent nothing, and the second iteration
+// takes it over.
+TEST_F(
+    RoceAckCoalescingTest,
+    AnAckOfAnEarlierIterationThatFindsNoQueuePairIsDropped) {
+  isSenderDoneOnLastPacket_ = true;
+  lateAckExtraDelayNs_ = 10'000;
+
+  EXPECT_TRUE(sendTwoIterations(
+      {kPacketBytes, kPacketBytes},
+      /*secondPostNs=*/kSecondPostAfterLateAckNs,
+      kNoAckCoalescing));
+  ASSERT_TRUE(lateAckArrivalNs_.has_value());
+  EXPECT_LT(*lateAckArrivalNs_, kSecondPostAfterLateAckNs);
+  EXPECT_EQ(lateAckPsn_, 1U);
+  EXPECT_FALSE(isLateAckCoalesced_);
+  EXPECT_EQ(srcStaleAckPkts_, 1U);
+}
+
+// The same late ACK comes back while the second iteration's SEND, whose
+// sequence number is 0 too, waits for its own ACK, which its late PSN 1 holds
+// back. The late ACK completes nothing.
+TEST_F(
+    RoceAckCoalescingTest,
+    AnAckOfAnEarlierIterationCompletesNoLaterMessage) {
+  isSenderDoneOnLastPacket_ = true;
+  lateAckExtraDelayNs_ = 10'000;
+  secondExtraDelayNs_[1] = kSecondPsn1DelayNs;
+
+  ASSERT_TRUE(sendTwoIterations(
+      {kPacketBytes, kPacketBytes}, /*secondPostNs=*/5'000, kNoAckCoalescing));
+  ASSERT_TRUE(lateAckArrivalNs_.has_value());
+  EXPECT_GT(*lateAckArrivalNs_, secondDataSentNs_.at(1));
+  EXPECT_LT(*lateAckArrivalNs_, secondDataSentNs_.at(1) + kSecondPsn1DelayNs);
+  EXPECT_GT(secondAckedNs_, secondDataSentNs_.at(1) + kSecondPsn1DelayNs);
+  EXPECT_EQ(srcStaleAckPkts_, 1U);
 }
 
 TEST_F(RoceAckCoalescingTest, AWindowWithoutAFactorIsRejected) {

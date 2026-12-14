@@ -6,6 +6,7 @@
  */
 
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -15,10 +16,15 @@
 #include <gtest/gtest.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 
+#include "packsim/kernel/sim-context.h"
+#include "packsim/packet/base.h"
+#include "packsim/packet/ptr/PacketPtr.h"
 #include "packsim/packet/roce.h"
 #include "packsim/transport/error-recovery.h"
 #include "packsim/transport/oss_tests/roce-socket-test-fixture.h"
 #include "packsim/transport/roce-base.h"
+#include "packsim/transport/roce-send-info.h"
+#include "packsim/transport/transport.h"
 
 namespace packsim {
 
@@ -142,9 +148,11 @@ class RoceSocketPsnActionTest : public RoceSocketTestBase {
     socket.recv(&followUpMsg_);
   }
 
-  static PacketPtr makeDataPacket(uint32_t seqNum, uint32_t psn, bool ackReq) {
+  PacketPtr makeDataPacket(uint32_t seqNum, uint32_t psn, bool ackReq) const {
     auto pkt = createPacket<PacketType::ROCE>(kMsgBytes);
     auto* rocePkt = pkt.as<RocePacket>();
+    rocePkt->conn = &portLevelConn_;
+    rocePkt->socketLevelConn = &senderConn_;
     rocePkt->setOpcode(/*isFirstPkt=*/true, /*isLastPkt=*/true);
     rocePkt->ackReq = ackReq;
     rocePkt->sequenceNum = seqNum;
@@ -157,6 +165,8 @@ class RoceSocketPsnActionTest : public RoceSocketTestBase {
     for (const auto& pkt : sentPackets_) {
       const auto* rocePkt = pkt.as<RocePacket>();
       if (rocePkt->isAck) {
+        // Every ACK, deferred or a duplicate's too, names the data's sender.
+        EXPECT_EQ(rocePkt->ackedConn, &senderConn_);
         acks.emplace_back(rocePkt->sequenceNum, rocePkt->psn);
       }
     }
@@ -165,6 +175,11 @@ class RoceSocketPsnActionTest : public RoceSocketTestBase {
 
  protected:
   static constexpr uint32_t kMsgBytes = 64;
+  // The connection of the socket that sent every data packet.
+  const IPConnection senderConn_;
+  // The port-level connection each data packet carries in `conn` while
+  // `socketLevelConn` keeps the sender's (Endpoint::routePacket).
+  const IPConnection portLevelConn_;
   // Chosen above the socket's initial expectedPsn_ (1) so onPacketRcvd's
   // duplicate pre-check is skipped and isPsnOk runs exactly once per packet.
   static constexpr uint32_t kFreshPsn = 5;

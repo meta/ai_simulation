@@ -24,6 +24,9 @@ on `main` has the detail.
   (all of them at once when that is 0), standing in for the NVLink segment and
   the per-step work of the ring that the network does not see. Unset, every
   chunk is released at the start, as before.
+- `RoceV2TransportStats.staleAckPkts` (`packsim/if/transport_stats.thrift`):
+  ACKs dropped as naming another queue pair's connection, set only when not 0;
+  its NIC then reports `RoceV2TransportStats` even without loss recovery.
 - `DcqcnConfig.npMinTimeBetweenCnpsUs`: under DCQCN, a NIC port sends at
   most one CNP every that many microseconds over all its queue pairs (per
   queue pair with `npCnpPacingPerQp`). 0 answers every CE-marked packet, as
@@ -323,6 +326,10 @@ on `main` has the detail.
 - In a `RelWithDebInfo` build, the build type getdeps and the GitHub Actions
   workflow use, PackSim's own sources compile at `-O3`, as in `Release`,
   instead of CMake's `-O2`. The dependencies keep their own flags.
+- `RoceSocketBase::isPsnOk` takes the received packet, not its sequence number
+  and PSN, and `emitAckPacket` the connection the ACK names as a fourth
+  argument; an override or a caller must change with them. A socket drops an
+  ACK whose `ackedConn` is not its own, so code that builds ACKs must set it.
 - DCQCN defaults follow NVIDIA's DCQCN documentation (DOCA 3.6): its defaults
   `DcqcnConfig.npMinTimeBetweenCnpsUs` 4 (was 0), `rpAiRate` 5 Mbps (was 1)
   and `rpMinRate` 1 Mbps (was 1.5), and `byteCntEnable`, `rpAlphaFromFirstCnp`
@@ -486,8 +493,16 @@ on `main` has the detail.
   reuses that queue pair's number. That queue pair then counted more PSNs
   acknowledged than it had sent, and its window never opened again. A
   coalesced ACK now moves a queue pair's window only when it acknowledges that
-  queue pair's own data. Runs without a window, and runs where no queue pair
-  reuses the number of an earlier one, give the same results.
+  queue pair's own data. Runs where no queue pair reuses the number of an
+  earlier one give the same results; where a late ACK named no PSN beyond those
+  sent, it had opened the window early, and those runs now give other results.
+- Runs with a DAG schedule no longer abort with "Received ACK with no
+  outstanding sent messages", or complete a message before its own ACK, when
+  the ACK of a finished workload's message reaches a queue pair that took its
+  number, with or without a window: a queue pair now drops every ACK that names
+  another queue pair's connection. A deferred ACK (Go-Back-N with out-of-order
+  delivery and selective gap repair) names the sender of the packet that
+  releases it, so one can still get through.
 - With both `DcqcnConfig.byteCntEnable` and `rpTimersRunWhileLimited`, a DCQCN
   queue pair that went idle below the line rate kept its timers running to the
   end of the run; they now stop once it is back at the line rate, as with

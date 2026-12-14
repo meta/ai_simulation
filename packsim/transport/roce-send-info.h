@@ -49,8 +49,9 @@ struct RoceSendInfo {
   bool coalescedAckReq{false};
   // A coalesced ACK: it acknowledges every PSN below `psn`, completing nothing.
   bool isCoalescedAck{false};
-  // In a coalesced ACK, the connection of the data packets it acknowledges,
-  // which their sending socket built them with (Socket::getConnection).
+  // In an ACK or coalesced ACK, the connection of the socket that sent the data
+  // it acknowledges (Socket::getConnection); a deferred ACK takes the one of
+  // the packet that releases it.
   IPConnection const* ackedConn{nullptr};
   uint32_t writeImmData{0};
   uint32_t sendOrWriteData{0};

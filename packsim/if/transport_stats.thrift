@@ -74,6 +74,10 @@ struct RoceV2TransportStats {
   // Set only for a NIC that runs ZTR-RTT, so that the results of every other
   // configuration stay as they were.
   5: optional ZtrRttStats ztrRtt;
+  // ACKs and coalesced ACKs dropped because they name another queue pair's
+  // connection, typically an earlier queue pair with the same number. Set only
+  // when not 0, so other runs' results are unchanged.
+  6: optional uint64 staleAckPkts;
 }
 
 // Ids 1 and 2 held fields that were removed.
