@@ -320,6 +320,9 @@ on `main` has the detail.
 
 ### Changed
 
+- In a `RelWithDebInfo` build, the build type getdeps and the GitHub Actions
+  workflow use, PackSim's own sources compile at `-O3`, as in `Release`,
+  instead of CMake's `-O2`. The dependencies keep their own flags.
 - DCQCN defaults follow NVIDIA's DCQCN documentation (DOCA 3.6): its defaults
   `DcqcnConfig.npMinTimeBetweenCnpsUs` 4 (was 0), `rpAiRate` 5 Mbps (was 1)
   and `rpMinRate` 1 Mbps (was 1.5), and `byteCntEnable`, `rpAlphaFromFirstCnp`

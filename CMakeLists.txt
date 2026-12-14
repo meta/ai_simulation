@@ -81,6 +81,15 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fcoroutines>)
 endif()
 
+# getdeps and CI build in RelWithDebInfo, which CMake compiles at -O2; packsim's
+# own sources get -O3 there, as in Release. Compile options come after
+# CMAKE_CXX_FLAGS_<CONFIG>, so this -O3 overrides that -O2. Dependencies keep
+# their own flags.
+if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+  add_compile_options(
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:RelWithDebInfo>>:-O3>)
+endif()
+
 # The oldest compilers that build packsim with its dependencies: folly needs
 # GCC 11, and packsim's C++20 needs Clang 16 (parenthesized aggregate
 # initialization). Older ones fail with hundreds of errors instead of this.
