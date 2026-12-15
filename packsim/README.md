@@ -164,28 +164,42 @@ names one and it is installed.
 
 You need Linux, Python 3.10 or newer, git, CMake 3.24 or newer (fbthrift's
 minimum), and GCC 11 or newer or Clang 16 or newer; getdeps provides the rest.
+The lsmr transport also needs GCC 13 or newer, not Clang, and the verbs library
+from rdma-core (see *The lsmr transport* below).
 
-These are the install, build and test commands CI runs on Ubuntu, after a
-`sudo apt-get update`, plus `--build-dir=_build`, which CI leaves out (see
-below):
+These commands, run on Ubuntu after a `sudo apt-get update`, install the
+dependencies, then build and test PackSim with the lsmr transport:
 
 ```sh
 # Install the distribution packages getdeps may use instead of building them.
 sudo python3 build/fbcode_builder/getdeps.py --allow-system-packages \
   install-system-deps --recursive packsim
+# For lsmr: the verbs library, a metaroce checkout and the define naming it.
+sudo apt-get install libibverbs-dev
+git clone https://github.com/facebookincubator/metaroce.git ../metaroce
+lsmr_define="{\"PACKSIM_METAROCE_SOURCE_DIR\": \"$PWD/../metaroce\"}"
 python3 build/fbcode_builder/getdeps.py --allow-system-packages \
-  build --src-dir=. --build-dir=_build packsim
+  build --src-dir=. --build-dir=_build \
+  --extra-cmake-defines "$lsmr_define" packsim
 python3 build/fbcode_builder/getdeps.py --allow-system-packages \
-  test --src-dir=. --build-dir=_build packsim
+  test --src-dir=. --build-dir=_build \
+  --extra-cmake-defines "$lsmr_define" packsim
 ```
+
+On Fedora and CentOS, run `sudo dnf install rdma-core-devel` instead of the
+`apt-get` line. To build without lsmr, skip the three commands after the lsmr
+comment and drop `--extra-cmake-defines "$lsmr_define"` from `build` and
+`test`. The commands that remain are those CI runs on Ubuntu, after a
+`sudo apt-get update`, with `--build-dir=_build` added; CI leaves it out (see
+below).
 
 On Debian and Ubuntu, `install-system-deps` installs the packages with
 `apt-get` and then, as a last and separate step, runs `pip install pex`, which
 PackSim's build does not use. That step fails where pip is not installed, with a
 Python traceback, and where the distribution marks its Python as externally
 managed (PEP 668, as Debian 12 and Ubuntu 23.04 and later do), with
-`!! Failed`. Either way the packages are installed by then: carry on with
-`build`.
+`!! Failed`. Either way the packages are installed by then: carry on with the
+commands after it.
 
 CI also packages the binaries: it runs `install-system-deps` for patchelf as
 well, passes `--project-install-prefix packsim:/usr/local` (and
@@ -259,10 +273,15 @@ fbthrift much older than those may not build it. `CMakeLists.txt` is at the
 **repository root**, not in this directory, so run these from there:
 
 ```sh
-cmake -S . -B _build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake -S . -B _build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DPACKSIM_METAROCE_SOURCE_DIR="$PWD/../metaroce"
 cmake --build _build -j 8
 ctest --test-dir _build
 ```
+
+With `PACKSIM_METAROCE_SOURCE_DIR`, CMake builds the lsmr transport from the
+metaroce checkout cloned as in the getdeps commands above; leave it out to
+build without lsmr.
 
 Pick the job count by memory, not cores: a compile job needs up to about
 1.5 GB. A bare `-j` with CMake's default Makefiles generator starts every
@@ -293,50 +312,46 @@ take about 6 minutes on a recent x86-64 server, over half of it
 configure with
 `-DPACKSIM_HEAVY_TESTS=ON`; `ctest --test-dir _build -L heavy` then runs only
 those four and `ctest --test-dir _build -LE heavy` everything else. With
-getdeps, pass
-`--extra-cmake-defines '{"PACKSIM_HEAVY_TESTS": "ON"}'` to both `build` and
-`test`: getdeps derives its install directory from its flags and looks for the
-build there, so a `test` without the define looks for a build that does not
-exist. getdeps also folds the define into every dependency's build hash, and
-passes it to each one it builds with CMake, so it builds them all again, folly
-and fbthrift included.
+getdeps, add `"PACKSIM_HEAVY_TESTS": "ON"` to the map that
+`--extra-cmake-defines` passes to both `build` and `test`, next to
+`PACKSIM_METAROCE_SOURCE_DIR`: getdeps takes one map, so a second
+`--extra-cmake-defines` would replace the first. getdeps derives its install
+directory from its flags and looks for the build there, so a `test` without the
+define looks for a build that does not exist. getdeps also folds the defines
+into every dependency's build hash, and passes them to each one it builds with
+CMake, so adding one builds them all again, folly and fbthrift included.
 
 ### The lsmr transport
 
 The lsmr transport (`transport/lsmr/`) needs libsoftmetaroce from
 [facebookincubator/metaroce](https://github.com/facebookincubator/metaroce).
-That repository installs no CMake package for the library, so neither build
-above includes lsmr. To build it, give CMake a checkout of the repository:
-
-```sh
-git clone https://github.com/facebookincubator/metaroce.git ../metaroce
-cmake -S . -B _build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DPACKSIM_METAROCE_SOURCE_DIR="$PWD/../metaroce"
-```
+That repository installs no CMake package for the library, so CMake builds lsmr
+only when `PACKSIM_METAROCE_SOURCE_DIR` names a checkout of it, as both builds
+above do. CMake stops with an error when the path is not such a checkout, and
+builds PackSim without lsmr when it is empty. PackSim builds libsoftmetaroce
+with the build rules from that checkout, and builds lsmr's unit tests along
+with its other tests.
 
 lsmr follows libsoftmetaroce's interfaces as they change, so check out the
-metaroce commit from the same date as the PackSim commit you build. PackSim
-builds libsoftmetaroce using the build rules from that checkout. The library
+metaroce commit from the same date as the PackSim commit you build. The library
 needs GCC 13 or newer, Boost 1.78 or newer, glog, and the verbs library from
 rdma-core (`libibverbs-dev` on Debian and Ubuntu, `rdma-core-devel` on Fedora
-and CentOS). PackSim also builds lsmr's unit tests. With getdeps, install the
-verbs library yourself and pass
-`--extra-cmake-defines '{"PACKSIM_METAROCE_SOURCE_DIR": "<checkout>"}'` to both
-`build` and `test`, as for `PACKSIM_HEAVY_TESTS` above. In a build without
-lsmr, a NIC configured with the `lsmr` transport fails when the simulation is
-built.
+and CentOS). getdeps supplies Boost and glog, but not the verbs library. Ubuntu
+24.04's packages meet all four requirements; Ubuntu 22.04's GCC 11 and Boost
+1.74 do not. In a build without lsmr, a NIC configured with the `lsmr`
+transport fails when the simulation is built.
 
 ### Continuous integration
 
-`.github/workflows/getdeps_linux.yml` builds the getdeps path above on
-`ubuntu-24.04` and runs the tests, on every push and pull request against
-`main`. That is the whole matrix, and Linux-only is a decision rather than an
-omission: outside `transport/lsmr/`, which CI does not build, every angled
-include under `packsim/` resolves to one of the seven dependencies, to the C++
-standard library, or to `<fcntl.h>`/`<unistd.h>`/`<sys/resource.h>`, so a job
-on another platform would mostly compile the same code again. It would not be
-a supported build either: `util/memory-usage.cpp`, for one, reads the peak RSS
-from `getrusage` as kibibytes, the unit Linux uses.
+`.github/workflows/getdeps_linux.yml` builds the getdeps path above, without
+lsmr, on `ubuntu-24.04` and runs the tests, on every push and pull request
+against `main`. That is the whole matrix, and Linux-only is a decision rather
+than an omission: outside `transport/lsmr/`, which CI does not build, every
+angled include under `packsim/` resolves to one of the seven dependencies, to
+the C++ standard library, or to `<fcntl.h>`/`<unistd.h>`/`<sys/resource.h>`,
+so a job on another platform would mostly compile the same code again. It would
+not be a supported build either: `util/memory-usage.cpp`, for one, reads the
+peak RSS from `getrusage` as kibibytes, the unit Linux uses.
 
 The workflow file is generated — it says so in its header — so an edit to it
 will be overwritten. Regenerate it instead, from the repository root:
