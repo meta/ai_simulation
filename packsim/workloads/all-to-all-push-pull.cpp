@@ -53,10 +53,50 @@ AllToAllPushPullRank::AllToAllPushPullRank(const WorkloadRankParams& params)
         // @oss-disable
   // @oss-disable
 
+  loadVectorizedSizes(allToAllCfg);
+
   readMsgs_.resize(
       workloadMode_ == workload::thrift::WorkloadMode::PULL ? numRanks_ : 0);
   writeMsgs_.resize(
       workloadMode_ == workload::thrift::WorkloadMode::PUSH ? numRanks_ : 0);
+}
+
+void AllToAllPushPullRank::loadVectorizedSizes(
+    const workload::thrift::AllToAll& allToAllCfg) {
+  if (allToAllCfg.vectorizedSizesBytes()->empty()) {
+    return;
+  }
+  if (!allToAllCfg.msgDelaysNs()->empty()) {
+    throw std::invalid_argument(
+        fmt::format(
+            "Workload {}: a vectorized PUSH or PULL AllToAll takes no "
+            "msgDelaysNs: its ranks post every WRITE or READ when they start",
+            workloadName_));
+  }
+  if (usePxn_) {
+    throw std::invalid_argument(
+        fmt::format(
+            "Workload {}: a vectorized PUSH or PULL AllToAll does not support "
+            "usePxn",
+            workloadName_));
+  }
+  vectorizedSizes_.emplace(*workCfg_, rank_);
+}
+
+uint32_t AllToAllPushPullRank::getSendSize(
+    const uint32_t dstRank,
+    const uint32_t chunk) const {
+  return vectorizedSizes_.has_value()
+      ? vectorizedSizes_->getSendSize(dstRank, chunk)
+      : AllToAllRank::getSendSize(dstRank, chunk);
+}
+
+uint32_t AllToAllPushPullRank::getRecvSize(
+    const uint32_t srcRank,
+    const uint32_t chunk) const {
+  return vectorizedSizes_.has_value()
+      ? vectorizedSizes_->getRecvSize(srcRank, chunk)
+      : AllToAllRank::getRecvSize(srcRank, chunk);
 }
 
 void AllToAllPushPullRank::run() {
@@ -260,6 +300,17 @@ bool AllToAllPushPullRank::complete() {
 }
 
 uint64_t AllToAllPushPullRank::getExpectedBytes() {
+  // Data bytes only — no notify bytes for WRITE/READ operations
+  if (vectorizedSizes_.has_value()) {
+    uint64_t expectedBytes = 0;
+    for (uint32_t peer = 0; peer < numRanks_; ++peer) {
+      if (!isPeerSkipped(peer)) {
+        expectedBytes += vectorizedSizes_->getTotalRecvSize(peer);
+      }
+    }
+    return expectedBytes;
+  }
+
   uint64_t numPeers = 0;
   const uint64_t pxnMultiplier = usePxn_ ? numGpusPerNvDomain_ : 1U;
 
@@ -273,7 +324,6 @@ uint64_t AllToAllPushPullRank::getExpectedBytes() {
     }
   }
 
-  // Data bytes only — no notify bytes for WRITE/READ operations
   const uint64_t dataBytes =
       uint64_t{messageSize_} * numChunks_ * pxnMultiplier;
   return numPeers * dataBytes;

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "packsim/workloads/all-to-all-vectorized-sizes.h"
 #include "packsim/workloads/all-to-all.h"
 
 namespace packsim {
@@ -24,8 +25,8 @@ class VectorizedAllToAllRank : public AllToAllRank {
   void sendNotifies() override;
 
  private:
-  std::vector<uint32_t> sendSizes_;
-  std::vector<uint32_t> recvSizes_;
+  // This rank's row and column of vectorizedSizesBytes.
+  AllToAllVectorizedSizes sizes_;
   std::vector<uint64_t> sendDelays_;
 };
 

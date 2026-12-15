@@ -10,6 +10,11 @@ on `main` has the detail.
 
 ### Added
 
+- An AllToAll with `vectorizedSizesBytes` (`packsim/if/workload.thrift`) runs
+  with `workloadMode` PUSH or PULL as well as SENDRCV: each rank writes to
+  (PUSH) or reads from (PULL) each peer that pair's own size, split over the
+  chunks as in SENDRCV, and expects no notifies. With PUSH or PULL it takes
+  neither `msgDelaysNs` nor `usePxn`. Before, building its ranks failed.
 - The lsmr transport (`packsim/transport/lsmr/`), which runs libsoftmetaroce
   from facebookincubator/metaroce on simulated time. A NIC selects it with the
   `lsmr` field of `TransportConfig` (`packsim/if/transport_config.thrift`), and

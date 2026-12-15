@@ -260,17 +260,11 @@ std::unique_ptr<WorkloadRank> buildWorkloadRank(
           *a2aCfg.workloadMode() == workload::thrift::WorkloadMode::PUSH ||
           *a2aCfg.workloadMode() == workload::thrift::WorkloadMode::PULL;
 
-      if (hasVectorizedSizes && usesPushPullMode) {
-        throw std::invalid_argument(
-            "AllToAll workload cannot have both vectorizedSizesBytes and "
-            "non-SENDRCV workloadMode set. PUSH/PULL modes are not supported "
-            "for vectorized AllToAll workloads.");
-      }
-
-      if (hasVectorizedSizes) {
-        return std::make_unique<VectorizedAllToAllRank>(params);
-      } else if (usesPushPullMode) {
+      // AllToAllPushPullRank runs a vectorized AllToAll as well.
+      if (usesPushPullMode) {
         return std::make_unique<AllToAllPushPullRank>(params);
+      } else if (hasVectorizedSizes) {
+        return std::make_unique<VectorizedAllToAllRank>(params);
       } else {
         return std::make_unique<AllToAllRank>(params);
       }

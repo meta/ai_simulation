@@ -56,7 +56,8 @@ struct AllToAll {
   3: uint32 maxChunksInFlight = 1;
   // Vectorized AllToAll: entry [i][j] is the bytes rank i sends rank j. Empty
   // means a uniform AllToAll of sizeBytes; otherwise a numRanks x numRanks
-  // matrix whose diagonal is 0 (a rank sends nothing to itself).
+  // matrix whose diagonal is 0 (a rank sends nothing to itself). It runs in
+  // every workloadMode; in PUSH and PULL, with neither msgDelaysNs nor usePxn.
   4: list<list<uint32>> vectorizedSizesBytes;
   // msgDelaysNs, is optional, and if provided, must be an array of equal
   // size and shape as the vectorizedSizesBytes array (i.e., this feature

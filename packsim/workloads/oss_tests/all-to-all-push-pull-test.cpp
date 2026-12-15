@@ -85,6 +85,17 @@ class AllToAllPushPullTest : public ::testing::Test {
     return std::move(workCfgs.at(0));
   }
 
+  // A vectorized AllToAll of 3 ranks in 2 chunks. Rank 0 sends 1,000 bytes to
+  // rank 1 and 301 to rank 2, and receives 700 from rank 1 and 90 from rank 2.
+  packsim::workload::thrift::Workload buildVectorizedWorkCfg(
+      const std::string& name,
+      packsim::workload::thrift::WorkloadMode mode) {
+    auto workCfg = buildWorkCfg(name, mode, 3, 2);
+    workCfg.config()->allToAll()->vectorizedSizesBytes() = {
+        {0, 1000, 301}, {700, 0, 5}, {90, 6, 0}};
+    return workCfg;
+  }
+
   packsim::AllToAllPushPullRank createRank(
       packsim::workload::thrift::Workload& workCfg) {
     packsim::WorkloadRankParams params{
@@ -337,6 +348,134 @@ TEST_F(AllToAllPushPullTest, PullModeFirstReadWaitsForStartDelay) {
   scheduler_.run();
 
   EXPECT_THAT(readTimesNs, ElementsAre(kStartDelayNs, kStartDelayNs));
+}
+
+// Rank 0 writes each peer its own size in two chunks, the last chunk taking
+// the remainder: 1,000 bytes to rank 1 as 500 + 500, 301 to rank 2 as
+// 150 + 151.
+TEST_F(AllToAllPushPullTest, PushVectorizedWritesEachPeerItsSize) {
+  auto workCfg = buildVectorizedWorkCfg(
+      "Push_Vectorized", packsim::workload::thrift::WorkloadMode::PUSH);
+  auto rank = createRank(workCfg);
+
+  rank.run();
+  scheduler_.run();
+
+  std::vector<std::pair<uint32_t, uint64_t>> writes;
+  for (const auto* msg :
+       filterMessages(sentMsgs_, /*isWrite=*/true, /*isRead=*/false)) {
+    writes.emplace_back(msg->dstRank, msg->sizeBytes);
+  }
+  const std::vector<std::pair<uint32_t, uint64_t>> expected{
+      {1, 500}, {1, 500}, {2, 150}, {2, 151}};
+  EXPECT_EQ(writes, expected);
+}
+
+// Rank 0 reads from each peer the size that peer sends it: 700 bytes from
+// rank 1 as 350 + 350, 90 from rank 2 as 45 + 45.
+TEST_F(AllToAllPushPullTest, PullVectorizedReadsEachPeersSize) {
+  auto workCfg = buildVectorizedWorkCfg(
+      "Pull_Vectorized", packsim::workload::thrift::WorkloadMode::PULL);
+  auto rank = createRank(workCfg);
+
+  rank.run();
+  scheduler_.run();
+
+  std::vector<std::pair<uint32_t, uint64_t>> reads;
+  for (const auto* msg :
+       filterMessages(recvMsgs_, /*isWrite=*/false, /*isRead=*/true)) {
+    reads.emplace_back(msg->srcRank, msg->sizeBytes);
+  }
+  const std::vector<std::pair<uint32_t, uint64_t>> expected{
+      {1, 350}, {1, 350}, {2, 45}, {2, 45}};
+  EXPECT_EQ(reads, expected);
+}
+
+// In either mode rank 0 expects what its peers send it, 700 + 90 bytes, and
+// no notifies.
+TEST_F(AllToAllPushPullTest, VectorizedExpectedBytesAreWhatPeersSend) {
+  for (const auto mode :
+       {packsim::workload::thrift::WorkloadMode::PUSH,
+        packsim::workload::thrift::WorkloadMode::PULL}) {
+    auto workCfg = buildVectorizedWorkCfg("Vectorized_Bytes", mode);
+    auto rank = createRank(workCfg);
+    EXPECT_EQ(rank.getExpectedBytes(), 790)
+        << "mode=" << folly::to_underlying(mode);
+  }
+}
+
+// Ranks 0 and 1 share an NV domain, so rank 0 writes only to rank 2 and
+// expects only rank 2's 90 bytes.
+TEST_F(AllToAllPushPullTest, PushVectorizedSkipsPeersInItsNvDomain) {
+  auto workCfg = buildVectorizedWorkCfg(
+      "Push_Vectorized_NvDomain",
+      packsim::workload::thrift::WorkloadMode::PUSH);
+  workCfg.rankToNvDomain() = {{0, 0}, {1, 0}, {2, 1}};
+  auto rank = createRank(workCfg);
+
+  rank.run();
+  scheduler_.run();
+
+  std::vector<uint32_t> writeDstRanks;
+  for (const auto* msg :
+       filterMessages(sentMsgs_, /*isWrite=*/true, /*isRead=*/false)) {
+    writeDstRanks.emplace_back(msg->dstRank);
+  }
+  EXPECT_THAT(writeDstRanks, ElementsAre(2, 2));
+  EXPECT_EQ(rank.getExpectedBytes(), 90);
+}
+
+TEST_F(AllToAllPushPullTest, BuilderRoutesVectorizedPushAndPullToThisRank) {
+  for (const auto mode :
+       {packsim::workload::thrift::WorkloadMode::PUSH,
+        packsim::workload::thrift::WorkloadMode::PULL}) {
+    auto workCfg = buildVectorizedWorkCfg("Vectorized_Builder", mode);
+
+    const auto rank = packsim::buildWorkloadRank(
+        &simCtx_, 0, workCfg, 0, smcb_, rmcb_, rccb_);
+
+    EXPECT_NE(dynamic_cast<packsim::AllToAllPushPullRank*>(rank.get()), nullptr)
+        << "mode=" << folly::to_underlying(mode);
+  }
+}
+
+// The ranks post every WRITE when they start, so there is nothing to delay.
+TEST_F(AllToAllPushPullTest, VectorizedWithMsgDelaysThrows) {
+  auto workCfg = buildVectorizedWorkCfg(
+      "Push_Vectorized_Delays", packsim::workload::thrift::WorkloadMode::PUSH);
+  workCfg.config()->allToAll()->msgDelaysNs() = {
+      {0, 10, 10}, {10, 0, 10}, {10, 10, 0}};
+
+  EXPECT_THAT(
+      [&] { createRank(workCfg); },
+      ::testing::ThrowsMessage<std::invalid_argument>(
+          ::testing::HasSubstr("takes no msgDelaysNs")));
+}
+
+TEST_F(AllToAllPushPullTest, VectorizedWithPxnThrows) {
+  auto workCfg = buildVectorizedWorkCfg(
+      "Push_Vectorized_Pxn", packsim::workload::thrift::WorkloadMode::PUSH);
+  workCfg.config()->allToAll()->usePxn() = true;
+
+  EXPECT_THAT(
+      [&] { createRank(workCfg); },
+      ::testing::ThrowsMessage<std::invalid_argument>(
+          ::testing::HasSubstr("does not support usePxn")));
+}
+
+// The sizes are checked as VectorizedAllToAllRank checks them: a rank sends
+// nothing to itself.
+TEST_F(AllToAllPushPullTest, VectorizedWithNonZeroDiagonalThrows) {
+  auto workCfg = buildVectorizedWorkCfg(
+      "Push_Vectorized_Diagonal",
+      packsim::workload::thrift::WorkloadMode::PUSH);
+  workCfg.config()->allToAll()->vectorizedSizesBytes() = {
+      {8, 1000, 301}, {700, 0, 5}, {90, 6, 0}};
+
+  EXPECT_THAT(
+      [&] { createRank(workCfg); },
+      ::testing::ThrowsMessage<std::invalid_argument>(
+          ::testing::HasSubstr("the diagonal must be 0")));
 }
 
 } // namespace packsim

@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <stdexcept>
 
-#include <fmt/format.h>
 #include <folly/logging/xlog.h>
 
 namespace packsim {
@@ -30,46 +29,10 @@ namespace {
 } // namespace
 
 VectorizedAllToAllRank::VectorizedAllToAllRank(const WorkloadRankParams& params)
-    : AllToAllRank(params) {
+    : AllToAllRank(params), sizes_(*workCfg_, rank_) {
   const auto& allToAllCfg = *workCfg_->config()->allToAll();
   const auto& sizes = *allToAllCfg.vectorizedSizesBytes();
   const auto& delays = *allToAllCfg.msgDelaysNs();
-
-  // vectorizedSizesBytes must be a numRanks x numRanks matrix: this rank reads
-  // its send row sizes[rank_][*] and recv column sizes[*][rank_], and the fill
-  // loop below writes sendSizes_/recvSizes_ (both sized to numRanks_) for every
-  // row. A non-square shape would index out of bounds, so validate up front.
-  if (sizes.size() != numRanks_) {
-    throw std::runtime_error(
-        fmt::format(
-            "vectorizedSizesBytes has {} rows but the workload has {} ranks; expected a numRanks x numRanks matrix",
-            sizes.size(),
-            numRanks_));
-  }
-  for (uint32_t i = 0; i < sizes.size(); i++) {
-    if (sizes[i].size() != numRanks_) {
-      throw std::runtime_error(
-          fmt::format(
-              "vectorizedSizesBytes row {} has {} columns but the workload has {} ranks; expected a numRanks x numRanks matrix",
-              i,
-              sizes[i].size(),
-              numRanks_));
-    }
-  }
-
-  // A rank sends nothing to itself, so the diagonal must be zero.
-  for (uint32_t i = 0; i < numRanks_; i++) {
-    if (sizes[i][i] != 0) {
-      throw std::invalid_argument(
-          fmt::format(
-              "Workload {}: vectorizedSizesBytes[{}][{}] is {}, but a rank "
-              "sends nothing to itself, so the diagonal must be 0",
-              workloadName_,
-              i,
-              i,
-              sizes[i][i]));
-    }
-  }
 
   // If msgDelaysNs is populated, ensure that the shape of msgDelaysNs matches
   // the shape of vectorizedSizesBytes
@@ -85,13 +48,8 @@ VectorizedAllToAllRank::VectorizedAllToAllRank(const WorkloadRankParams& params)
     }
   }
 
-  sendSizes_.resize(numRanks_);
-  recvSizes_.resize(numRanks_);
   sendDelays_.resize(numRanks_);
-  for (uint32_t i = 0; i < sizes.size(); i++) {
-    sendSizes_[i] = sizes[rank_][i];
-    recvSizes_[i] = sizes[i][rank_];
-
+  for (uint32_t i = 0; i < numRanks_; i++) {
     if (delays.size() == 0) {
       // If msgDelaysNs is not populated, use 0 as default delay
       sendDelays_[i] = 0;
@@ -103,7 +61,7 @@ VectorizedAllToAllRank::VectorizedAllToAllRank(const WorkloadRankParams& params)
         "a2av rank {} -> {}: sendSize = {}, sendDelay = {}",
         rank_,
         i,
-        sendSizes_[i],
+        sizes_.getTotalSendSize(i),
         sendDelays_[i]);
   }
 }
@@ -111,7 +69,7 @@ VectorizedAllToAllRank::VectorizedAllToAllRank(const WorkloadRankParams& params)
 void VectorizedAllToAllRank::sendNotifies() {
   startTimeNs_ = getTimeNs();
   for (uint32_t peer = 0; peer < numRanks_; peer++) {
-    if (!isPeerSkipped(peer) && recvSizes_[peer] > 0) {
+    if (!isPeerSkipped(peer) && sizes_.getTotalRecvSize(peer) > 0) {
       notify(peer);
     }
   }
@@ -133,8 +91,8 @@ uint64_t VectorizedAllToAllRank::getExpectedBytes() {
     if (isPeerSkipped(peer)) {
       continue;
     }
-    expectedBytes += recvSizes_[peer] * pxnScale;
-    if (sendSizes_[peer] > 0) {
+    expectedBytes += sizes_.getTotalRecvSize(peer) * pxnScale;
+    if (sizes_.getTotalSendSize(peer) > 0) {
       expectedBytes += kNotifyMsgSize;
     }
   }
@@ -144,11 +102,7 @@ uint64_t VectorizedAllToAllRank::getExpectedBytes() {
 uint32_t VectorizedAllToAllRank::getSendSize(
     const uint32_t dstRank,
     const uint32_t chunk) const {
-  const auto totalSize = sendSizes_.at(dstRank);
-  if (chunk < (numChunks_ - 1)) {
-    return totalSize / numChunks_;
-  }
-  return totalSize - (numChunks_ - 1) * (totalSize / numChunks_);
+  return sizes_.getSendSize(dstRank, chunk);
 }
 
 uint64_t VectorizedAllToAllRank::getSendDelay(
@@ -173,11 +127,7 @@ uint64_t VectorizedAllToAllRank::getSendDelay(
 uint32_t VectorizedAllToAllRank::getRecvSize(
     const uint32_t srcRank,
     const uint32_t chunk) const {
-  const auto totalSize = recvSizes_.at(srcRank);
-  if (chunk < (numChunks_ - 1)) {
-    return totalSize / numChunks_;
-  }
-  return totalSize - (numChunks_ - 1) * (totalSize / numChunks_);
+  return sizes_.getRecvSize(srcRank, chunk);
 }
 
 } // namespace packsim
