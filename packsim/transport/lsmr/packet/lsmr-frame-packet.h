@@ -70,10 +70,10 @@ struct LsmrFramePacket : public UdpPacket {
   // The encoded frame, with its mCRC, or null when the packet carries the
   // decoded frame or the receiving transport has taken it.
   std::unique_ptr<folly::IOBuf> encoded;
-  // The NIC port the frame leaves from and the peer's port it arrives at, as
-  // lsmr chose them, or nullopt when the sending NIC's endpoint registered no
-  // ports. The two are equal, because the transport pairs each port only with
-  // the peer's port of the same number.
+  // The NIC port the frame leaves from and the peer's port it is addressed to,
+  // as lsmr chose them, or nullopt when the sending NIC's endpoint registered
+  // no ports. The two are equal, because the transport pairs each port only
+  // with the peer's port of the same number.
   std::optional<uint16_t> egressNicPort;
   std::optional<uint16_t> dstNicPort;
   // Output queue class charged for this frame (0 for data, 1 for ACK),

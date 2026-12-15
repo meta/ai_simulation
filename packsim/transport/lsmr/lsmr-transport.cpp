@@ -497,28 +497,6 @@ uint64_t LsmrTransport::nicRateBps() const {
   return nicBps_ * nicPorts().size();
 }
 
-void LsmrTransport::checkPortsReach(const FlexDeviceId& dst) const {
-  // An endpoint without a port index sets no function, and neither does a test
-  // that drives the transport without an endpoint, even one that registers
-  // ports. Without the function there is nothing to check the ports against.
-  if (!getReachableDstPortsFn_ || peersWithCheckedPorts_.contains(dst)) {
-    return;
-  }
-  for (const uint16_t port : nicPorts()) {
-    if (!getReachableDstPortsFn_(port, dst).contains(port)) {
-      throw std::invalid_argument(
-          fmt::format(
-              "the lsmr transport pairs each NIC port with the peer's port of "
-              "the same number, but port {} of NIC {} does not reach port {} "
-              "of NIC {}",
-              port,
-              id_.toString(),
-              port,
-              dst.toString()));
-    }
-  }
-}
-
 Socket* LsmrTransport::connect(
     const FlexDeviceId& dst,
     uint16_t port,
@@ -533,14 +511,7 @@ Socket* LsmrTransport::connect(
   if (workload != nullptr && !workload->qpnPortConfigs()->empty()) {
     onWorkloadPortConfigs(workload);
   }
-  checkPortsReach(dst);
   LsmrHost& lsmrHost = getOrBuildHost();
-  // Ports may still be registered until the topology is built, which
-  // getOrBuildHost() requires, so the peer is recorded as checked only after
-  // the build.
-  if (getReachableDstPortsFn_) {
-    peersWithCheckedPorts_.emplace(dst);
-  }
   ibv_qp& qp = lsmrHost.createQp();
   const std::vector<uint16_t> nicPortList = nicPorts();
   int result = 0;
@@ -778,7 +749,6 @@ void LsmrTransport::addAvailableNicPort(uint16_t egressNicPort) {
 }
 
 void LsmrTransport::setPortTopology(const PortTopology& topology) {
-  getReachableDstPortsFn_ = topology.reachableDstPorts;
   isEgressPortLiveFn_ = topology.isEgressPortLive;
 }
 

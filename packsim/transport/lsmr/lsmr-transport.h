@@ -15,7 +15,6 @@
 
 #include <folly/CppAttributes.h>
 #include <folly/container/F14Map.h>
-#include <folly/container/F14Set.h>
 #include <folly/system/MemoryMapping.h>
 #include <infiniband/verbs.h>
 #include <libsoftmetaroce/codec/Packet.h>
@@ -76,9 +75,10 @@ namespace packsim::lsmr {
  * address and sets it on the packet as both the egress port and the peer's
  * port; the endpoint then sends the packet from that port instead of
  * choosing one. The receiving transport gives lsmr the addresses of the port
- * the frame left from and of the port it arrived at. A NIC whose endpoint
- * registers no ports has the one port 0, and the endpoint routes its packets
- * itself.
+ * the frame left from and of the port the frame names, which is the port it
+ * arrived at when the wiring meets the assumption under Limitations. A NIC
+ * whose endpoint registers no ports has the one port 0, and the endpoint
+ * routes its packets itself.
  *
  * Flags: lsmr reads its settings from gflags, which are global to the
  * process. Once the topology is built, onTopologyBuilt() writes the flags that
@@ -101,9 +101,18 @@ namespace packsim::lsmr {
  * retransmission timeouts, run on simulated time through SimTimer.
  *
  * Limitations:
- * - The fabric must join each NIC port to the peer's port of the same
- *   number, as planar and fully meshed fabrics do. connect() checks this
- *   when the endpoint has provided its port topology.
+ * - The transport assumes that port p of each NIC reaches port p of every peer
+ *   NIC, as planar wiring (port p of every NIC on plane p) and fully meshed
+ *   wiring both provide. It pairs each port only with the peer's port of the
+ *   same number and does not check the assumption, so a fabric that breaks it
+ *   is not refused. On such a fabric, a switch with no route to the peer drops
+ *   the frame (PacketDropReason::NO_ROUTE), and a switch whose routes do not
+ *   cover the port field delivers it to whichever port of the peer its route
+ *   reaches. The receiving transport takes the port from the frame, not from
+ *   the port it arrived at, and throws when the NIC has no port of that number.
+ *   Other wirings, such as the ones the MetaRoCE transport chooses among, would
+ *   need port pairs chosen from the peer ports that each port reaches, and a
+ *   way to find a frame's local port other than from its destination address.
  * - A NIC has at most libsoftmetaroce::kMaxPorts (16) ports. The transport
  *   adds one port pair per port to each queue pair through ibv_modify_qp,
  *   and lsmr numbers both ports of each pair added this way by the pair's
@@ -211,12 +220,11 @@ class LsmrTransport final : public Transport {
    * @return             The socket, which the transport owns.
    *
    * @throw              std::invalid_argument for a queue pair number that
-   *                     does not fit lsmr's 24-bit queue pair field, or a NIC
-   *                     port that the fabric does not join to the peer's port
-   *                     of the same number. std::runtime_error before
-   *                     onTopologyBuilt(), if lsmr refuses the queue pair, or
-   *                     on the first queue pair if lsmr refuses to set up the
-   *                     NIC's instance or register its regions.
+   *                     does not fit lsmr's 24-bit queue pair field.
+   *                     std::runtime_error before onTopologyBuilt(), if lsmr
+   *                     refuses the queue pair, or on the first queue pair if
+   *                     lsmr refuses to set up the NIC's instance or register
+   *                     its regions.
    */
   Socket* connect(
       const FlexDeviceId& dst,
@@ -275,9 +283,10 @@ class LsmrTransport final : public Transport {
    */
   void addAvailableNicPort(uint16_t egressNicPort) override;
 
-  // Keeps the functions that tell which of a peer's ports each port of this
-  // NIC reaches and whether each port of this NIC has link. connect() checks
-  // the port pairs against the first.
+  // Keeps PortTopology::isEgressPortLive, which tells whether each port of
+  // this NIC has its link up. The transport assumes that port p reaches the
+  // peer's port p (see Limitations), so it ignores reachableDstPorts and
+  // firstHopDstPorts.
   void setPortTopology(const PortTopology& topology) override;
 
   /**
@@ -297,8 +306,6 @@ class LsmrTransport final : public Transport {
       const override;
 
  private:
-  using GetReachableDstPortsFn =
-      std::function<std::set<uint16_t>(uint16_t, const FlexDeviceId&)>;
   using IsEgressPortLiveFn = std::function<bool(uint16_t)>;
 
   // Get the NIC's lsmr instance, which the first successful call builds and
@@ -313,17 +320,6 @@ class LsmrTransport final : public Transport {
   [[nodiscard]] std::vector<uint16_t> nicPorts() const;
   // Get the rate of all the NIC's ports together.
   [[nodiscard]] uint64_t nicRateBps() const;
-  /**
-   * Checks that each of the NIC's ports reaches the peer's port of the same
-   * number. A peer that connect() already recorded as checked is skipped.
-   *
-   * @param dst    The peer NIC.
-   *
-   * @throw        std::invalid_argument if a port does not reach the peer's
-   *               port of the same number. The message names the first such
-   *               port.
-   */
-  void checkPortsReach(const FlexDeviceId& dst) const;
   // Bit i describes nicPorts()[i], matching the host's GID table.
   void updateActivePortSet();
   void sendFrame(LsmrFrame frame);
@@ -378,14 +374,8 @@ class LsmrTransport final : public Transport {
   // The ports the endpoint registered. Empty when it registered none: the NIC
   // then has the one port 0, and its frames name no port.
   std::set<uint16_t> availableNicPorts_;
-  // Which of a peer's ports each port of this NIC reaches, if the endpoint
-  // told the transport.
-  GetReachableDstPortsFn getReachableDstPortsFn_;
   // Whether each local egress NIC port currently has its link up, if supplied.
   IsEgressPortLiveFn isEgressPortLiveFn_;
-  // The peers whose ports connect() checked against the ports of the NIC's
-  // built lsmr instance; never iterated.
-  folly::F14FastSet<FlexDeviceId> peersWithCheckedPorts_;
   // Keyed by the 24-bit queue pair number lsmr assigned; never iterated.
   folly::F14FastMap<uint32_t, LsmrQp*> qpByLsmrNumber_;
   packsim::thrift::LsmrTransportStats stats_;

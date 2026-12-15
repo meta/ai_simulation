@@ -96,9 +96,13 @@ The omissions are deliberate, not accidental:
   and the field has no effect there, although `examples/incast-2host.json` sets
   it. RoCEv2 never queries the port-reachability tracer the topology builds for
   port-addressed endpoints, which is why they must all use one `portIdx`. lsmr
-  does: it pairs each NIC port with the peer's port of the same number, spreads
-  a queue pair's frames over those pairs, and checks with the tracer that the
-  fabric connects each pair.
+  does not query it either: lsmr pairs each NIC port with the peer's port of
+  the same number, spreads a queue pair's frames over those pairs, and assumes
+  that the fabric connects each pair, as planar and fully meshed wiring do. A
+  fabric that does not connect each pair is not refused: a switch with no route
+  to the peer drops the frame as `NO_ROUTE`, and a switch whose routes do not
+  cover the port field delivers it to whichever port of the peer its route
+  reaches, where lsmr handles it as the port the frame names.
 - **No data in some result fields.** `WorkloadResult.rankToHost`,
   `childrenResults` and `batchWorkloadResult`, `SimulationStats.workloadEvents`,
   `SimulationResult.requestStats` and `Switch.egressQueues`

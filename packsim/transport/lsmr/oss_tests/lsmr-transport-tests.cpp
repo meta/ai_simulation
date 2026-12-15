@@ -1434,40 +1434,8 @@ TEST_F(LsmrTransportTest, APortRegisteredAfterTheTopologyIsBuiltIsRefused) {
       << "the transport wrote lsmr's rate flag from the NIC's ports";
 }
 
-TEST_F(LsmrTransportTest, APortTheFabricDoesNotJoinToTheSamePeerPortIsRefused) {
+TEST_F(LsmrTransportTest, AQueuePairMadeBeforeTheTopologyIsBuiltIsRefused) {
   start(packsim::thrift::LsmrTransportConfig());
-  for (Side& side : sides_) {
-    side.transport->addAvailableNicPort(0);
-    side.transport->addAvailableNicPort(1);
-  }
-  // Each port reaches only the peer's other port.
-  sides_[kA].transport->setPortTopology(
-      Transport::PortTopology{
-          .reachableDstPorts = [](uint16_t srcPort, const FlexDeviceId&) {
-            return std::set<uint16_t>{static_cast<uint16_t>(1 - srcPort)};
-          }});
-  finishTopology();
-  EXPECT_THAT(
-      [&] { (void)socketOf(kA); },
-      ThrowsMessage<std::invalid_argument>(HasSubstr("does not reach port 0")))
-      << "the transport pairs each port with the peer's port of the same "
-         "number, which a crossed fabric cannot carry";
-}
-
-TEST_F(
-    LsmrTransportTest,
-    APortAddedAfterARefusedQueuePairIsCheckedAgainstThePeer) {
-  start(packsim::thrift::LsmrTransportConfig());
-  // B has both ports, so the NICs have the same rate once A has them too.
-  sides_[kB].transport->addAvailableNicPort(0);
-  sides_[kB].transport->addAvailableNicPort(1);
-  sides_[kA].transport->addAvailableNicPort(0);
-  // Every port reaches only the peer's port 0.
-  sides_[kA].transport->setPortTopology(
-      Transport::PortTopology{
-          .reachableDstPorts = [](uint16_t, const FlexDeviceId&) {
-            return std::set<uint16_t>{0};
-          }});
   EXPECT_THAT(
       [&] {
         (void)sides_[kA].transport->findOrMakeSocket(
@@ -1475,15 +1443,30 @@ TEST_F(
       },
       ThrowsMessage<std::runtime_error>(
           HasSubstr("before its topology was built")))
-      << "precondition: port 0 reaches the peer, and the NIC's topology is "
-         "not built yet";
-  sides_[kA].transport->addAvailableNicPort(1);
-  finishTopology();
-  EXPECT_THAT(
-      [&] { (void)socketOf(kA); },
-      ThrowsMessage<std::invalid_argument>(HasSubstr("does not reach port 1")))
-      << "a port registered after a refused queue pair is checked against "
-         "the peer too";
+      << "lsmr's flags for the run are written only when the topology is "
+         "built";
+}
+
+TEST_F(LsmrTransportTest, TheTransportDoesNotQueryPortReachability) {
+  start(packsim::thrift::LsmrTransportConfig());
+  for (Side& side : sides_) {
+    side.transport->addAvailableNicPort(0);
+    side.transport->addAvailableNicPort(1);
+  }
+  int queries = 0;
+  const auto countQuery = [&queries](uint16_t, const FlexDeviceId&) {
+    ++queries;
+    return std::set<uint16_t>{};
+  };
+  sides_[kA].transport->setPortTopology(
+      Transport::PortTopology{
+          .reachableDstPorts = countQuery, .firstHopDstPorts = countQuery});
+
+  (void)socketOf(kA);
+
+  EXPECT_EQ(queries, 0)
+      << "the transport assumes that port p reaches the peer's port p, so "
+         "making a queue pair walks no fabric";
 }
 
 TEST_F(LsmrTransportTest, SingleOwnerTxIsDisabledOnceTheTopologyIsBuilt) {

@@ -542,9 +542,8 @@ TEST_F(LsmrTransportE2eTest, OneAndFourPdesThreadsGiveTheSameRun) {
 }
 
 TEST_F(LsmrTransportE2eTest, OneAndFourPdesThreadsGiveTheSameRunOnFourPlanes) {
-  // Only a NIC with registered ports checks its port pairs, once per peer,
-  // and names a port on each packet, so this run covers that work on the
-  // worker threads.
+  // Only a NIC with registered ports names a port on each packet, so this run
+  // covers that work on the worker threads.
   planes_ = 4;
   ASSERT_NO_FATAL_FAILURE(expectOneAndFourPdesThreadsGiveTheSameRun());
 }
