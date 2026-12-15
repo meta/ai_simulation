@@ -130,8 +130,11 @@ bool isChannelLess(const MessageEnd& a, const MessageEnd& b) noexcept {
 
 } // namespace
 
+// Ranks exchange only the messages of their programs and never send a notify,
+// so a rank posts no notify receive.
 DataflowRank::DataflowRank(const WorkloadRankParams& params)
-    : WorkloadRank(params), program_(getProgram(*workCfg_, rank_)) {
+    : WorkloadRank(params, WithoutNotifyReceives{}),
+      program_(getProgram(*workCfg_, rank_)) {
   this->setOnRequestAckedCallback(
       [this](Message* msg) { onMessageDone(msg->dstRank, *msg); });
   this->setOnRequestReceivedCallback(

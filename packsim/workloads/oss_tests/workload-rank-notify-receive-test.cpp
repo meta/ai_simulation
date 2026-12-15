@@ -55,8 +55,9 @@ class IdleRank : public WorkloadRank {
 
 /**
  * Rank 0 of two, with a data QP and a notify QP to rank 1. When it is built,
- * the rank posts one notify receive from rank 1, as every rank does for each
- * peer. The fixture counts every receive the rank posts.
+ * the rank posts one notify receive from rank 1, as a rank built with the
+ * public WorkloadRank constructor does for each peer. The fixture counts every
+ * receive the rank posts.
  */
 class WorkloadRankNotifyReceiveTest : public ::testing::Test {
  protected:

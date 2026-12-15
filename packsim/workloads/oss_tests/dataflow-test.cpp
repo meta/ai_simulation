@@ -29,12 +29,14 @@
 #include "packsim/workloads/dataflow.h"
 #include "packsim/workloads/oss_tests/rank-harness.h"
 #include "packsim/workloads/rank/workload-profiler.h"
+#include "packsim/workloads/rank/workload-rank.h"
 
 namespace wt = packsim::workload::thrift;
 
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
+using ::testing::Ne;
 using ::testing::Pair;
 using ::testing::ThrowsMessage;
 using ::testing::UnorderedElementsAre;
@@ -595,6 +597,30 @@ TEST_F(DataflowTest, ChannelsUseDistinctQueuePairs) {
   validateStats();
   ASSERT_EQ(sentBy_.at(0).size(), 2U);
   EXPECT_NE(sentBy_.at(0).at(0).localQpn, sentBy_.at(0).at(1).localQpn);
+}
+
+// A DataflowTest that records the connection message id of every receive a
+// rank posts.
+class DataflowPostedReceivesTest : public DataflowTest {
+ protected:
+  void recvMessage(Message* msg) override {
+    postedIds_.emplace_back(msg->connectionMessageId);
+    DataflowTest::recvMessage(msg);
+  }
+
+  // The connection message ids of the posted receives, in posting order.
+  std::vector<uint32_t> postedIds_;
+};
+
+TEST_F(DataflowPostedReceivesTest, RanksPostNoNotifyReceive) {
+  // The pair gets a notify queue pair, but neither rank posts a receive on it:
+  // rank 1's RECV is the only receive of the run.
+  setPair();
+
+  run();
+
+  validateStats();
+  EXPECT_THAT(postedIds_, ElementsAre(Ne(kNotifyConnectionMessageId)));
 }
 
 TEST_F(DataflowTest, GetChannelCountsTakesTheHighestChannelOfEitherRank) {

@@ -460,6 +460,16 @@ on `main` has the detail.
   assigned, and `createPacket` no longer writes the type.
 - `EthernetChannel::sendPacket()` in `packsim/link-layer/eth-channel.h` takes
   as `dst` only one of the channel's two ports, and needs both attached.
+- A `Dataflow` rank no longer posts a receive for the notify message, which no
+  Dataflow rank sends. The transport then never creates the notify queue pair
+  of a Dataflow rank pair, so a NIC's `perDestStats` loses one all-zero row per
+  rank and peer, and a DCQCN run with `rpAlphaFromFirstCnp` false no longer
+  runs the timers of those queue pairs. Every queue pair that NIC creates
+  later, for any workload, takes a different UDP source port, and a transport
+  that draws from the node's random generator when it creates a connection, as
+  TCP with BBR does, makes fewer draws. Where switches or endpoints pick a link
+  by hashing the source port, such runs can change as they would with another
+  seed.
 
 ### Deprecated
 

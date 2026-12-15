@@ -25,6 +25,15 @@ using packsim::workload::thrift::NicPairToQPNList;
 using packsim::workload::thrift::QPNPair;
 
 WorkloadRank::WorkloadRank(const WorkloadRankParams& params)
+    : WorkloadRank(params, WithoutNotifyReceives{}) {
+  for (const auto& peer : getPeers()) {
+    postRecvNotify(peer);
+  }
+}
+
+WorkloadRank::WorkloadRank(
+    const WorkloadRankParams& params,
+    WithoutNotifyReceives /*unused*/)
     : onRankComplete_(params.rccb),
       sendMessageFn_(params.smcb),
       recvMessageFn_(params.rmcb),
@@ -71,9 +80,6 @@ WorkloadRank::WorkloadRank(const WorkloadRankParams& params)
   }
 
   buildQpSelection();
-  for (const auto& peer : getPeers()) {
-    postRecvNotify(peer);
-  }
 }
 
 void WorkloadRank::buildQpSelection() {

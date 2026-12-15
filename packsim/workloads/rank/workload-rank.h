@@ -79,6 +79,24 @@ struct WorkloadRankParams {
 
 class WorkloadRank {
  public:
+  /**
+   * Build the rank and post a notify receive from every peer it has a QP with
+   * (getPeers()), so that the first notify() of each peer finds one.
+   *
+   * @param params                 The rank's workload, rank number and
+   *                               callbacks.
+   *
+   * @throw std::runtime_error     If the workload's explicit staggered start
+   *                               times are not one per rank, or it has no
+   *                               nicQpnPairMap and its non-empty qpnPairMap
+   *                               does not list this rank.
+   * @throw std::invalid_argument  If its channelSettings needs more QPs to a
+   *                               peer than its qpnPairMap lists.
+   * @throw std::out_of_range      If its rankToIdList does not list this rank,
+   *                               a peer, or the NIC of a peer's notify QP, or
+   *                               its nicQpnPairMap lists a peer with no NIC
+   *                               pair.
+   */
   explicit WorkloadRank(const WorkloadRankParams& params);
   virtual ~WorkloadRank() = default;
   virtual void run() = 0;
@@ -236,6 +254,24 @@ class WorkloadRank {
   }
 
  protected:
+  // Selects the constructor that posts no notify receive.
+  struct WithoutNotifyReceives {};
+
+  /**
+   * Build the rank as the public constructor does, but post no notify
+   * receive: for a workload whose ranks never call notify(), a notify receive
+   * would stay posted until the run ends.
+   *
+   * @param params                 The rank's workload, rank number and
+   *                               callbacks.
+   *
+   * @throw std::runtime_error     If the workload's explicit staggered start
+   *                               times are not one per rank.
+   * @throw std::invalid_argument  If its channelSettings needs more QPs to a
+   *                               peer than its qpnPairMap lists.
+   */
+  WorkloadRank(const WorkloadRankParams& params, WithoutNotifyReceives);
+
   // Mark the rank completed, then raise the rank-complete event. Protected
   // because every concrete rank completes through it; the callback member is
   // read nowhere else.
