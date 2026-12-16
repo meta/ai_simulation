@@ -141,6 +141,24 @@ Please leave both alone; `CONTRIBUTING.md` explains why.
 
 ## Building
 
+PackSim builds on Linux with CMake, in one of two ways:
+
+- **getdeps** downloads and builds the dependencies. CI builds this way, and it
+  is the easier start.
+- **Plain CMake** builds against dependencies you have already installed.
+
+Both put the executables in `_build` at the repository root, as `_build/packsim`
+and `_build/packsim-replay`. Every command below runs from that root.
+
+### Requirements
+
+- Linux, Python 3.10 or newer, git, CMake 3.24 or newer (fbthrift's minimum),
+  and GCC 11 or newer or Clang 16 or newer.
+- For the lsmr transport, GCC 13 or newer (not Clang), Boost 1.78 or newer, the
+  verbs library and a metaroce checkout; the build steps below install the
+  verbs library and clone metaroce. Ubuntu 24.04 meets the compiler and Boost
+  requirements; Ubuntu 22.04 does not.
+
 PackSim links seven third-party libraries directly, all permissively licensed:
 
 [Boost](https://www.boost.org/) (headers only) ·
@@ -152,32 +170,43 @@ PackSim links seven third-party libraries directly, all permissively licensed:
 [magic_enum](https://github.com/Neargye/magic_enum)
 
 fbthrift is used for code generation and serialization only — PackSim declares
-no Thrift services — so its RPC stack is not required.
+no Thrift services — so its RPC stack is not required. The lsmr transport adds
+three more, each under its own licence: [glog](https://github.com/google/glog),
+the verbs library from [rdma-core](https://github.com/linux-rdma/rdma-core), and
+libsoftmetaroce from
+[facebookincubator/metaroce](https://github.com/facebookincubator/metaroce),
+which PackSim compiles into its own build.
 
-The easiest way to get all seven is `getdeps`. It ships in this repository
-under `build/fbcode_builder/`, so it runs on a fresh clone. It builds folly and
-fbthrift from source at the revisions pinned in `build/deps/github_hashes/`,
-and the other five at the versions its manifests in
-`build/fbcode_builder/manifests/` name. With `--allow-system-packages`, as
-below, it uses a distribution package instead wherever a dependency's manifest
-names one and it is installed.
+### Build with getdeps
 
-You need Linux, Python 3.10 or newer, git, CMake 3.24 or newer (fbthrift's
-minimum), and GCC 11 or newer or Clang 16 or newer; getdeps provides the rest.
-The lsmr transport also needs GCC 13 or newer, not Clang, and the verbs library
-from rdma-core (see *The lsmr transport* below).
+getdeps ships in this repository under `build/fbcode_builder/`. It builds folly
+and fbthrift at the revisions pinned in `build/deps/github_hashes/`, and builds
+the rest or takes them from the distribution's packages. It does not provide
+the verbs library, so for the lsmr transport, install it first. On Debian,
+Ubuntu and distributions based on them, refresh the package lists and install
+it:
 
-These commands, run on Ubuntu after a `sudo apt-get update`, install the
-dependencies, then build and test PackSim with the lsmr transport:
+```sh
+sudo apt-get update
+sudo apt-get install libibverbs-dev
+```
+
+On Fedora, RHEL, CentOS Stream, AlmaLinux and Rocky Linux:
+
+```sh
+sudo dnf install rdma-core-devel
+```
+
+The rest is the same on every distribution:
 
 ```sh
 # Install the distribution packages getdeps may use instead of building them.
 sudo python3 build/fbcode_builder/getdeps.py --allow-system-packages \
   install-system-deps --recursive packsim
-# For lsmr: the verbs library, a metaroce checkout and the define naming it.
-sudo apt-get install libibverbs-dev
+# For lsmr: a metaroce checkout and the define naming it.
 git clone https://github.com/facebookincubator/metaroce.git ../metaroce
 lsmr_define="{\"PACKSIM_METAROCE_SOURCE_DIR\": \"$PWD/../metaroce\"}"
+# Build the dependencies and PackSim, then run PackSim's tests.
 python3 build/fbcode_builder/getdeps.py --allow-system-packages \
   build --src-dir=. --build-dir=_build \
   --extra-cmake-defines "$lsmr_define" packsim
@@ -186,91 +215,59 @@ python3 build/fbcode_builder/getdeps.py --allow-system-packages \
   --extra-cmake-defines "$lsmr_define" packsim
 ```
 
-On Fedora and CentOS, run `sudo dnf install rdma-core-devel` instead of the
-`apt-get` line. To build without lsmr, skip the three commands after the lsmr
-comment and drop `--extra-cmake-defines "$lsmr_define"` from `build` and
-`test`. The commands that remain are those CI runs on Ubuntu, after a
-`sudo apt-get update`, with `--build-dir=_build` added; CI leaves it out (see
-below).
+To build without lsmr, leave out the verbs library (on Debian and Ubuntu, keep
+`sudo apt-get update`), the two commands after the lsmr comment, and
+`--extra-cmake-defines "$lsmr_define"` in `build` and `test`. What remains is
+what CI runs on Ubuntu, apart from `--build-dir=_build`. A successful `build`
+ends quietly; a command that fails ends with `!! Failed`.
 
-On Debian and Ubuntu, `install-system-deps` installs the packages with
-`apt-get` and then, as a last and separate step, runs `pip install pex`, which
-PackSim's build does not use. That step fails where pip is not installed, with a
-Python traceback, and where the distribution marks its Python as externally
-managed (PEP 668, as Debian 12 and Ubuntu 23.04 and later do), with
-`!! Failed`. Either way the packages are installed by then: carry on with the
-commands after it.
+- **Pass the same flags to `build` and `test`.** getdeps finds the build from
+  its flags, so a `test` with other flags looks for a build that does not
+  exist.
+- **`install-system-deps`** installs the packages with `dnf` on Fedora and the
+  RHEL family and with `apt-get` on Debian and Ubuntu. On Debian and Ubuntu it
+  then runs `pip install pex`, which PackSim does not use and which fails where
+  pip is missing or Python is externally managed (PEP 668, as on Debian 12 and
+  Ubuntu 23.04 and later). The packages are installed by then, so carry on.
+- **Disk.** getdeps keeps about 13 GB in a scratch directory under `$TMPDIR`,
+  or `/tmp`, which `getdeps.py show-scratch-dir` prints. Where `/tmp` is a
+  RAM-backed tmpfs, as on Fedora, Arch, Debian 13 and Ubuntu 25.10 and later,
+  and the machine has less than 32 GB of RAM, export `TMPDIR` as a directory on
+  disk before the first command.
+- **Memory.** In a container with a memory limit, add `--num-jobs N` to `build`
+  and `test`, with about one job for every 3 GB.
+- **CMake options** (see *CMake options* below) go in the same JSON map as
+  `PACKSIM_METAROCE_SOURCE_DIR`, for example
+  `{"PACKSIM_METAROCE_SOURCE_DIR": "...", "PACKSIM_HEAVY_TESTS": "ON"}`.
+  getdeps takes one map, so a second `--extra-cmake-defines` would replace the
+  first. It also passes the map to every dependency it builds with CMake, so
+  any change to the map, adding lsmr's define too, rebuilds them all, folly and
+  fbthrift among them.
 
-CI also packages the binaries: it runs `install-system-deps` for patchelf as
-well, passes `--project-install-prefix packsim:/usr/local` (and
-`--build-type RelWithDebInfo`, the default) to both `build` and `test`, and runs
-`fixup-dyn-deps` between them.
+#### Choosing the libsoftmetaroce commit
 
-Pass the same flags to every command: getdeps derives its install directory
-from all of them but `--build-dir` and looks for the build there, so a `test`
-with different flags looks for a build that does not exist. Give `test` the
-same `--build-dir` as `build` too: without it, `test` looks for the build tree
-in getdeps' scratch directory instead of `_build`.
-Leaving out `--allow-system-packages` makes getdeps build more of the
-dependencies from source, which is slower, but not all of them: on Linux it
-always uses the system OpenSSL (`build/fbcode_builder/manifests/openssl`), so
-the `install-system-deps` step is still needed. A successful `build` ends
-quietly after the install step; when a build command fails, it ends with
-`!! Failed`.
-
-getdeps keeps everything it downloads and builds — about 13 GB for this build
-and its tests — in a scratch directory under `$TMPDIR`, or `/tmp` when that is
-unset, apart from PackSim's own build tree, a few gigabytes of that, which
-`--build-dir=_build` puts in `_build`. On a machine with a `mkscratch` command,
-getdeps asks it for the scratch directory instead; `getdeps.py show-scratch-dir`
-prints the directory either way. Where `/tmp` is a RAM-backed tmpfs capped at
-half of memory, as on Fedora, Arch, Debian 13 and Ubuntu 25.10 and later, a
-machine with less than 32 GB of RAM can run out of space partway through. Put
-it on disk instead: export `TMPDIR` before the first command, or add the same
-`--scratch-path <dir>` to every command except the `sudo` one, which would
-create `<dir>` owned by root.
-
-getdeps sizes its parallelism from the host's memory and cores. Inside a
-container with a lower memory limit, add `--num-jobs N` to the same commands,
-with about one job for every 3 GB the container may use.
-
-`--build-dir=_build` makes getdeps build PackSim in `_build`, the build
-directory of the plain CMake build below, so the executables end up at
-`_build/packsim` and `_build/packsim-replay` whichever way you build. Without
-it, getdeps builds PackSim in its scratch directory too, under a name that
-carries a hash of its flags. The two builds share `_build`: every getdeps
-`build` reconfigures it with getdeps' own settings, so delete `_build` before
-going back to a plain CMake build against dependencies you installed yourself.
-getdeps also installs the two executables, in the bin subdirectory of the
-directory this prints:
+PackSim compiles libsoftmetaroce from the metaroce checkout, so the commit
+checked out there is the libsoftmetaroce version it builds. lsmr follows
+libsoftmetaroce's interfaces as they change, so PackSim's `main` builds with
+metaroce's `main`. To build an older PackSim commit, check out the metaroce
+commit from the same date; to try a particular libsoftmetaroce change, check out
+its commit. Then build again:
 
 ```sh
-python3 build/fbcode_builder/getdeps.py --allow-system-packages \
-  show-inst-dir --src-dir=. packsim
+git -C ../metaroce checkout <commit>
 ```
 
-Note that `getdeps` resolves the full transitive set, not just the seven above
-— it builds folly and fbthrift from source, so it pulls their dependencies too.
-Some of those are copyleft, among them `libdwarf`, `libaio` and `libiberty`,
-which folly uses and PackSim's own code does not. getdeps builds folly as a
-static library, so those three are also on the link line of the PackSim
-executables it produces. It takes them from the distribution's packages where
-`--allow-system-packages` finds them, and otherwise builds them, `libiberty`
-from the GNU binutils tarball. None of these libraries is part of this
-repository, and each keeps its own licence. The CMake path below does not fetch
-or build them, though a folly you already have installed may still have been
-built against them. List the whole set before you build either way:
+The define names the same directory as before, so getdeps does not rebuild the
+other dependencies. To return to the newest `main`, run
+`git -C ../metaroce checkout main` and then `git -C ../metaroce pull`.
 
-```sh
-python3 build/fbcode_builder/getdeps.py list-deps --src-dir=. packsim
-```
+### Build with CMake
 
-If you would rather use dependencies you already have installed, this is an
-ordinary CMake project. It requires C++20 and builds out of tree. folly and
-fbthrift change quickly and PackSim follows them closely: getdeps builds it at
-the revisions pinned in `build/deps/github_hashes/`, and an installed folly or
-fbthrift much older than those may not build it. `CMakeLists.txt` is at the
-**repository root**, not in this directory, so run these from there:
+This builds against the libraries listed in *Requirements*, installed where
+CMake finds them. PackSim follows folly and fbthrift closely, so an installed
+folly or fbthrift much older than the revisions pinned in
+`build/deps/github_hashes/` may not build it. For the lsmr transport, install
+the verbs library and clone metaroce as in *Build with getdeps*, then:
 
 ```sh
 cmake -S . -B _build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -279,79 +276,79 @@ cmake --build _build -j 8
 ctest --test-dir _build
 ```
 
-With `PACKSIM_METAROCE_SOURCE_DIR`, CMake builds the lsmr transport from the
-metaroce checkout cloned as in the getdeps commands above; leave it out to
-build without lsmr.
+To build without lsmr, leave out `PACKSIM_METAROCE_SOURCE_DIR`.
 
-Pick the job count by memory, not cores: a compile job needs up to about
-1.5 GB. A bare `-j` with CMake's default Makefiles generator starts every
-compile at once, and the build then needs about 90 GB.
+- **Pick the job count by memory, not cores.** A compile job needs up to about
+  1.5 GB, and a bare `-j` with CMake's default Makefiles generator starts every
+  compile at once, which needs about 90 GB.
+- **Build into `_build`, not `build`.** `build/` is part of the repository and
+  holds `fbcode_builder` and the dependency pins.
+- **Delete `_build` before going back from getdeps to plain CMake.** Every
+  getdeps `build` reconfigures `_build` with getdeps' own settings.
 
-Build into `_build`, not `build` — `build/` is part of the repository and holds
-`fbcode_builder` and the dependency pins, so a `rm -rf build` on a CMake output
-directory placed there would take `getdeps.py` with it.
+#### CMake options
 
-`find_package` for gflags and googletest runs in module mode against the
-find-modules under `build/fbcode_builder/CMake`, which `CMakeLists.txt` adds to
-`CMAKE_MODULE_PATH` for you — no flag needed.
-
-`-DBUILD_TESTS=OFF` skips the unit-test executables, which are most of the
-build. `-DBUILD_DEMOS=OFF` skips `coro_demo`, a small standalone example of the
-coroutine primitives in `kernel/coro/`.
-
-With GCC or Clang on Linux, the unit-test executables are built without debug
-info outside a `Debug` build, which keeps a `RelWithDebInfo` build tree to a few
-gigabytes instead of close to twenty. Other toolchains, the library and every
-other binary keep theirs. To step through a failing test in a debugger,
-configure with `-DPACKSIM_TEST_DEBUG_INFO=ON` or build `Debug`.
-
-Four parallel-QP workload tests are built but not run by default, so ctest
-lists them as `Not Run (Disabled)`. Each runs on about one core; together they
-take about 6 minutes on a recent x86-64 server, over half of it
-`all-reduce-parallel-qp-test`, and none peaks above 2 GiB. To run them,
-configure with
-`-DPACKSIM_HEAVY_TESTS=ON`; `ctest --test-dir _build -L heavy` then runs only
-those four and `ctest --test-dir _build -LE heavy` everything else. With
-getdeps, add `"PACKSIM_HEAVY_TESTS": "ON"` to the map that
-`--extra-cmake-defines` passes to both `build` and `test`, next to
-`PACKSIM_METAROCE_SOURCE_DIR`: getdeps takes one map, so a second
-`--extra-cmake-defines` would replace the first. getdeps derives its install
-directory from its flags and looks for the build there, so a `test` without the
-define looks for a build that does not exist. getdeps also folds the defines
-into every dependency's build hash, and passes them to each one it builds with
-CMake, so adding one builds them all again, folly and fbthrift included.
+| Option | Default | Effect |
+|---|---|---|
+| `BUILD_TESTS` | `ON` | Build the unit-test executables, which are most of the build |
+| `BUILD_DEMOS` | `ON` | Build `coro_demo`, a small example of the coroutine primitives in `kernel/coro/` |
+| `PACKSIM_TEST_DEBUG_INFO` | `OFF` | Keep debug info in the unit-test executables outside a `Debug` build, for a debugger. With GCC or Clang on Linux they are otherwise built without it, which keeps a `RelWithDebInfo` build tree to a few gigabytes instead of close to twenty |
+| `PACKSIM_HEAVY_TESTS` | `OFF` | Also run the four parallel-QP workload tests, which are always built: about 6 minutes together on a recent x86-64 server, each on one core and under 2 GiB. Without it, ctest lists them as `Not Run (Disabled)`. `ctest --test-dir _build -L heavy` runs only them, and `-LE heavy` everything else |
+| `PACKSIM_METAROCE_SOURCE_DIR` | empty | The metaroce checkout to build the lsmr transport against. Empty: PackSim builds without lsmr |
 
 ### The lsmr transport
 
-The lsmr transport (`transport/lsmr/`) needs libsoftmetaroce from
+The lsmr transport (`transport/lsmr/`) runs libsoftmetaroce from
 [facebookincubator/metaroce](https://github.com/facebookincubator/metaroce).
 That repository installs no CMake package for the library, so CMake builds lsmr
 only when `PACKSIM_METAROCE_SOURCE_DIR` names a checkout of it, as both builds
-above do. CMake stops with an error when the path is not such a checkout, and
-builds PackSim without lsmr when it is empty. PackSim builds libsoftmetaroce
-with the build rules from that checkout, and builds lsmr's unit tests along
-with its other tests.
+above do. PackSim compiles libsoftmetaroce into its own build, with the build
+rules from that checkout, and builds lsmr's unit tests along with its other
+tests.
 
-lsmr follows libsoftmetaroce's interfaces as they change, so check out the
-metaroce commit from the same date as the PackSim commit you build. The library
-needs GCC 13 or newer, Boost 1.78 or newer, glog, and the verbs library from
-rdma-core (`libibverbs-dev` on Debian and Ubuntu, `rdma-core-devel` on Fedora
-and CentOS). getdeps supplies Boost and glog, but not the verbs library. Ubuntu
-24.04's packages meet all four requirements; Ubuntu 22.04's GCC 11 and Boost
-1.74 do not. In a build without lsmr, a NIC configured with the `lsmr`
-transport fails when the simulation is built.
+- A path that is not a metaroce checkout stops CMake with an error.
+- A compiler other than GCC 13 or newer stops CMake with an error, and so does a
+  Boost older than 1.78, which libsoftmetaroce's own build rules check. Leave
+  `PACKSIM_METAROCE_SOURCE_DIR` empty to build without lsmr on such a system.
+- With `PACKSIM_METAROCE_SOURCE_DIR` empty, CMake builds PackSim without lsmr.
+
+In a build without lsmr, a NIC configured with the `lsmr` transport fails when
+the simulation is built.
+
+### Third-party licences
+
+None of the third-party libraries is part of this repository, and each keeps
+its own licence. getdeps builds folly and fbthrift from source, so it also
+pulls in their dependencies. Some of those are copyleft, among them `libdwarf`,
+`libaio` and `libiberty`, which folly uses and PackSim's own code does not.
+getdeps builds folly as a static library, so those three are also on the link
+line of the PackSim executables it produces. It takes them from the
+distribution's packages where `--allow-system-packages` finds them, and
+otherwise builds them, `libiberty` from the GNU binutils tarball. The plain
+CMake build does not fetch or build them, though a folly you already have
+installed may still have been built against them. List the whole set before
+you build either way:
+
+```sh
+python3 build/fbcode_builder/getdeps.py list-deps --src-dir=. packsim
+```
 
 ### Continuous integration
 
 `.github/workflows/getdeps_linux.yml` builds the getdeps path above, without
 lsmr, on `ubuntu-24.04` and runs the tests, on every push and pull request
-against `main`. That is the whole matrix, and Linux-only is a decision rather
-than an omission: outside `transport/lsmr/`, which CI does not build, every
-angled include under `packsim/` resolves to one of the seven dependencies, to
-the C++ standard library, or to `<fcntl.h>`/`<unistd.h>`/`<sys/resource.h>`,
-so a job on another platform would mostly compile the same code again. It would
-not be a supported build either: `util/memory-usage.cpp`, for one, reads the
-peak RSS from `getrusage` as kibibytes, the unit Linux uses.
+against `main`. It also packages the binaries: it runs `install-system-deps`
+for patchelf as well, passes `--project-install-prefix packsim:/usr/local` and
+`--build-type RelWithDebInfo` (the default) to both `build` and `test`, and
+runs `fixup-dyn-deps` between them.
+
+That is the whole matrix, and Linux-only is a decision rather than an omission:
+outside `transport/lsmr/`, which CI does not build, every angled include under
+`packsim/` resolves to one of the seven dependencies, to the C++ standard
+library, or to `<fcntl.h>`/`<unistd.h>`/`<sys/resource.h>`, so a job on another
+platform would mostly compile the same code again. It would not be a supported
+build either: `util/memory-usage.cpp`, for one, reads the peak RSS from
+`getrusage` as kibibytes, the unit Linux uses.
 
 The workflow file is generated — it says so in its header — so an edit to it
 will be overwritten. Regenerate it instead, from the repository root:
