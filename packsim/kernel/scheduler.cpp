@@ -7,10 +7,9 @@
 
 #include "packsim/kernel/scheduler.h"
 
+#include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <stdexcept>
-#include <utility>
 
 #include <fmt/format.h>
 #include <folly/logging/xlog.h>
@@ -28,8 +27,8 @@ DEFINE_uint32(
     0,
     "# of threads for PDES Scheduler to use (0 = default)");
 
-using packsim::pdes::PdesEngine;
-
+namespace packsim {
+namespace {
 constexpr uint64_t kDefaultLookaheadFs = 1'000'000; // 1ns
 
 // Small default worker count, used in place of one-per-core. Fanning out to
@@ -40,9 +39,6 @@ constexpr uint64_t kDefaultLookaheadFs = 1'000'000; // 1ns
 // pin. An explicit --pdes_threads always overrides.
 constexpr size_t kSmallDefaultThreads = 4;
 
-namespace packsim {
-
-namespace {
 // Whether to default to kSmallDefaultThreads rather than one worker per core.
 //
 // @oss-disable
@@ -56,39 +52,33 @@ bool useSmallDefaultThreadCount() {
   // @oss-disable
   return true; // @oss-enable
 }
+
+size_t getThreadCount() {
+  if (FLAGS_pdes_threads > 0) {
+    return FLAGS_pdes_threads;
+  }
+  return useSmallDefaultThreadCount() ? kSmallDefaultThreads
+                                      : folly::available_concurrency();
+}
 } // namespace
 
-Scheduler::Scheduler() {
-  buildNewEngine();
-}
-
-void Scheduler::buildNewEngine() {
-  const size_t pdesThreads = FLAGS_pdes_threads > 0
-      ? FLAGS_pdes_threads
-      : (useSmallDefaultThreadCount() ? kSmallDefaultThreads
-                                      : folly::available_concurrency());
-  XLOGF(INFO, "Creating PDES engine with {} threads", pdesThreads);
-  engine_ = std::make_unique<PdesEngine>(kDefaultLookaheadFs, pdesThreads);
-  for (auto ctx : contexts_) {
-    engine_->registerContext(ctx);
-  }
-}
+Scheduler::Scheduler() : engine_(kDefaultLookaheadFs, getThreadCount()) {}
 
 uint64_t Scheduler::getTotalEvents() {
-  return engine_->getEventsExecuted();
+  return engine_.getEventsExecuted();
 }
 
 Time Scheduler::timeNow() {
-  const auto timeFs = engine_->nowFs();
+  const auto timeFs = engine_.nowFs();
   return Time(timeFs);
 }
 
 void Scheduler::run() {
-  engine_->run();
+  engine_.run();
 }
 
 void Scheduler::run(const Time time) {
-  engine_->run(time.getFs());
+  engine_.run(time.getFs());
 }
 
 void Scheduler::runUntil(const Time end) {
@@ -111,64 +101,63 @@ void Scheduler::runUntil(const Time end) {
   if (span.isZero()) {
     return;
   }
-  engine_->run(span.getFs());
+  engine_.run(span.getFs());
 }
 
 bool Scheduler::stop() {
-  return engine_->stop();
+  return engine_.stop();
 }
 
 void Scheduler::setLookaheadTimeFs(const uint64_t lookaheadTimeFs) {
-  engine_->setLookaheadTimeFs(lookaheadTimeFs);
+  engine_.setLookaheadTimeFs(lookaheadTimeFs);
 }
 
 void Scheduler::registerContext(SimulationContext* simCtx) {
-  contexts_.emplace_back(simCtx);
-  engine_->registerContext(simCtx);
+  engine_.registerContext(simCtx);
 }
 
 Time Scheduler::getLookaheadTime() const {
-  return Time(engine_->getLookaheadTimeFs());
+  return Time(engine_.getLookaheadTimeFs());
 }
 
 void Scheduler::requestPause() {
-  engine_->requestPause();
+  engine_.requestPause();
 }
 
 void Scheduler::clearPauseRequest() {
-  engine_->clearPauseRequest();
+  engine_.clearPauseRequest();
 }
 
 void Scheduler::addBreakpointFs(const uint64_t timeFs) {
-  engine_->addBreakpointFs(timeFs);
+  engine_.addBreakpointFs(timeFs);
 }
 
 void Scheduler::removeBreakpointFs(const uint64_t timeFs) {
-  engine_->removeBreakpointFs(timeFs);
+  engine_.removeBreakpointFs(timeFs);
 }
 
 void Scheduler::clearAllBreakpoints() {
-  engine_->clearAllBreakpoints();
+  engine_.clearAllBreakpoints();
 }
 
 std::set<uint64_t> Scheduler::getBreakpointsFs() const {
-  return engine_->getBreakpointsFs();
+  return engine_.getBreakpointsFs();
 }
 
 bool Scheduler::hasBreakpointFs(const uint64_t timeFs) const {
-  return engine_->hasBreakpointFs(timeFs);
+  return engine_.hasBreakpointFs(timeFs);
 }
 
 bool Scheduler::isNotRunning() const {
-  return engine_->isNotRunning();
+  return engine_.isNotRunning();
 }
 
 uint64_t Scheduler::getLastEventTimeFs() const {
-  return engine_->getLastEventTimeFs();
+  return engine_.getLastEventTimeFs();
 }
 
 void Scheduler::printExitStats() const {
-  engine_->printExitStats();
+  engine_.printExitStats();
 }
 
 void Scheduler::setOnPacketDroppedCallback(const OnPacketDroppedCallback& cb) {

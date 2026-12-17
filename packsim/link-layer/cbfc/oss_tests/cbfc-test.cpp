@@ -114,9 +114,6 @@ void wireNoopWakes(Cbfc& cbfc) {
 // Simulation bootstrap shared by both fixtures below.
 class CbfcSimFixture {
  protected:
-  CbfcSimFixture() {
-    scheduler_.buildNewEngine();
-  }
   // The CF_min gate measures from time 0, so a report pulled at the very start
   // of a test is suppressed for one spacing window, as is each report after a
   // previous one. `Scheduler::run` takes a duration, so successive calls each

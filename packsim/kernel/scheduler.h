@@ -9,11 +9,9 @@
 
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <set>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include <folly/memory/not_null.h>
 
@@ -57,6 +55,11 @@ struct DropEvent {
 
 class Scheduler {
  public:
+  /**
+   * Create a scheduler that owns one PDES engine for its lifetime. The engine
+   * takes its worker count from `--pdes_threads` as set when this constructor
+   * runs; a later change to the flag does not affect this scheduler.
+   */
   Scheduler();
 
   using EventHandle = packsim::pdes::Event;
@@ -94,7 +97,7 @@ class Scheduler {
       const Duration delay,
       TFunc&& func,
       TArgs&&... args) {
-    return engine_->scheduleAfter(
+    return engine_.scheduleAfter(
         ctx,
         delay.getFs(),
         std::forward<TFunc>(func),
@@ -166,10 +169,8 @@ class Scheduler {
 
   void setLookaheadTimeFs(uint64_t lookaheadTimeFs);
 
-  void buildNewEngine();
-
-  // Required before scheduling on a bare SimulationContext. SimContext does
-  // this in its constructor.
+  // Register a bare SimulationContext exactly once, before scheduling on it.
+  // SimContext does this in its constructor.
   void registerContext(SimulationContext* ctx);
 
   Time getLookaheadTime() const;
@@ -226,8 +227,7 @@ class Scheduler {
   void onPacketDropped(const DropEvent& event);
 
  private:
-  std::unique_ptr<packsim::pdes::PdesEngine> engine_;
-  std::vector<SimulationContext*> contexts_;
+  pdes::PdesEngine engine_;
   OnPacketDroppedCallback onPacketDropped_;
 };
 

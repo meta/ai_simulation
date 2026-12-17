@@ -40,8 +40,9 @@ constexpr uint64_t kUnboundedByteCap = 1ull << 30;
 class LlrAdmissionTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    // Pin pdes_threads=4 — see `eth-port-test.cpp` PinPdesThreads
-    // for the rationale (default thread count, ThreadSanitizer timeout).
+    // Pin 4 workers, whatever the default resolves to. ThreadSanitizer's cost
+    // grows faster than the worker count, so many workers time these tests
+    // out, and 4 still covers cross-thread behavior.
     gflags::SetCommandLineOption("pdes_threads", "4");
     schedulerOpt_.emplace();
     ctxOpt_.emplace(&schedulerOpt_.value(), "llr-admission-test", 0, nullptr);

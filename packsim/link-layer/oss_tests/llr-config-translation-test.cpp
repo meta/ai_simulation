@@ -12,10 +12,10 @@
 #include <optional>
 #include <stdexcept>
 
-#include <folly/portability/GFlags.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "packsim/kernel/oss_tests/PinPdesThreads.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
@@ -27,15 +27,6 @@ namespace {
 
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
-
-// Mirrors the `PinPdesThreads` helper in `eth-port-test`: caps the
-// PDES worker pool before the fixture's `Scheduler` field is constructed,
-// so sanitizer runs don't spawn one worker per host core.
-struct PinPdesThreads {
-  PinPdesThreads() {
-    gflags::SetCommandLineOption("pdes_threads", "4");
-  }
-};
 
 // Validation and sentinel translation performed by
 // `llr::LlrConfigTranslator`, the single point where the caller-facing
@@ -65,12 +56,10 @@ class LlrConfigTranslationTest : public ::testing::Test {
 class LlrEnablementTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    scheduler_.buildNewEngine();
     port_ = std::make_unique<EthernetPort>(&simCtx_, "100Gbps");
   }
 
-  folly::gflags::FlagSaver flagSaver_;
-  PinPdesThreads pinPdesThreads_;
+  PinPdesThreads pinPdesThreads_{4};
   Scheduler scheduler_;
   SimContext simCtx_{&scheduler_, 0};
   std::unique_ptr<EthernetPort> port_;

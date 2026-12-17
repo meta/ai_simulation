@@ -277,30 +277,21 @@ std::set<std::thread::id> runContextsOfOneWorker(
 }
 
 /**
- * Runs an engine with two worker threads that both list one context. Only the
- * reuse that the NOTE on PdesEngine::registerContext() forbids leads there:
- * another engine takes the context, and this engine then assigns it again, to
- * worker 0, while worker 1 still lists it.
+ * Runs a two-worker engine whose only context, listed by worker 0, records
+ * worker 1 as its worker. The engine must detect the mismatch before it runs
+ * the context's event, which fails the test if it runs.
  *
  * @param workSharing  Value of `--pdes_work_sharing` for the engine.
  */
-void runWithOneContextListedByBothWorkers(const bool workSharing) {
+void runWithWrongWorkerIndex(const bool workSharing) {
   const gflags::FlagSaver flagSaver;
   FLAGS_pdes_work_sharing = workSharing;
-  SimulationContext other;
   SimulationContext context;
   auto pdes = PdesEngine(/* lookaheadTimeFs= */ 100, /* numThreads= */ 2);
-  // Contexts go to workers round-robin in registration order.
-  pdes.registerContext(&other);
   pdes.registerContext(&context);
-  auto otherPdes = PdesEngine(/* lookaheadTimeFs= */ 100, /* numThreads= */ 1);
-  otherPdes.registerContext(&context);
-  pdes.registerContext(&context);
-  // Only `other` gets an event. An event on `context` could make the run throw
-  // a causality error instead: after its check fails, worker 1's entry for
-  // `context` still moves the context's clock to the frame end, possibly
-  // before worker 0's entry runs the event.
-  pdes.scheduleAfter(&other, /* delayFs= */ 1, []() {});
+  pdes.scheduleAfter(&context, /* delayFs= */ 1, [] { ADD_FAILURE(); });
+  ASSERT_EQ(context.threadIdx.load(), 0);
+  context.threadIdx.store(1);
   pdes.run();
 }
 
@@ -1270,42 +1261,6 @@ TEST(PdesEngine, ScheduleAfterRunsEachCallbackOnItsDestination) {
   EXPECT_EQ(context2ReceivedFs, 15);
 }
 
-TEST(PdesEngine, PdesEngineRunsAContextAnotherEngineAlreadyAssigned) {
-  SimulationContext context;
-  auto firstPdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
-  firstPdes.registerContext(&context);
-  auto secondPdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
-  bool ran = false;
-  secondPdes.registerContext(&context);
-  secondPdes.scheduleAfter(
-      &context, /* delayFs= */ 5, [&ran]() { ran = true; });
-
-  secondPdes.run();
-
-  EXPECT_TRUE(ran);
-}
-
-TEST(PdesEngine, PdesEngineRunsAContextAfterItsFirstEngineIsGone) {
-  // Mirrors Scheduler::buildNewEngine, which hands existing contexts to a
-  // fresh engine.
-  SimulationContext context;
-  {
-    auto firstPdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
-    firstPdes.registerContext(&context);
-    firstPdes.scheduleAfter(&context, /* delayFs= */ 5, []() {});
-    firstPdes.run();
-  }
-  auto secondPdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
-  bool ran = false;
-  secondPdes.registerContext(&context);
-  secondPdes.scheduleAfter(
-      &context, /* delayFs= */ 20, [&ran]() { ran = true; });
-
-  secondPdes.run();
-
-  EXPECT_TRUE(ran);
-}
-
 TEST(PdesEngine, RebalanceEvents) {
   class MockPdesEngine : public PdesEngine {
    public:
@@ -1938,18 +1893,18 @@ TEST(PdesEngine, WithoutWorkSharingAWorkerRunsOnlyItsOwnContexts) {
       runContextsOfOneWorker(/* workSharing= */ false, kMaxWait).size(), 1);
 }
 
-TEST(PdesEngine, WorkSharingRunThrowsWhenTwoWorkersListOneContext) {
+TEST(PdesEngine, WorkSharingRejectsAnInconsistentWorkerAssignment) {
   EXPECT_THAT(
-      []() { runWithOneContextListedByBothWorkers(/* workSharing= */ true); },
+      [] { runWithWrongWorkerIndex(/* workSharing= */ true); },
       ThrowsMessage<std::runtime_error>(
-          HasSubstr("is on the wrong thread: 0 != 1")));
+          HasSubstr("is on the wrong thread: 1 != 0")));
 }
 
-TEST(PdesEngine, WithoutWorkSharingRunThrowsWhenTwoWorkersListOneContext) {
+TEST(PdesEngine, WithoutWorkSharingRejectsAnInconsistentWorkerAssignment) {
   EXPECT_THAT(
-      []() { runWithOneContextListedByBothWorkers(/* workSharing= */ false); },
+      [] { runWithWrongWorkerIndex(/* workSharing= */ false); },
       ThrowsMessage<std::runtime_error>(
-          HasSubstr("is on the wrong thread: 0 != 1")));
+          HasSubstr("is on the wrong thread: 1 != 0")));
 }
 
 TEST(PdesEngine, WorkSharingNeverReassignsAContext) {

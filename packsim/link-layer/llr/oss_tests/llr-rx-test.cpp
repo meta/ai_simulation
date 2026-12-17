@@ -9,9 +9,9 @@
 
 #include <vector>
 
-#include <folly/portability/GFlags.h>
 #include <gtest/gtest.h>
 
+#include "packsim/kernel/oss_tests/PinPdesThreads.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
@@ -25,18 +25,7 @@ namespace {
 
 class LlrRxTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    // MUST set the gflag BEFORE the engine reads it. `Scheduler`'s
-    // default constructor already built one from the default
-    // `FLAGS_pdes_threads=0` during member init; rebuild here so the test
-    // runs on 4 threads whatever that default resolves to. With a large
-    // thread count the 1ns-lookahead PDES overhead makes every sim step
-    // glacial.
-    gflags::SetCommandLineOption("pdes_threads", "4");
-    scheduler_.buildNewEngine();
-  }
-
-  folly::gflags::FlagSaver flagSaver_;
+  PinPdesThreads pinPdesThreads_{4};
   Scheduler scheduler_;
   SimContext ctx_{&scheduler_, "llr-rx-test", 0, nullptr};
 

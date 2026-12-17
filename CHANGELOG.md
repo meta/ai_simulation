@@ -428,6 +428,10 @@ on `main` has the detail.
 - Register a bare `SimulationContext` with `registerContext()` before scheduling
   on it. `scheduleAfter()` throws `std::invalid_argument` for an unregistered
   destination. `SimContext` already registers itself at construction.
+- `PdesEngine::registerContext()` and `Scheduler::registerContext()` abort on a
+  second registration of a context, even with the same engine. A second
+  registration with the same engine used to do nothing, and one with another
+  engine moved the context to it.
 - Events scheduled before or between runs go directly into the destination
   context's queue. Cancelling one immediately releases its callback,
   invalidates its handle and removes it from `PdesEngine::getEventCount()`
@@ -496,6 +500,8 @@ on `main` has the detail.
   `packsim/transport/lsmr/if/lsmr_config.thrift`. The lsmr transport always
   seeds a flow's RTT estimates from its first sample, as the field's default
   did.
+- `Scheduler::buildNewEngine()` in `packsim/kernel/scheduler.h`. A scheduler
+  owns one engine. Set `--pdes_threads` before constructing the scheduler.
 - `PdesEngine::scheduleAt`, `schedule` and `scheduleNow` in
   `packsim/kernel/pdes/PdesEngine.h`. Use `scheduleAfter(context, delayFs, ...)`
   with an explicit destination and a delay from the calling event or the last

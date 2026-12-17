@@ -79,8 +79,6 @@ class NicRxBufferTest
     : public ::testing::TestWithParam<std::tuple<double, uint8_t>> {
  public:
   void SetUp() override {
-    scheduler_.buildNewEngine();
-
     dr_ = DataRate("100Gbps");
     eff_ = std::get<0>(GetParam());
     queueIdx_ = std::get<1>(GetParam());
@@ -240,10 +238,6 @@ INSTANTIATE_TEST_SUITE_P(
 // PFC-disabled path.
 class NicRxBufferBehaviorTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    scheduler_.buildNewEngine();
-  }
-
   static packsim::thrift::QueueFilterConfig buildFilterConfig() {
     packsim::thrift::QueueFilterConfig cfg;
     // DSCP (= cos * 8) -> queue index.
@@ -678,7 +672,6 @@ TEST_F(NicRxBufferNocTest, TheOpeningEdgeComesBeforeTheShareIsRead) {
 class NicRxBufferCreditBridgeTest : public NicRxBufferBehaviorTest {
  protected:
   void SetUp() override {
-    NicRxBufferBehaviorTest::SetUp();
     buffer_ = makeBuffer(kSizeBytes_, kXoffBytes_, kXonBytes_);
   }
 

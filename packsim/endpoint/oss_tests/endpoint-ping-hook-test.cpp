@@ -76,8 +76,6 @@ class TestableEndpoint : public Endpoint {
 class EndpointPingHookTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    scheduler_.buildNewEngine();
-
     nicConfig_ = std::make_unique<packsim::thrift::NicConfig>();
     nicConfig_->speed() = "100Gbps";
     RoceV2TestConfig::configureRoceV2Nic(*nicConfig_);

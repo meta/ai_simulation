@@ -31,7 +31,6 @@ struct PacketEvent {
 class EthernetTest : public ::testing::Test {
  public:
   void SetUp() override {
-    scheduler_.buildNewEngine();
     rebuild();
   }
 

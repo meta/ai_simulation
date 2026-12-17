@@ -8,14 +8,13 @@
 #pragma once
 
 #include <memory>
-#include <optional>
 #include <string>
 
-#include <folly/portability/GFlags.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "packsim/kernel/data-rate.h"
+#include "packsim/kernel/oss_tests/PinPdesThreads.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/link-layer/eth-channel.h"
@@ -51,14 +50,6 @@ class LinkLayerSchedulerTest : public ::testing::Test {
   }
 
   void SetUp() override {
-    // Pin to 1 PDES thread for deterministic dispatch ordering. The
-    // multi-threaded default is fine for simulations but breaks any test
-    // that observes ordering of events at the same sim time.
-    gflags::SetCommandLineOption("pdes_threads", "1");
-    schedulerOpt_.emplace();
-    schedulerOpt_->buildNewEngine();
-    ctxOpt_.emplace(&schedulerOpt_.value(), 0u);
-
     channel_ = std::make_unique<packsim::EthernetChannel>(/*delayNs=*/0);
     port1_ = std::make_unique<packsim::EthernetPort>(&ctx(), "100Gbps");
     port1_->setObserver(&observerPort1_);
@@ -76,16 +67,14 @@ class LinkLayerSchedulerTest : public ::testing::Test {
     port1_.reset();
     port2_.reset();
     channel_.reset();
-    ctxOpt_.reset();
-    schedulerOpt_.reset();
   }
 
   Scheduler& scheduler() {
-    return schedulerOpt_.value();
+    return scheduler_;
   }
 
   SimContext& ctx() {
-    return ctxOpt_.value();
+    return ctx_;
   }
 
   std::unique_ptr<LinkLayerScheduler> makeDriver() {
@@ -108,9 +97,9 @@ class LinkLayerSchedulerTest : public ::testing::Test {
             ::testing::HasSubstr(field)));
   }
 
-  folly::gflags::FlagSaver flagSaver_;
-  std::optional<Scheduler> schedulerOpt_;
-  std::optional<SimContext> ctxOpt_;
+  PinPdesThreads pinPdesThreads_{1};
+  Scheduler scheduler_;
+  SimContext ctx_{&scheduler_, 0u};
   std::unique_ptr<packsim::EthernetChannel> channel_;
   LambdaPortObserver observerPort1_;
   std::unique_ptr<packsim::EthernetPort> port1_;

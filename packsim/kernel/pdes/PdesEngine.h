@@ -349,11 +349,8 @@ class PdesEngine {
   /**
    * Assign `context` to a worker. Call it before scheduling on the context; an
    * event may also call it during a run. The engine advances the clock of every
-   * registered context, even an idle one.
-   *
-   * NOTE: A context belongs to one engine at a time. After it is registered
-   * with a different engine, the engine it left must not run again: it still
-   * lists the context on its original worker.
+   * registered context, even an idle one. Register exactly once: a second
+   * registration aborts, even on this engine.
    *
    * @param context  Context to assign to one of this engine's workers.
    */

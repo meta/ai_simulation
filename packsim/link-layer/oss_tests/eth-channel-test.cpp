@@ -15,10 +15,10 @@
 #include <utility>
 #include <vector>
 
-#include <folly/portability/GFlags.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "packsim/kernel/oss_tests/PinPdesThreads.h"
 #include "packsim/kernel/pdes/RunningContext.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
@@ -31,20 +31,6 @@
 namespace packsim {
 
 namespace {
-// Sets `pdes_threads=4` during member-init, before any test-fixture field
-// constructs a `Scheduler`. Pinned rather than left to the default, so the
-// test runs on 4 PDES (Parallel Discrete Event Simulation) worker threads
-// whatever `useSmallDefaultThreadCount()` resolves the default to. Under
-// ThreadSanitizer the instrumentation cost is superlinear in thread count, so
-// a large count slows the test until it times out. `=4` keeps multi-thread
-// coverage while staying fast, and keeps it the same everywhere.
-// Mirrors the sibling `eth-port-test` / LLR fixtures.
-struct PinPdesThreads {
-  PinPdesThreads() {
-    gflags::SetCommandLineOption("pdes_threads", "4");
-  }
-};
-
 // Build a `FlexLinkDelayConfig` with a fixed propagation delay and no
 // exponential jitter (`expDelayNs` stays at its thrift default of 0), so
 // the sampled propagation delay is deterministic regardless of RNG seed.
@@ -107,8 +93,6 @@ TEST(EthChannelBerTest, DelayOnlyCtorLeavesBerDisabled) {
 class EthChannelTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    scheduler_.buildNewEngine();
-
     port1_ = std::make_unique<EthernetPort>(&simCtx_, kDataRate);
     port1_->setObserver(&observerPort1_);
     port2_ = std::make_unique<EthernetPort>(&simCtx_, kDataRate);
@@ -128,15 +112,10 @@ class EthChannelTest : public ::testing::Test {
         [](EthernetPort&, const PacketPtr&) {});
   }
 
-  // Member-init order matters: `flagSaver_` snapshots gflag state BEFORE
-  // `pinPdesThreads_` overwrites it (so the prior value is restored on
-  // teardown); `pinPdesThreads_` then sets `pdes_threads=4` BEFORE
-  // `scheduler_` field-init constructs the PDES engine. The receive
-  // queues are declared before the ports so they outlive them.
-  folly::gflags::FlagSaver flagSaver_;
-  PinPdesThreads pinPdesThreads_;
+  PinPdesThreads pinPdesThreads_{4};
   Scheduler scheduler_;
   SimContext simCtx_{&scheduler_, 0};
+  // The receive queues must outlive the ports.
   std::deque<ReceiveRecord> port1RecvQ_;
   std::deque<ReceiveRecord> port2RecvQ_;
   LambdaPortObserver observerPort1_;

@@ -19,8 +19,6 @@ class NicStatsTest : public ::testing::TestWithParam<
                          std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> {
  public:
   void SetUp() override {
-    scheduler_.buildNewEngine();
-
     nHosts_ = std::get<0>(GetParam());
     srcIdx_ = std::get<1>(GetParam());
     dstIdx_ = std::get<2>(GetParam());

@@ -13,6 +13,34 @@
 
 namespace packsim::pdes {
 
+TEST(EventDeathTest, RegisteringTwiceOnTheSameEngineAborts) {
+  // Construct the worker pool in the child, not before the fork.
+  // NOLINTNEXTLINE(facebook-gtest-expect-death)
+  EXPECT_DEATH(
+      {
+        PdesEngine engine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
+        SimulationContext context("duplicate");
+        engine.registerContext(&context);
+        engine.registerContext(&context);
+      },
+      "Context duplicate is already registered");
+}
+
+TEST(EventDeathTest, RegisteringAfterTheOriginalEngineIsGoneAborts) {
+  // NOLINTNEXTLINE(facebook-gtest-expect-death)
+  EXPECT_DEATH(
+      {
+        SimulationContext context("reused");
+        {
+          PdesEngine first(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
+          first.registerContext(&context);
+        }
+        PdesEngine second(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
+        second.registerContext(&context);
+      },
+      "Context reused is already registered");
+}
+
 TEST(EventDeathTest, CancelFromAnotherContextAbortsInDebugBuilds) {
   // The statement builds its own engine: in a debug build it runs in the death
   // test's forked child, and this binary starts no thread before the fork, so

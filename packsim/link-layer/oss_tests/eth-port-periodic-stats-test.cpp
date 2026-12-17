@@ -43,7 +43,6 @@ class EthernetPortPeriodicStatsTest : public ::testing::Test {
   static constexpr uint32_t kFrameSizeBytes = 1000;
 
   void SetUp() override {
-    scheduler_.buildNewEngine();
     configurePort(*sender_, kSenderPortNum);
     configurePort(*receiver_, kReceiverPortNum);
     sender_->setObserver(&senderObserver_);

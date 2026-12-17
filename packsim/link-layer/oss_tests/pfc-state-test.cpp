@@ -25,7 +25,6 @@ namespace packsim {
 class PfcStateTest : public ::testing::Test {
  public:
   void SetUp() override {
-    scheduler_.buildNewEngine();
     port1_ = std::make_unique<EthernetPort>(&simCtx_, "100Gbps");
     port2_ = std::make_unique<EthernetPort>(&simCtx_, "100Gbps");
 

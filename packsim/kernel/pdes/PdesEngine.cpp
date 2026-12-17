@@ -95,6 +95,7 @@ PdesEngine::PdesEngine(const uint64_t lookaheadTimeFs, const size_t numThreads)
   if (lookaheadTimeFs == 0) {
     throw std::invalid_argument("Lookahead time must be a positive value.");
   }
+  XLOGF(INFO, "Creating PDES engine with {} threads", numThreads_);
   lastRebalanceTime_ = getTime();
   outboxes_.resize(numThreads_ * numThreads_);
   createThreadPool();
@@ -393,9 +394,8 @@ uint64_t PdesEngine::getEventsExecuted() const {
 
 void PdesEngine::registerContext(SimulationContext* context) {
   std::unique_lock constructionLock(threadIdConstructMutex_);
-  if (context->engineId.load(std::memory_order_relaxed) == engineId_) {
-    return;
-  }
+  XCHECK_EQ(context->engineId.load(std::memory_order_relaxed), 0u)
+      << fmt::format("Context {} is already registered", context->name);
   const size_t threadId = nextContextId_++ % threadPool_.size();
   threadPool_.at(threadId)->contexts.wlock()->emplace_back(context);
   context->threadIdx.store(threadId, std::memory_order_relaxed);

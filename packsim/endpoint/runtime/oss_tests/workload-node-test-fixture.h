@@ -29,8 +29,6 @@ namespace packsim {
 class WorkloadNodeMessageTrackerTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    scheduler_.buildNewEngine();
-
     nicConfig_ = packsim::thrift::NicConfig();
     RoceV2TestConfig::configureRoceV2Nic(nicConfig_);
 

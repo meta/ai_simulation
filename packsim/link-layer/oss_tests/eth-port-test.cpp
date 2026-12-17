@@ -17,9 +17,10 @@
 #include <vector>
 
 #include <fmt/core.h>
-#include <folly/portability/GFlags.h>
 #include <gtest/gtest.h>
 
+#include "packsim/kernel/oss_tests/PinPdesThreads.h"
+#include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/link-layer/eth-channel.h"
 #include "packsim/link-layer/llr/llr.h"
@@ -34,22 +35,6 @@ namespace {
 // A hop limit with bit 7 set, which the `*TtldPkts` counters count as
 // TTL-marked.
 constexpr uint8_t kTtlMarkedHopLimit = 0x80;
-
-// Helper whose constructor sets `pdes_threads=4` during member-init,
-// before any test-fixture field that constructs a `Scheduler`. Pinned
-// rather than left to the default, so the test runs on 4 threads whatever
-// `useSmallDefaultThreadCount()` resolves the default to. Under
-// ThreadSanitizer the instrumentation cost is superlinear in thread count,
-// so a large count slows these tests until they time out. `=4` keeps
-// multi-thread coverage (coroutine cross-thread migration, atomic ordering,
-// race detection by tsan) while staying fast. Sibling LLR test fixtures
-// (`llr-tx-test`, `llr-rx-test`, `llr-timers-test`) follow the same
-// pattern.
-struct PinPdesThreads {
-  PinPdesThreads() {
-    gflags::SetCommandLineOption("pdes_threads", "4");
-  }
-};
 
 // Build the `thrift::LlrConfig` shape that tests in this file expect.
 // Both `skipInitNegotiation` and `reInitOnDiscard` are pinned to `true`
@@ -77,9 +62,10 @@ thrift::LlrConfig makeTestLlrConfig(
 
 class LlrEthernetPortTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    scheduler_.buildNewEngine();
+  explicit LlrEthernetPortTest(uint32_t numThreads = 4)
+      : pinPdesThreads_(numThreads) {}
 
+  void SetUp() override {
     port1_ = std::make_unique<EthernetPort>(&simCtx_, "100Gbps");
     port1_->setObserver(&observerPort1_);
     port2_ = std::make_unique<EthernetPort>(&simCtx_, "100Gbps");
@@ -130,12 +116,6 @@ class LlrEthernetPortTest : public ::testing::Test {
     channel_.reset();
   }
 
-  // Member init order matters: `flagSaver_` snapshots the gflag state
-  // BEFORE `pinPdesThreads_` overwrites it, so the prior value is
-  // restored when this fixture is destroyed. `pinPdesThreads_` then
-  // sets `pdes_threads=4` BEFORE `scheduler_` field-init constructs
-  // the PDES engine.
-  folly::gflags::FlagSaver flagSaver_;
   PinPdesThreads pinPdesThreads_;
   Scheduler scheduler_;
   SimContext simCtx_{&scheduler_, 0};
@@ -618,7 +598,6 @@ class CtlosDropTest : public ::testing::Test {
   // a link-down case has to disable BER or it never reaches the code it means
   // to exercise. Any positive value disables BER drops.
   void build(double log10Ber) {
-    scheduler_.buildNewEngine();
     peer_ = std::make_unique<EthernetPort>(&simCtx_, "100Gbps");
     port_ = std::make_unique<EthernetPort>(&simCtx_, "100Gbps");
     peer_->setObserver(&observerPeer_);
@@ -722,7 +701,6 @@ TEST_F(CtlosDropTest, LinkDownDropOfADataFrameIsStillCounted) {
 
 TEST(EthernetPortTest, ChannelDownDropsPacketsAndCallsReceiveCallback) {
   Scheduler scheduler;
-  scheduler.buildNewEngine();
   SimContext simCtx{&scheduler, 0};
 
   LambdaPortObserver observerPort1;
@@ -780,7 +758,6 @@ TEST(EthernetPortTest, ChannelDownDropsPacketsAndCallsReceiveCallback) {
 
 TEST(EthernetPortTest, ChannelUpAfterDownAllowsTransmission) {
   Scheduler scheduler;
-  scheduler.buildNewEngine();
   SimContext simCtx{&scheduler, 0};
 
   LambdaPortObserver observerPort1;
@@ -837,7 +814,6 @@ TEST(EthernetPortTest, ChannelUpAfterDownAllowsTransmission) {
 
 TEST(EthernetPortTest, ChannelDownOnSendDropsPacket) {
   Scheduler scheduler;
-  scheduler.buildNewEngine();
   SimContext simCtx{&scheduler, 0};
 
   LambdaPortObserver observerPort1;
@@ -915,7 +891,6 @@ class EthernetPortTxQueueSpaceTest : public ::testing::Test {
   static constexpr uint64_t kDrainDeadlineUs = 100;
 
   void SetUp() override {
-    scheduler_.buildNewEngine();
     port1_ = std::make_unique<EthernetPort>(&simCtx_, "100Gbps");
     port1_->setObserver(&observerPort1_);
     port2_ = std::make_unique<EthernetPort>(&simCtx_, "100Gbps");
@@ -1073,7 +1048,6 @@ TEST_F(
 
 TEST(EthernetPortTest, BerDisabledNeverDropsPackets) {
   Scheduler scheduler;
-  scheduler.buildNewEngine();
   SimContext simCtx{&scheduler, 0};
 
   LambdaPortObserver observerPort1;
@@ -1910,13 +1884,8 @@ class LlrSharedPacketAliasTest : public LlrEthernetPortTest {
   // Long enough for at least three replay rounds at A.
   static constexpr uint64_t kRunUs = 40;
 
-  // One PDES worker, so the timelines below do not depend on how worker
-  // threads interleave. Set before the base `SetUp` rebuilds the engine; the
-  // base fixture's `FlagSaver` restores the flag.
-  void SetUp() override {
-    gflags::SetCommandLineOption("pdes_threads", "1");
-    LlrEthernetPortTest::SetUp();
-  }
+  // Keep the replay timeline on one worker.
+  LlrSharedPacketAliasTest() : LlrEthernetPortTest(/* numThreads= */ 1) {}
 
   // Builds A -> bIn and bOut -> C on separate channels and enables LLR on all
   // four ports with the periodic ACK timer off. No port ever sends an ACK, so

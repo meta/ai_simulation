@@ -37,8 +37,6 @@ class EndpointQpnPortConfigTest : public ::testing::Test {
   static constexpr int kPortSpeedGbps = 100;
 
   void SetUp() override {
-    scheduler_.buildNewEngine();
-
     nicConfig_ = std::make_unique<packsim::thrift::NicConfig>();
     nicConfig_->speed() = fmt::format("{}Gbps", kPortSpeedGbps);
     nicConfig_->readGbps() = kPortSpeedGbps * kNumPorts;

@@ -30,7 +30,6 @@ uint64_t runSimulationWithNicLatencies(
     uint32_t txLatencyNs,
     uint32_t rxLatencyNs) {
   Scheduler scheduler;
-  scheduler.buildNewEngine();
   SimContext simCtx{&scheduler, 0};
   constexpr uint32_t msgSize = 1000;
   constexpr uint32_t numAccel = 128;
@@ -75,7 +74,6 @@ uint64_t runSimulationWithNicLatencies(
 class PortLatencyTest : public ::testing::Test {
  public:
   void SetUp() override {
-    scheduler_.buildNewEngine();
     simCtx_ = std::make_unique<SimContext>(&scheduler_, 0);
   }
 

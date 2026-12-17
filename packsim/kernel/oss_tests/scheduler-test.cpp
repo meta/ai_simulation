@@ -13,12 +13,30 @@
 
 #include "packsim/if/gen-cpp2/switches_types.h"
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/oss_tests/PinPdesThreads.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
 #include "packsim/packet/ptr/PacketPtr.h"
 
 namespace packsim {
+
+TEST(SchedulerTest, ReadsWorkerCountOnceAtConstruction) {
+  const PinPdesThreads twoWorkers(2);
+  Scheduler scheduler;
+  const PinPdesThreads oneWorker(1);
+  Scheduler other;
+  SimContext first(&scheduler, 0u);
+  SimContext second(&scheduler, 0u);
+  SimContext otherFirst(&other, 0u);
+  SimContext otherSecond(&other, 0u);
+
+  // Registration is round-robin. Neither engine has run or rebalanced yet.
+  EXPECT_EQ(first.threadIdx.load(), 0u);
+  EXPECT_EQ(second.threadIdx.load(), 1u);
+  EXPECT_EQ(otherFirst.threadIdx.load(), 0u);
+  EXPECT_EQ(otherSecond.threadIdx.load(), 0u);
+}
 
 // Exercises the Scheduler pause/breakpoint pass-throughs, which delegate to
 // PdesEngine. A small lookahead of 10fs puts frame boundaries at 0, 10, 20,

@@ -90,8 +90,6 @@ class TestableEndpoint : public Endpoint {
 class EndpointPacketDropTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    scheduler_.buildNewEngine();
-
     // Create minimal NIC config for testing (matching endpoint-test.cpp
     // pattern)
     nicConfig_ = std::make_unique<packsim::thrift::NicConfig>();
