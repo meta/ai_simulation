@@ -21,7 +21,6 @@
 DEFINE_uint32(libsoftmetaroce_min_rto_us, 10000, "A stand-in.");
 DEFINE_int32(libsoftmetaroce_min_qwnd, 1, "A stand-in.");
 DEFINE_uint32(libsoftmetaroce_qp_teardown_log_limit, 10, "A stand-in.");
-DEFINE_int32(libsoftmetaroce_txflows, 8, "A stand-in.");
 // A stand-in whose validator accepts only "immediate" and "never".
 DEFINE_string(
     libsoftmetaroce_sack_retransmission_mode,
@@ -48,7 +47,6 @@ namespace {
 
 constexpr char kMinRto[] = "libsoftmetaroce_min_rto_us";
 constexpr char kMinQwnd[] = "libsoftmetaroce_min_qwnd";
-constexpr char kTxFlows[] = "libsoftmetaroce_txflows";
 
 std::string flagValue(const char* name) {
   return gflags::GetCommandLineFlagInfoOrDie(name).current_value;
@@ -186,16 +184,6 @@ TEST_F(LsmrRunFlagsTest, AnUnknownFlagIsRefused) {
       },
       ThrowsMessage<std::invalid_argument>(
           HasSubstr("has no flag libsoftmetaroce_no_such_flag")));
-}
-
-TEST_F(LsmrRunFlagsTest, FlowCountsThatLsmrHasNotReadMayChange) {
-  {
-    const gflags::FlagSaver firstRunFlags;
-    const LsmrRunFlags::Run first = LsmrRunFlags::apply({{kTxFlows, "16"}});
-  }
-
-  EXPECT_NO_THROW((void)LsmrRunFlags::apply({}))
-      << "a run that moved no queue pair to RTR left lsmr's flow counts unread";
 }
 
 } // namespace packsim::lsmr

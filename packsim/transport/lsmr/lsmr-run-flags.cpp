@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <array>
-#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -18,7 +17,6 @@
 
 #include <fmt/format.h>
 #include <folly/Indestructible.h>
-#include <folly/Synchronized.h>
 #include <gflags/gflags.h>
 
 namespace packsim::lsmr {
@@ -34,19 +32,10 @@ constexpr auto kDiagnosticFlags = std::to_array<std::string_view>({
     "libsoftmetaroce_qp_teardown_log_limit",
 });
 
-constexpr char kTxFlowsFlag[] = "libsoftmetaroce_txflows";
-constexpr char kRxFlowsFlag[] = "libsoftmetaroce_rxflows";
-
-// The transmit and receive flow counts that lsmr reads, as gflags prints them.
-using FlowCounts = std::pair<std::string, std::string>;
-
 struct ProcessState {
   // The flag values of the run in progress, while a transport of the run
   // holds them.
   std::weak_ptr<const LsmrRunFlags::FlagValues> run;
-  // The flow counts that lsmr read, once a transport records them. Transports
-  // record them from the threads that run their events.
-  folly::Synchronized<std::optional<FlowCounts>> flowCountsRead;
 };
 
 ProcessState& processState() {
@@ -127,59 +116,6 @@ void checkOthersUnset(const LsmrRunFlags::FlagValues& values) {
   }
 }
 
-// Returns the value that lsmr reads for `flag` once `values` are written: the
-// value given, or else the flag's default. The flag must exist.
-std::string valueAfterWriting(
-    const LsmrRunFlags::FlagValues& values,
-    const std::string& flag) {
-  if (const auto it = values.find(flag); it != values.end()) {
-    return it->second;
-  }
-  return gflags::GetCommandLineFlagInfoOrDie(flag.c_str()).default_value;
-}
-
-/**
- * @return    The current value of lsmr's flag `flag`.
- *
- * @throw     std::runtime_error if gflags does not know the flag.
- */
-std::string currentValue(const std::string& flag) {
-  gflags::CommandLineFlagInfo info;
-  if (!gflags::GetCommandLineFlagInfo(flag.c_str(), &info)) {
-    throw std::runtime_error(
-        fmt::format("libsoftmetaroce has no flag {}", flag));
-  }
-  return info.current_value;
-}
-
-/**
- * Checks that `values` give lsmr the flow counts that it has read, if a
- * transport has recorded them.
- *
- * @throw    std::invalid_argument for other flow counts.
- */
-void checkFlowCounts(const LsmrRunFlags::FlagValues& values) {
-  const std::optional<FlowCounts> read = *processState().flowCountsRead.rlock();
-  if (!read.has_value()) {
-    return;
-  }
-  // Both flags exist, because the record holds their values.
-  const FlowCounts asked{
-      valueAfterWriting(values, kTxFlowsFlag),
-      valueAfterWriting(values, kRxFlowsFlag)};
-  if (asked != *read) {
-    throw std::invalid_argument(
-        fmt::format(
-            "lsmr keeps the flow counts that it read at the first queue pair "
-            "of the process, {} transmit and {} receive flows, but this run "
-            "asks for {} and {}",
-            read->first,
-            read->second,
-            asked.first,
-            asked.second));
-  }
-}
-
 /**
  * Checks that gflags knows each flag of `values` and accepts its value. Each
  * flag is set under a FlagSaver, which restores every flag on return.
@@ -216,7 +152,6 @@ LsmrRunFlags::Run LsmrRunFlags::apply(FlagValues values) {
     return run;
   }
   checkOthersUnset(values);
-  checkFlowCounts(values);
   checkAccepted(values);
   for (const auto& [name, value] : values) {
     if (gflags::SetCommandLineOption(name.c_str(), value.c_str()).empty()) {
@@ -231,13 +166,6 @@ LsmrRunFlags::Run LsmrRunFlags::apply(FlagValues values) {
   Run run = std::make_shared<const FlagValues>(std::move(values));
   state.run = run;
   return run;
-}
-
-void LsmrRunFlags::recordFlowCountsRead() {
-  const auto read = processState().flowCountsRead.wlock();
-  if (!read->has_value()) {
-    *read = FlowCounts{currentValue(kTxFlowsFlag), currentValue(kRxFlowsFlag)};
-  }
 }
 
 } // namespace packsim::lsmr

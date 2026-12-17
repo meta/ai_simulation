@@ -537,11 +537,6 @@ Socket* LsmrTransport::connect(
               ? IBV_QP_DEST_QPN | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_STATE
               : IBV_QP_AV);
     }
-    if (result == 0) {
-      // lsmr reads its flow counts at the first move of a queue pair of the
-      // process to RTR, and keeps them.
-      LsmrRunFlags::recordFlowCountsRead();
-    }
     for (const ibv_qp_state state : {IBV_QPS_RTR, IBV_QPS_RTS}) {
       if (result != 0) {
         break;

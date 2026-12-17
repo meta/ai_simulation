@@ -30,11 +30,6 @@ namespace packsim::lsmr {
  *   their values, so a process that runs several simulations restores them
  *   between runs, for example with gflags::FlagSaver.
  *
- * lsmr reads its flow counts when it first moves a queue pair of the process to
- * RTR, and keeps them. Transports record those counts through
- * recordFlowCountsRead(), and every later run of the process must ask for the
- * same counts.
- *
  * Example usage:
  *
  *      const LsmrRunFlags::Run run =
@@ -42,7 +37,7 @@ namespace packsim::lsmr {
  *      // Each lsmr instance built from now on reads a minimum RTO of 1000 us.
  *
  * NOTE: apply() is not thread-safe: PackSim builds and destroys a topology on
- * one thread. recordFlowCountsRead() is thread-safe.
+ * one thread.
  */
 class LsmrRunFlags {
  public:
@@ -60,26 +55,14 @@ class LsmrRunFlags {
    * @throw           std::invalid_argument for values that differ from those
    *                  of the run in progress. At the start of a run also for a
    *                  flag that gflags does not know, a value that gflags
-   *                  rejects, an lsmr flag that is set but not among
-   *                  `values`, or flow counts other than those that
-   *                  recordFlowCountsRead() recorded. No flag changes when it
-   *                  throws std::invalid_argument. std::runtime_error if
-   *                  gflags refuses, while the values are written, a value
-   *                  that it accepted when they were checked; the flags
-   *                  written before that one keep their new values.
+   *                  rejects, or an lsmr flag that is set but not among
+   *                  `values`. No flag changes when it throws
+   *                  std::invalid_argument. std::runtime_error if gflags
+   *                  refuses, while the values are written, a value that it
+   *                  accepted when they were checked; the flags written before
+   *                  that one keep their new values.
    */
   [[nodiscard]] static Run apply(FlagValues values);
-
-  /**
-   * Records the current values of libsoftmetaroce_txflows and
-   * libsoftmetaroce_rxflows, the flow counts that lsmr reads when it first
-   * moves a queue pair of the process to RTR. A transport calls it before it
-   * moves each queue pair to RTR; only the first call of the process records.
-   * Transports call it from the threads that run their events.
-   *
-   * @throw    std::runtime_error if gflags has no flag for either flow count.
-   */
-  static void recordFlowCountsRead();
 };
 
 } // namespace packsim::lsmr

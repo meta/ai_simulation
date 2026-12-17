@@ -258,11 +258,6 @@ class LsmrTransportTest : public ::testing::Test {
   /**
    * Builds both NICs' transports on the test link.
    *
-   * lsmr keeps the flow counts that it reads at the first queue pair of a
-   * process, and ctest runs all of this binary's cases in one process. A case
-   * that builds queue pairs therefore leaves `txFlows` and `rxFlows` at lsmr's
-   * defaults; one that needs other counts belongs in a binary of its own.
-   *
    * @param config    The transport settings of both NICs.
    */
   void start(const packsim::thrift::LsmrTransportConfig& config) {
@@ -1042,21 +1037,44 @@ TEST_F(LsmrTransportTest, NicsOfDifferentRatesAreRefused) {
          "run must set alike";
 }
 
-TEST_F(LsmrTransportTest, ALaterRunMustKeepTheFlowCountsThatLsmrRead) {
-  start(packsim::thrift::LsmrTransportConfig());
-  (void)socketOf(kA);
-  for (Side& side : sides_) {
-    side.transport.reset();
+TEST_F(LsmrTransportTest, ALaterRunCanChangeFlowCounts) {
+  {
+    const gflags::FlagSaver firstRunFlags;
+    start(packsim::thrift::LsmrTransportConfig());
+    finishTopology();
+    (void)socketOf(kA);
+    (void)socketOf(kB);
+    for (Side& side : sides_) {
+      side.transport.reset();
+    }
   }
-  packsim::thrift::LsmrTransportConfig moreFlows;
-  moreFlows.protocol()->txFlows() = 16;
-  LsmrTransport next(&ctx_, idOf(kA), &sides_[kA].nicConfig, moreFlows);
+  packsim::thrift::LsmrTransportConfig fewerFlows;
+  fewerFlows.protocol()->txFlows() = 1;
+  fewerFlows.protocol()->rxFlows() = 4;
+  start(fewerFlows);
+  for (Side& side : sides_) {
+    side.transport->addAvailableNicPort(0);
+    side.transport->addAvailableNicPort(1);
+    EXPECT_NO_THROW(side.transport->onTopologyBuilt())
+        << "a later run in the same process must accept different flow counts";
+  }
+  Message& receive = makeMessage(kB, kLargeMessageBytes);
+  Message& send = makeMessage(kA, kLargeMessageBytes);
+  socketOf(kB).recv(&receive);
+  socketOf(kA).send(&send);
+  scheduler_.runUntil(kRunFor);
 
-  EXPECT_THAT(
-      [&] { next.onTopologyBuilt(); },
-      ThrowsMessage<std::invalid_argument>(HasSubstr("flow counts")))
-      << "lsmr read its flow counts when the first queue pair moved to RTR, "
-         "and keeps them for the rest of the process";
+  ASSERT_EQ(sides_[kA].acked.size(), 1u)
+      << "a later run with different flow counts must complete a SEND";
+  std::set<uint16_t> dataPorts;
+  for (const SentFrame& frame : sides_[kA].sent) {
+    if (frame.opcode.isData() && frame.egressNicPort.has_value()) {
+      dataPorts.emplace(*frame.egressNicPort);
+    }
+  }
+  EXPECT_EQ(dataPorts.size(), 1u)
+      << "the later run's single transmit flow keeps the queue pair on one "
+         "port pair, where the first run's 8 flows would use both";
 }
 
 TEST_F(LsmrTransportTest, TheTopologyOfANicIsBuiltOnce) {

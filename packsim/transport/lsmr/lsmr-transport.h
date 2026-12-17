@@ -199,10 +199,9 @@ class LsmrTransport final : public Transport {
    *
    * @throw    std::invalid_argument, naming the NIC, for what
    *           LsmrRunFlags::apply() refuses: flag values that differ from
-   *           those of another lsmr NIC of the run, a value lsmr rejects, an
-   *           lsmr flag set outside the config, or flow counts other than
-   *           those that lsmr read at an earlier queue pair of the process.
-   *           std::runtime_error on a second call.
+   *           those of another lsmr NIC of the run, a value lsmr rejects, or
+   *           an lsmr flag set outside the config. std::runtime_error on a
+   *           second call.
    */
   void onTopologyBuilt() override;
 
