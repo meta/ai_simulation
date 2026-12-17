@@ -62,6 +62,8 @@ class Scheduler {
   using EventHandle = packsim::pdes::Event;
   using SimulationContext = ::packsim::pdes::SimulationContext;
 
+  // Do not expose absolute-time event scheduling. Even the Time overload
+  // takes a relative delay; the engine alone computes the event timestamp.
   /**
    * Schedule `std::invoke(func, std::move(args)...)` on `ctx` at `timeNow()`
    * plus `delay`. `timeNow()` is the calling context's current time while the
@@ -69,8 +71,9 @@ class Scheduler {
    * first run). `func` and `args` are decay-copied into the event, which runs
    * once and passes the stored arguments to `func` as rvalues: a callee takes
    * each by value (taking it over) or by `const&`, never by non-const
-   * reference. While the engine runs and `ctx` is not the calling context,
-   * `delay` must be at least the lookahead time.
+   * reference. While the engine runs, an event on another context must be
+   * due no earlier than the next frame. A delay of at least the lookahead
+   * always suffices.
    *
    * @param ctx    Context that runs the event.
    * @param delay  Offset from `timeNow()`.
@@ -80,9 +83,9 @@ class Scheduler {
    *
    * @return  Handle that can cancel the event before it runs.
    *
-   * @throw std::runtime_error if the event time is before `ctx`'s current
-   *        time, or if called while the engine runs from a thread outside
-   *        the PDES pool.
+   * @throw std::runtime_error if the event time overflows, if an event on
+   *        another context would run in the current frame, or if called
+   *        during a run from outside the PDES pool.
    */
   template <typename TFunc, typename... TArgs>
   EventHandle scheduleAfter(
@@ -90,9 +93,11 @@ class Scheduler {
       const Duration delay,
       TFunc&& func,
       TArgs&&... args) {
-    const uint64_t timeFs = delay.getFs() + engine_->nowFs();
-    return engine_->scheduleAt(
-        ctx, timeFs, std::forward<TFunc>(func), std::forward<TArgs>(args)...);
+    return engine_->scheduleAfter(
+        ctx,
+        delay.getFs(),
+        std::forward<TFunc>(func),
+        std::forward<TArgs>(args)...);
   }
 
   /**

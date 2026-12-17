@@ -52,11 +52,13 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
     return Time(nowFs());
   }
 
+  // Public event scheduling is relative only. Do not add an absolute-time
+  // API here; pass a delay through to the scheduler.
   /**
    * Schedule `std::invoke(func, std::move(args)...)` on this context, `delay`
-   * after `Scheduler::timeNow()` (see `Scheduler::scheduleAfter`). From
-   * another context while the engine runs, `delay` must be at least the
-   * lookahead time; `scheduleRemote` does that.
+   * after `Scheduler::timeNow()` (see `Scheduler::scheduleAfter`). An event
+   * from another context must land in a later frame. `scheduleRemote` uses
+   * one lookahead, which always suffices.
    *
    * @param delay  Offset from `Scheduler::timeNow()`.
    * @param func   Callable, function pointer or member-function pointer.
@@ -66,9 +68,9 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
    *
    * @return  Handle that can cancel the event before it runs.
    *
-   * @throw std::runtime_error if the event time is before this context's
-   *        current time, or if called while the engine runs from a thread
-   *        outside the PDES pool.
+   * @throw std::runtime_error if the event time overflows, if an event from
+   *        another context would run in the current frame, or if called
+   *        during a run from outside the PDES pool.
    */
   template <typename TFunc, typename... TArgs>
   Scheduler::EventHandle
@@ -109,9 +111,8 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
    *
    * @return  Handle that can cancel the event before it runs.
    *
-   * @throw std::runtime_error if that time is before this context's current
-   *        time, or if called while the engine runs from a thread outside
-   *        the PDES pool.
+   * @throw std::runtime_error if called from another context or from outside
+   *        the PDES worker pool during a run.
    */
   template <typename TFunc, typename... TArgs>
   Scheduler::EventHandle scheduleNow(TFunc&& func, TArgs&&... args) {
@@ -138,8 +139,8 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
    *
    * @return  Handle that can cancel the event before it runs.
    *
-   * @throw std::runtime_error if called while the engine runs from a thread
-   *        outside the PDES pool.
+   * @throw std::runtime_error if the event time overflows or if called while
+   *        the engine runs from outside the PDES pool.
    */
   template <typename TFunc, typename... TArgs>
   Scheduler::EventHandle scheduleRemote(TFunc&& func, TArgs&&... args) {

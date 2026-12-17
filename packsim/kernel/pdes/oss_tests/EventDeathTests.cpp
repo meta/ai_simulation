@@ -25,9 +25,9 @@ TEST(EventDeathTest, CancelFromAnotherContextAbortsInDebugBuilds) {
         SimulationContext canceller;
         SimulationContext target;
         const Event event =
-            pdes.scheduleAt(&target, /* timeFs= */ 150, []() {});
-        pdes.scheduleAt(
-            &canceller, /* timeFs= */ 10, [&event]() { event.cancel(); });
+            pdes.scheduleAfter(&target, /* delayFs= */ 150, []() {});
+        pdes.scheduleAfter(
+            &canceller, /* delayFs= */ 10, [&event]() { event.cancel(); });
         pdes.run();
       },
       "cancelled an event of context");

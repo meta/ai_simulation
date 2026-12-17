@@ -7,6 +7,8 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -21,8 +23,7 @@ namespace packsim {
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
 
-// Scheduler::runUntil, with events that record their delay in fs. A 10 fs
-// lookahead puts frame boundaries at 0, 10, 20 fs, ...
+// A 10 fs lookahead puts frame boundaries at 0, 10, 20 fs, ...
 class SchedulerRunTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -44,6 +45,73 @@ class SchedulerRunTest : public ::testing::Test {
   // Delays, in fs, of the recorded events that ran, in order.
   std::vector<uint64_t> executedDelaysFs_;
 };
+
+TEST_F(SchedulerRunTest, ScheduleAfterUsesTheStopTimeForANewContext) {
+  sched_.runUntil(Time(10));
+  recordAfter(3);
+
+  sched_.run();
+
+  EXPECT_EQ(executedDelaysFs_, (std::vector<uint64_t>{3}));
+  EXPECT_EQ(sched_.timeNow(), Time(13));
+}
+
+TEST_F(SchedulerRunTest, ScheduleAfterOrdersFrameBoundaryEventsBySource) {
+  // ctx_ was created first, so its event sorts before the receiver's own
+  // event, and both sort before the one scheduled between runs.
+  Scheduler::SimulationContext receiver;
+  std::vector<std::string> order;
+  const auto record = [&](const char* source) { order.emplace_back(source); };
+  sched_.scheduleAfter(&receiver, Time(10), record, "between runs");
+  sched_.scheduleAfter(&receiver, Duration(2), [&] {
+    sched_.scheduleAfter(&receiver, Duration(8), record, "local");
+  });
+  sched_.scheduleAfter(&ctx_, Duration(7), [&] {
+    sched_.scheduleAfter(&receiver, Duration(3), record, "remote");
+  });
+
+  sched_.run();
+
+  EXPECT_THAT(order, ::testing::ElementsAre("remote", "local", "between runs"));
+  EXPECT_EQ(sched_.timeNow(), Time(10));
+}
+
+TEST_F(SchedulerRunTest, ScheduleAfterRejectsWrappedLocalTime) {
+  sched_.scheduleAfter(&ctx_, Duration(5), [this] { recordAfter(UINT64_MAX); });
+
+  EXPECT_THAT(
+      [this] { sched_.run(); },
+      ThrowsMessage<std::runtime_error>(HasSubstr("Time overflow")));
+}
+
+TEST_F(SchedulerRunTest, ScheduleAfterRejectsRemoteTimeBeforeFrameEnd) {
+  Scheduler::SimulationContext receiver;
+  sched_.scheduleAfter(&ctx_, Duration(7), [&] {
+    sched_.scheduleAfter(&receiver, Duration(2), [] {});
+  });
+
+  EXPECT_THAT(
+      [this] { sched_.run(); },
+      ThrowsMessage<std::runtime_error>(
+          HasSubstr("before the end of the current frame")));
+}
+
+TEST_F(SchedulerRunTest, ScheduleAfterRejectsNonWorkerDuringRun) {
+  bool checkedOutsidePool = false;
+  sched_.scheduleAfter(&ctx_, Duration(5), [this, &checkedOutsidePool] {
+    std::jthread outsidePool([this, &checkedOutsidePool] {
+      EXPECT_THAT(
+          [this] { recordAfter(10); },
+          ThrowsMessage<std::runtime_error>(
+              HasSubstr("not part of the PDES thread pool")));
+      checkedOutsidePool = true;
+    });
+  });
+
+  sched_.run();
+  EXPECT_TRUE(checkedOutsidePool);
+  EXPECT_TRUE(executedDelaysFs_.empty());
+}
 
 TEST_F(SchedulerRunTest, RunUntilStopsAtAnAbsoluteTime) {
   // run(Time(15)) from 10 fs would end at 25 fs and run the event at 20 fs.

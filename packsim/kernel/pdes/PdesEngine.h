@@ -159,10 +159,8 @@ struct WorkerThread {
 /// events still run on one thread at a time and in the same order, so results
 /// do not depend on which thread runs them.
 ///
-/// NOTE: `schedule(delayFs, ...)` and `scheduleNow` act on the calling thread's
-/// current context, so call them only from an event on a PDES worker thread.
-/// While `run()` executes, `scheduleAt` and `nowFs()` must also be called from
-/// such an event; between runs, call the engine from one thread at a time.
+/// NOTE: While `run()` executes, call `scheduleAfter` and `nowFs()` only from
+/// an event on a worker of this engine. Between runs, use one thread at a time.
 /// `stop()`, `requestPause()` and `getLastEventTimeFs()` may be called from any
 /// thread.
 ///
@@ -174,8 +172,8 @@ struct WorkerThread {
 ///   Cutset cutset1; // represents network cutset 1
 ///   Cutset cutset2; // represents network cutset 2
 ///
-///   pdes.scheduleAt(&cutset1, /* timeFs= */ 0, []() { /* in cutset 1 */ });
-///   pdes.scheduleAt(&cutset2, /* timeFs= */ 0, []() { /* in cutset 2 */ });
+///   pdes.scheduleAfter(&cutset1, /* delayFs= */ 0, [] {});
+///   pdes.scheduleAfter(&cutset2, /* delayFs= */ 5, [] {});
 ///
 ///   pdes.run(); // Run the chain of events starting from above until finish
 ///
@@ -185,12 +183,9 @@ struct WorkerThread {
 ///
 /// NOTE: Cutset must derive from SimulationContext to be used as a context.
 ///
-/// NOTE: This engine will throw if causality is violated at any point. That
-/// could happen if you schedule events without paying attention to cross
-/// context delay. An event scheduled on another context must be in a later
-/// frame than the current one, so `scheduleAt` throws if it is before the start
-/// of the next frame. No frame is longer than the lookahead, so an event at
-/// least the lookahead after the event that schedules it is always accepted.
+/// NOTE: `scheduleAfter` rejects events on another context that would run in
+/// the current frame. A delay of at least one lookahead always reaches the
+/// next frame or a later one.
 ///
 /// NOTE: We assume time to progress in the units of femtoseconds (1e-15 secs).
 ///
@@ -216,104 +211,53 @@ class PdesEngine {
 
   virtual ~PdesEngine();
 
+  // The only public way to schedule an event. Callers pass a delay, never an
+  // event time: the engine adds it to the calling event's time or, between
+  // runs, to the stop time, so no event lands before its sender's time. The
+  // destination is always explicit, since between runs there is no running
+  // context to default to.
   /**
-   * Schedule an event to run at a given time on the given context.
+   * Schedule an event on `context` after a delay from the calling event or,
+   * between runs, from the time where the last run stopped.
    *
-   * @param  context   Target context that will run this event.
-   * @param  timeFs    Absolute simulation time, in femtoseconds, for the event
-   *                   on target context.
-   * @param  func      Function to run for this event.
-   * @param  args      Arguments to pass to function, as rvalues: the event
-   *                   runs once, so `func` takes each by value or by `const&`,
-   *                   never by non-const reference.
+   * @param context  Target context that will run this event.
+   * @param delayFs  Delay in femtoseconds.
+   * @param func     Function to run for this event.
+   * @param args     Arguments passed to the function as rvalues: the event
+   *                 runs once, so `func` takes each by value or by `const&`,
+   *                 never by non-const reference.
    *
-   * @return  Handle that can cancel the event before it runs.
-   *
-   * @throw std::runtime_error if `context` is the running context and
-   *        `timeFs` is before its current time; for any other context, if
-   *        `timeFs` is before the start of the next frame; or if called while
-   *        the engine runs from a thread outside the PDES pool.
+   * @return Handle that can cancel the event before it runs.
+   * @throw std::runtime_error if the event time overflows, if an event on
+   *        another context would run in the current frame, or if called
+   *        during a run from outside the PDES worker pool.
    */
   template <typename TFunc, typename... TArgs>
-  Event scheduleAt(
+  Event scheduleAfter(
       SimulationContext* context,
-      uint64_t timeFs,
+      const uint64_t delayFs,
       TFunc&& func,
       TArgs&&... args) {
-    // An event on the running context goes straight into its queue, because
-    // it may be due in the current frame: events for other contexts reach
-    // their queues only after the frame ends.
-    if (isRunning_ && context == getCurrentThread()->currentContext) {
-      const uint64_t nowFs = context->currentTimeFs;
-      if (timeFs < nowFs) {
-        throw std::runtime_error("Cannot schedule an event in the past");
-      }
-      return schedule(
-          timeFs - nowFs,
-          std::forward<TFunc>(func),
-          std::forward<TArgs>(args)...);
-    }
-    auto const threadId = contextToThreadNum(context);
-    return schedule(
-        context,
-        threadId,
-        timeFs,
-        std::forward<TFunc>(func),
-        std::forward<TArgs>(args)...);
-  }
-
-  /**
-   * Schedule an event on the current context, `delayFs` after that context's
-   * current time.
-   *
-   * @param  delayFs   Delay relative to the current context's simulation time.
-   * @param  func      Function to run for this event.
-   * @param  args      Arguments to pass to function, as rvalues: the event
-   *                   runs once, so `func` takes each by value or by `const&`,
-   *                   never by non-const reference.
-   *
-   * @return  Handle that can cancel the event before it runs.
-   *
-   * @throw std::runtime_error if called from a thread outside the PDES pool,
-   *        or if the event time overflows.
-   */
-  template <typename TFunc, typename... TArgs>
-  Event schedule(uint64_t delayFs, TFunc&& func, TArgs&&... args) {
-    auto* const currentThread = getCurrentThread();
-    auto const context = currentThread->currentContext;
-    const uint64_t nowFs = context->currentTimeFs;
+    auto* const producer = LIKELY(isRunning_) ? getCurrentThread() : nullptr;
+    auto* const source = producer ? producer->currentContext : nullptr;
+    const auto nowFs = source ? source->nowFs() : lastEventTimeFs_;
     const uint64_t timeFs = nowFs + delayFs;
-    // A delay above UINT64_MAX - nowFs overflows the sum.
     if (timeFs < nowFs) {
       throw std::runtime_error("Time overflow, cannot schedule the event.");
     }
-    auto eventPtr = EventPool::get().pop();
-    eventPtr->timeFs = timeFs;
-    setEventFunc(
-        *eventPtr, std::forward<TFunc>(func), std::forward<TArgs>(args)...);
-    eventPtr->context = context;
-    eventPtr->setSortId(context->ctxIdx, context->nextEventId++);
-    context->eventQ.push(eventPtr);
-    return Event(eventPtr);
-  }
-
-  /**
-   * Schedule an event to run now on the current context. You might use this to
-   * prevent stack overflow for chained local events.
-   *
-   * @param  func      Function to run for this event.
-   * @param  args      Arguments to pass to function, as rvalues: the event
-   *                   runs once, so `func` takes each by value or by `const&`,
-   *                   never by non-const reference.
-   *
-   * @return  Handle that can cancel the event before it runs.
-   *
-   * @throw std::runtime_error if called from a thread outside the PDES pool.
-   */
-  template <typename TFunc, typename... TArgs>
-  Event scheduleNow(TFunc&& func, TArgs&&... args) {
-    return schedule(
-        /*delayFs=*/0, std::forward<TFunc>(func), std::forward<TArgs>(args)...);
+    if (source == context) {
+      return enqueueLocal(
+          *context,
+          timeFs,
+          std::forward<TFunc>(func),
+          std::forward<TArgs>(args)...);
+    }
+    return enqueueRemote(
+        *context,
+        producer,
+        timeFs,
+        std::forward<TFunc>(func),
+        std::forward<TArgs>(args)...);
   }
 
   /**
@@ -500,33 +444,53 @@ class PdesEngine {
    */
   void printExitStats() const;
 
- protected:
+ private:
   /**
-   * Schedule an event at a given time, in the next frame or a later one, on a
-   * context other than the running one, or on any context between runs.
+   * Queue an event of the running context on that context. Only the running
+   * context writes its own queue during a frame.
    *
-   * @param  context   Context that will run this event.
-   * @param  threadId  Index of the worker `context` is assigned to. During a
-   *                   run, that worker moves the event into the context's
-   *                   queue when the frame ends; between runs, the main thread
-   *                   does so before the next run's first frame.
-   * @param  timeFs    Absolute simulation time, in femtoseconds; at or after
-   *                   the start of the next frame, `nextFrameTimeFs_`.
-   * @param  func      Function to run for this event.
-   * @param  args      Arguments to pass to function, as rvalues: the event
-   *                   runs once, so `func` takes each by value or by `const&`,
-   *                   never by non-const reference.
+   * @param context  The running context, which also runs the event.
+   * @param timeFs   Time of the event in femtoseconds.
+   * @param func     Function to run for this event.
+   * @param args     Arguments passed to the function as rvalues.
    *
    * @return  Handle that can cancel the event before it runs.
-   *
-   * @throw std::runtime_error if `timeFs` is before the start of the next
-   *        frame.
    */
   template <typename TFunc, typename... TArgs>
-  Event schedule(
-      SimulationContext* context,
-      size_t threadId,
-      uint64_t timeFs,
+  static Event enqueueLocal(
+      SimulationContext& context,
+      const uint64_t timeFs,
+      TFunc&& func,
+      TArgs&&... args) {
+    auto* const eventPtr = EventPool::get().pop();
+    eventPtr->timeFs = timeFs;
+    setEventFunc(
+        *eventPtr, std::forward<TFunc>(func), std::forward<TArgs>(args)...);
+    eventPtr->context = &context;
+    eventPtr->setSortId(context.ctxIdx, context.nextEventId++);
+    context.eventQ.push(eventPtr);
+    return Event(eventPtr);
+  }
+
+  /**
+   * Send an event to `context` from another context, even one on the same
+   * worker, or from outside the engine between runs.
+   *
+   * @param context   Context that runs the event.
+   * @param producer  Worker running the calling event; null between runs.
+   * @param timeFs    Time of the event in femtoseconds.
+   * @param func      Function to run for this event.
+   * @param args      Arguments passed to the function as rvalues.
+   *
+   * @return  Handle that can cancel the event before it runs.
+   * @throw std::runtime_error if the event would run before the end of the
+   *        current frame.
+   */
+  template <typename TFunc, typename... TArgs>
+  Event enqueueRemote(
+      SimulationContext& context,
+      detail::WorkerThread* const producer,
+      const uint64_t timeFs,
       TFunc&& func,
       TArgs&&... args) {
     // `context` may be running on another worker, so the check must not read
@@ -535,15 +499,11 @@ class PdesEngine {
     // caller instead of the process aborting.
     if (timeFs < nextFrameTimeFs_) {
       throw std::runtime_error(
-          "Cannot schedule an event on another context smaller than lookahead "
-          "time");
+          "Cannot schedule an event on another context before the end of the "
+          "current frame");
     }
-    auto eventPtr = EventPool::get().pop();
-
-    // While the engine runs, only events on its worker threads schedule (see
-    // the class NOTE), and getCurrentThread() enforces it.
-    detail::WorkerThread* const producer =
-        LIKELY(isRunning_) ? getCurrentThread() : nullptr;
+    const size_t threadId = contextToThreadNum(&context);
+    auto* const eventPtr = EventPool::get().pop();
     if (producer != nullptr) {
       SimulationContext* srcCtx = producer->currentContext;
       eventPtr->setSortId(srcCtx->ctxIdx, srcCtx->nextEventId++);
@@ -555,7 +515,7 @@ class PdesEngine {
     eventPtr->timeFs = timeFs;
     setEventFunc(
         *eventPtr, std::forward<TFunc>(func), std::forward<TArgs>(args)...);
-    eventPtr->context = context;
+    eventPtr->context = &context;
 
     // During a run the event waits in the outbox from this worker to the
     // context's worker, which moves it into the context's queue when the frame
@@ -572,6 +532,7 @@ class PdesEngine {
     return Event(eventPtr);
   }
 
+ protected:
   /**
    * Tell the worker thread a given context is assigned to. That worker receives
    * the events other contexts schedule on it and lists it in each frame;
@@ -927,7 +888,9 @@ class PdesEngine {
       PdesEngineRunFrameInvalidDurationOverflow);
   FOLLY_GTEST_FRIEND_TEST(PdesEngine, PdesEngineRunInvalidDurationOverflow);
   FOLLY_GTEST_FRIEND_TEST(PdesEngine, PdesEngineCausalityParadox);
-  FOLLY_GTEST_FRIEND_TEST(PdesEngine, PdesEngineContextlessValidateContext);
+  FOLLY_GTEST_FRIEND_TEST(
+      PdesEngine,
+      ScheduleAfterRunsEachCallbackOnItsDestination);
   FOLLY_GTEST_FRIEND_TEST(PdesEngine, RebalanceEvents);
   FOLLY_GTEST_FRIEND_TEST(PdesEngine, PdesEnginePauseAndResume);
   FOLLY_GTEST_FRIEND_TEST(PdesEngine, PdesEngineBreakpointPause);

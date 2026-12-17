@@ -489,6 +489,11 @@ on `main` has the detail.
   `packsim/transport/lsmr/if/lsmr_config.thrift`. The lsmr transport always
   seeds a flow's RTT estimates from its first sample, as the field's default
   did.
+- `PdesEngine::scheduleAt`, `schedule` and `scheduleNow` in
+  `packsim/kernel/pdes/PdesEngine.h`. Use `scheduleAfter(context, delayFs, ...)`
+  with an explicit destination and a delay from the calling event or the last
+  stop time between runs. A zero delay queues an event at the current time on
+  the same context. The convenience methods on `SimContext` are unchanged.
 - `Transport::setGetPayloadReadLatencyNsFn`, `setGetPayloadWriteLatencyNsFn`,
   their function types, `readBytesFromMemory`, `writeBytesToMemory` and
   `setSharedMemory`. A transport reserves its NIC's datapath instead

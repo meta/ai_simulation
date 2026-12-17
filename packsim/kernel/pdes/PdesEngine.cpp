@@ -418,8 +418,8 @@ void PdesEngine::registerContext(SimulationContext* context) {
 detail::WorkerThread* PdesEngine::getCurrentThread() const {
   if (UNLIKELY(tlsCurrentWorker.engine != this)) {
     throw std::runtime_error(
-        "Cannot schedule an event on a thread that is not part of the PDES thread pool. "
-        "Provide a context explicitly if scheduling from any thread outside the PDES pool.");
+        "This thread is not part of the PDES thread pool. During a run, only "
+        "an event on this engine may schedule events or call nowFs().");
   }
   return tlsCurrentWorker.worker;
 }

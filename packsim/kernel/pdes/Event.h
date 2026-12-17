@@ -15,16 +15,15 @@
 namespace packsim::pdes {
 
 /**
- * Handle to a scheduled event, returned by the engine's schedule calls, to
- * cancel the event before it runs or ask whether it is still pending. It holds
- * the event's pointer and version, so it may outlive the event: once the event
- * has run or been cancelled, cancel() does nothing and isActive() returns
- * false, and once its slot is recycled under a new version, the handle reads
- * as stale.
+ * Handle returned by `PdesEngine::scheduleAfter`. Use it to cancel the event
+ * before it runs or ask whether it is still pending. It holds the event's
+ * pointer and version, so it may outlive the event: once the event has run or
+ * been cancelled, cancel() does nothing and isActive() returns false, and once
+ * its slot is recycled under a new version, the handle reads as stale.
  *
  * Example usage:
  *
- *      Event timeout = engine.schedule(delayFs, &Conn::onTimeout, this);
+ *      auto timeout = engine.scheduleAfter(ctx, delayFs, onTimeout);
  *      ...
  *      timeout.cancel(); // no-op if onTimeout already ran
  *
