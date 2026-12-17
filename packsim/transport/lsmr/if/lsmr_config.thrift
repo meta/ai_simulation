@@ -116,6 +116,7 @@ struct LsmrAdaptorConfig {
 // must set the same flag fields and have the same total rate in whole Gbps
 // (NicConfig.speed times the port count). The transport refuses a run whose
 // NICs differ in either.
+@thrift.ReserveIds{ids = [17]}
 struct LsmrProtocolConfig {
   // The path MTU of every queue pair, in bytes: 256, 512, 1024, 2048 or 4096.
   // libsoftmetaroce's own default is 1024. NICs that exchange messages need
@@ -184,10 +185,6 @@ struct LsmrProtocolConfig {
   // this field is unset, libsoftmetaroce assumes its slow-receiver deviation
   // instead.
   16: optional uint32 initialMdevRttUs;
-  // libsoftmetaroce_rfc6298_first_rtt_sample: whether a flow's first RTT
-  // sample R sets its smoothed RTT to R and its deviation to R/2 (RFC 6298,
-  // section 2.2). false averages R into the assumed values.
-  17: optional bool rfc6298FirstRttSample;
   // libsoftmetaroce_min_rto_us: the shortest RTO, in microseconds.
   18: optional uint32 minRtoUs;
   // libsoftmetaroce_max_rto_us: the longest RTO, in microseconds. While

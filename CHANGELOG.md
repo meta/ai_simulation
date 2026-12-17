@@ -485,6 +485,10 @@ on `main` has the detail.
 
 ### Removed
 
+- `LsmrProtocolConfig.rfc6298FirstRttSample` in
+  `packsim/transport/lsmr/if/lsmr_config.thrift`. The lsmr transport always
+  seeds a flow's RTT estimates from its first sample, as the field's default
+  did.
 - `Transport::setGetPayloadReadLatencyNsFn`, `setGetPayloadWriteLatencyNsFn`,
   their function types, `readBytesFromMemory`, `writeBytesToMemory` and
   `setSharedMemory`. A transport reserves its NIC's datapath instead

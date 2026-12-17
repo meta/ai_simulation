@@ -21,7 +21,9 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <folly/Conv.h>
 #include <folly/IPAddressV6.h>
+#include <folly/Traits.h>
 #include <folly/io/IOBuf.h>
 #include <gflags/gflags.h>
 #include <gmock/gmock.h>
@@ -32,6 +34,8 @@
 #include <libsoftmetaroce/codec/Packet.h>
 #include <libsoftmetaroce/codec/PingHeader.h>
 #include <libsoftmetaroce/codec/ReadWriteHeader.h>
+#include <thrift/lib/cpp2/FieldRef.h>
+#include <thrift/lib/cpp2/op/Get.h>
 
 #include "packsim/if/gen-cpp2/nic_config_types.h"
 #include "packsim/kernel/device-id.h"
@@ -1678,6 +1682,63 @@ TEST_F(
   }
   EXPECT_GT(recoveredDataFrames, 0u)
       << "precondition: A transmitted data frames after port 1 recovered";
+}
+
+// Every optional field of LsmrProtocolConfig must name a live libsoftmetaroce
+// flag; otherwise a config setting it fails at startup after the flag is
+// removed or renamed.
+TEST_F(LsmrTransportTest, EveryProtocolConfigFieldMapsToALiveFlag) {
+  packsim::thrift::LsmrTransportConfig config;
+  auto proto = config.protocol();
+  proto->ccAlgorithm() = "baseline_rcn";
+  proto->rcnPacingMultiplier() = 0;
+  proto->fastStartBurst() = 1;
+  proto->initialQwndMax() = 4;
+  proto->minQwnd() = 1;
+  proto->maxQwnd() = 0;
+  proto->rcnQwndMaxFloor() = 1;
+  proto->maxFwnd() = 64;
+  proto->fwndFloor() = 1;
+  proto->exponentialFlowActivationThreshold() = false;
+  proto->averageWindowLog2() = 2;
+  // lsmr keeps the flow counts that an earlier case's queue pairs read, so
+  // ask for the counts the flags hold.
+  proto->txFlows() = folly::to<int32_t>(
+      gflags::GetCommandLineFlagInfoOrDie("libsoftmetaroce_txflows")
+          .current_value);
+  proto->rxFlows() = folly::to<int32_t>(
+      gflags::GetCommandLineFlagInfoOrDie("libsoftmetaroce_rxflows")
+          .current_value);
+  proto->initialEstRttUs() = 20;
+  proto->initialMdevRttUs() = 200;
+  proto->minRtoUs() = 100;
+  proto->maxRtoUs() = 20'000;
+  proto->rtoRhoUs() = 0;
+  proto->slowReceiver() = false;
+  proto->rtoRetransmissionCount() = 0;
+  proto->rtosBeforeRepath() = 1;
+  proto->sackRetransmissionMode() = "immediate";
+  proto->sackRetransmissionFraction() = 0.5;
+  proto->dontSendBrnr() = false;
+  proto->minRnrBackoffUs() = 10;
+  proto->qpWatchdogIntervalMs() = 5000;
+  apache::thrift::op::for_each_field_id<packsim::thrift::LsmrProtocolConfig>(
+      [&]<typename Id>(Id) {
+        auto field = apache::thrift::op::get<Id>(*proto);
+        if constexpr (folly::is_instantiation_of_v<
+                          apache::thrift::optional_field_ref,
+                          decltype(field)>) {
+          EXPECT_TRUE(field.has_value())
+              << "the case sets no value for LsmrProtocolConfig."
+              << apache::thrift::op::
+                     get_field_name<packsim::thrift::LsmrProtocolConfig, Id>();
+        }
+      });
+
+  start(config);
+  EXPECT_NO_THROW(finishTopology())
+      << "every LsmrProtocolConfig field must map to an existing "
+         "libsoftmetaroce flag";
 }
 
 } // namespace packsim::lsmr

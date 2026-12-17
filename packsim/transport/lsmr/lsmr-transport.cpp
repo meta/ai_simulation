@@ -105,7 +105,6 @@ LsmrRunFlags::FlagValues protocolFlagValuesOf(
   setIfGiven("rxflows", config.rxFlows());
   setIfGiven("initial_est_rtt_us", config.initialEstRttUs());
   setIfGiven("initial_mdev_rtt_us", config.initialMdevRttUs());
-  setIfGiven("rfc6298_first_rtt_sample", config.rfc6298FirstRttSample());
   setIfGiven("min_rto_us", config.minRtoUs());
   setIfGiven("max_rto_us", config.maxRtoUs());
   setIfGiven("rto_rho_us", config.rtoRhoUs());
