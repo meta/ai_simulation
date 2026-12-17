@@ -378,7 +378,7 @@ uint64_t PdesEngine::getEventCount() const {
   for (const auto& thread : threadPool_) {
     auto ctxs = thread->contexts.rlock();
     for (const auto& ctx : *ctxs) {
-      events += ctx->eventQ.size();
+      events += ctx->pendingEventCount();
     }
   }
   return events;
@@ -587,7 +587,7 @@ void PdesEngine::queueNewEvents(std::vector<RawEvent*>& events) {
     if (event->queueIndex == RawEvent::kCancelled) {
       EventPool::get().push(event);
     } else {
-      event->context->eventQ.push(event);
+      event->context->eventQ_.push(event);
     }
   }
 }
@@ -624,7 +624,7 @@ void PdesEngine::runContextFrame(
     const size_t ownerThreadId) noexcept {
   RawEvent* event{nullptr};
   try {
-    auto& eventQ = context->eventQ;
+    auto& eventQ = context->eventQ_;
     auto const timerStart = getTime();
     // Safety check that rebalancing worked and that no worker lists a context
     // assigned to another worker: with work sharing, a context listed by two
@@ -706,7 +706,7 @@ void PdesEngine::runOwnContexts(detail::WorkerThread& worker) noexcept {
     runContextFrame(worker, context, worker.threadId);
     // Events scheduled on other contexts wait in outboxes, so the context's
     // queue does not change again until the frame ends.
-    worker.pendingEventsAtFrameEnd += context->eventQ.size();
+    worker.pendingEventsAtFrameEnd += context->pendingEventCount();
   }
 }
 
@@ -725,7 +725,7 @@ void PdesEngine::runSharedContexts(detail::WorkerThread& worker) noexcept {
          index = owner.nextClaim.fetch_add(1, std::memory_order_relaxed)) {
       SimulationContext* const context = contexts[index];
       runContextFrame(worker, context, owner.threadId);
-      worker.pendingEventsAtFrameEnd += context->eventQ.size();
+      worker.pendingEventsAtFrameEnd += context->pendingEventCount();
     }
   }
 }

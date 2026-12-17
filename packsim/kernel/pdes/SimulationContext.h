@@ -8,6 +8,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -31,7 +32,7 @@ struct SimulationContext {
   SimulationContext& operator=(SimulationContext&&) = delete;
 
   ~SimulationContext() {
-    eventQ.clear([](RawEvent* event) { delete event; });
+    eventQ_.clear([](RawEvent* event) { delete event; });
   }
 
   uint64_t nowFs() const noexcept {
@@ -54,6 +55,12 @@ struct SimulationContext {
     return currentTimeFs / 1'000'000'000'000UL;
   }
 
+  // Call only on the thread that runs this context, or between runs. Cancelled
+  // events and incoming events still in worker outboxes are not counted.
+  size_t pendingEventCount() const noexcept {
+    return eventQ_.size();
+  }
+
   std::string nameWithPtr() const;
 
   // Advanced as this context's events execute; atomic so other threads can
@@ -62,9 +69,6 @@ struct SimulationContext {
 
   // Name used to identify this context in logs (see nameWithPtr()).
   std::string name;
-
-  // Pending events of this context, earliest first.
-  EventQueue eventQ;
 
   // Monotonic per-context event id, used to build a stable event sort key.
   uint32_t nextEventId{0};
@@ -86,6 +90,13 @@ struct SimulationContext {
   std::atomic_size_t threadIdx{0};
 
  private:
+  friend class PdesEngine;
+  friend struct Event;
+
+  // During a frame only this context can enqueue directly. The engine
+  // delivers cross-context events from outboxes after the end barrier.
+  EventQueue eventQ_;
+
   // Process-wide counter used to assign a unique ctxIdx to each context.
   static uint64_t idCtr_;
 };

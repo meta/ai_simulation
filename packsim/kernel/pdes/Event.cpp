@@ -19,56 +19,42 @@
 
 namespace packsim::pdes {
 
-namespace {
-/**
- * Cancel `event` at once by marking it cancelled. A queued event's handles end
- * and its callback is destroyed now; the event stays in its context's queue
- * until it reaches the front or the queue drops cancelled entries
- * (EventQueue::compact()). Call it only on the thread that runs the event's
- * context, or between runs: the workers fill their queues between frames.
- *
- * @param event  Event to cancel, still under the version of the handle used.
- */
-void cancelNow(RawEvent& event) noexcept {
-  switch (event.queueIndex) {
-    case RawEvent::kCancelled:
-      return;
-    case RawEvent::kNotQueued:
-      // An event waiting in an outbox is recycled at the frame boundary
-      // (PdesEngine::queueNewEvents()). A running event is recycled when
-      // its callback returns.
-      event.queueIndex = RawEvent::kCancelled;
-      return;
-    default:
-      // The event stays in its context's queue until it reaches the front,
-      // where its worker recycles it, or until the queue drops cancelled
-      // entries (EventQueue::compact()). As recycling would, end the handles
-      // now and destroy what the callback holds.
-      event.context->eventQ.markCancelled(&event);
-      event.endHandles();
-      event.func = nullptr;
-  }
-}
-} // namespace
-
 void Event::cancel() const noexcept {
   // cancel()'s noexcept guarantee depends on isValid() being noexcept; pin
   // that at compile time so a future logging/dispatch addition to isValid()
   // that introduces a throwing path fails to build here rather than silently
   // terminating from inside a noexcept call.
   static_assert(noexcept(std::declval<const Event&>().isValid()));
-  if (isValid()) {
-    // From another context, marking the event would change a queue that
-    // another worker may be using (see the NOTE on Event).
-    XDCHECK(
-        RunningContext::get() == nullptr ||
-        RunningContext::get() == rawEvent->context)
-        << fmt::format(
-               "Context {} cancelled an event of context {}; cancel it from "
-               "its own context",
-               RunningContext::get()->nameWithPtr(),
-               rawEvent->context->nameWithPtr());
-    cancelNow(*rawEvent);
+  if (!isValid()) {
+    return;
+  }
+  // From another context, marking the event would change a queue that another
+  // worker may be using (see the NOTE on Event).
+  XDCHECK(
+      RunningContext::get() == nullptr ||
+      RunningContext::get() == rawEvent->context)
+      << fmt::format(
+             "Context {} cancelled an event of context {}; cancel it from "
+             "its own context",
+             RunningContext::get()->nameWithPtr(),
+             rawEvent->context->nameWithPtr());
+  switch (rawEvent->queueIndex) {
+    case RawEvent::kCancelled:
+      return;
+    case RawEvent::kNotQueued:
+      // An event waiting in an outbox is recycled at the frame boundary
+      // (PdesEngine::queueNewEvents()). A running event is recycled when
+      // its callback returns.
+      rawEvent->queueIndex = RawEvent::kCancelled;
+      return;
+    default:
+      // The event stays in its context's queue until it reaches the front,
+      // where its worker recycles it, or until the queue drops cancelled
+      // entries (EventQueue::compact()). As recycling would, end the handles
+      // now and destroy what the callback holds.
+      rawEvent->context->eventQ_.markCancelled(rawEvent);
+      rawEvent->endHandles();
+      rawEvent->func = nullptr;
   }
 }
 

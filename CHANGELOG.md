@@ -500,6 +500,10 @@ on `main` has the detail.
   `packsim/transport/lsmr/if/lsmr_config.thrift`. The lsmr transport always
   seeds a flow's RTT estimates from its first sample, as the field's default
   did.
+- `SimulationContext::eventQ` in `packsim/kernel/pdes/SimulationContext.h` is
+  no longer public. Schedule through the engine, cancel through the event
+  handle and use `pendingEventCount()` to count queued events. The count leaves
+  out events that another context sent during the current frame.
 - `Scheduler::buildNewEngine()` in `packsim/kernel/scheduler.h`. A scheduler
   owns one engine. Set `--pdes_threads` before constructing the scheduler.
 - `PdesEngine::scheduleAt`, `schedule` and `scheduleNow` in

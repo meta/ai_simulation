@@ -219,9 +219,10 @@ TEST_F(LlrTimersTest, DisabledDataAgeTimerIsNeverArmed) {
     bindCtlosCapture(llr);
     wireSource(llr);
     bringToAdvance(llr);
-    const auto queuedBefore = static_cast<int64_t>(ctx().eventQ.size());
+    const auto queuedBefore = static_cast<int64_t>(ctx().pendingEventCount());
     EXPECT_TRUE(txAndCapture(llr, makePacket(100)));
-    const auto added = static_cast<int64_t>(ctx().eventQ.size()) - queuedBefore;
+    const auto added =
+        static_cast<int64_t>(ctx().pendingEventCount()) - queuedBefore;
     // If a disabled timer were armed, its zero delay would immediately send
     // the link back to INIT.
     scheduler().run(Time::fromUs(1));

@@ -36,13 +36,16 @@
 #include <gtest/gtest.h>
 
 #include "packsim/kernel/pdes/Event.h"
+#include "packsim/kernel/pdes/EventPool.h"
 #include "packsim/kernel/pdes/PdesEngine.h"
 #include "packsim/kernel/pdes/RawEvent.h"
 #include "packsim/kernel/pdes/SimulationContext.h"
 
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::TestParamInfo;
 using ::testing::ThrowsMessage;
+using ::testing::Values;
 
 namespace packsim::pdes {
 
@@ -332,6 +335,21 @@ size_t countContextsReassignedByRun(const bool workSharing) {
   }
   return numMoved;
 }
+
+// Worker configuration of one `PdesEngineOutboxTest` case.
+struct OutboxTestSetup {
+  // Test name suffix, for example "TwoWorkersSharing".
+  std::string name;
+  // Number of engine workers.
+  size_t numThreads = 1;
+  // Value of `--pdes_work_sharing` for the engine.
+  bool workSharing = false;
+};
+
+class PdesEngineOutboxTest : public ::testing::TestWithParam<OutboxTestSetup> {
+ protected:
+  gflags::FlagSaver flagSaver_;
+};
 } // namespace
 
 TEST(PdesEngine, PdesEngineRingTransmissionModel) {
@@ -679,7 +697,7 @@ TEST(PdesEngine, StoppedEngineRejectsAnUnregisteredDestination) {
   EXPECT_TRUE(callback);
   // A rejected send must not register the destination.
   EXPECT_EQ(destination.engineId.load(), 0u);
-  EXPECT_TRUE(destination.eventQ.empty());
+  EXPECT_EQ(destination.pendingEventCount(), 0u);
 }
 
 TEST(PdesEngine, RunningEngineRejectsAnUnregisteredDestination) {
@@ -700,7 +718,7 @@ TEST(PdesEngine, RunningEngineRejectsAnUnregisteredDestination) {
   EXPECT_TRUE(callback);
   // A rejected send must not register the destination.
   EXPECT_EQ(destination.engineId.load(), 0u);
-  EXPECT_TRUE(destination.eventQ.empty());
+  EXPECT_EQ(destination.pendingEventCount(), 0u);
 }
 
 TEST(PdesEngine, ScheduleAfterRejectsAContextRegisteredWithAnotherEngine) {
@@ -1082,14 +1100,14 @@ TEST(PdesEngine, CancelBeforeTheFirstRunReleasesTheCallbackImmediately) {
   const Event event = pdes.scheduleAfter(
       &context, /* delayFs= */ 5, [held = std::move(held)] { ADD_FAILURE(); });
   ASSERT_FALSE(heldByEvent.expired());
-  ASSERT_EQ(context.eventQ.size(), 1);
+  ASSERT_EQ(context.pendingEventCount(), 1);
   ASSERT_EQ(pdes.getEventCount(), 1);
 
   event.cancel();
 
   EXPECT_TRUE(heldByEvent.expired());
   EXPECT_FALSE(event.isValid());
-  EXPECT_TRUE(context.eventQ.empty());
+  EXPECT_EQ(context.pendingEventCount(), 0u);
   EXPECT_EQ(pdes.getEventCount(), 0);
   pdes.run();
   EXPECT_EQ(pdes.nowFs(), 0);
@@ -1106,10 +1124,10 @@ TEST(PdesEngine, InjectionAtTheStopTimeFollowsEventsAlreadyQueuedForThatTime) {
     pdes.scheduleAfter(&context, /* delayFs= */ 5, record, "local");
   });
   pdes.run(/* durationFs= */ 10);
-  ASSERT_EQ(context.eventQ.size(), 2);
+  ASSERT_EQ(context.pendingEventCount(), 2);
 
   pdes.scheduleAfter(&context, /* delayFs= */ 0, record, "second injection");
-  EXPECT_EQ(context.eventQ.size(), 3);
+  EXPECT_EQ(context.pendingEventCount(), 3);
   EXPECT_EQ(pdes.getEventCount(), 3);
   EXPECT_TRUE(order.empty());
   pdes.run();
@@ -1755,12 +1773,14 @@ TEST(PdesEngine, ARunQueuesEventsLeftInAnOutbox) {
   SimulationContext context;
   pdes.registerContext(&context);
   bool ran = false;
-  pdes.scheduleAfter(&context, /* delayFs= */ 5, [&ran]() { ran = true; });
-  // Simulate a worker that failed to fill its queues at the end of a frame.
+  // Simulate an outbox left undrained by a failed queue fill.
   const size_t worker = pdes.contextToThreadNum(&context);
-  ASSERT_EQ(context.eventQ.size(), 1);
+  auto* const event = EventPool::get().pop();
+  event->context = &context;
+  event->timeFs = 5;
+  event->func = [&ran] { ran = true; };
   pdes.outboxes_.at(pdes.outboxIndex(/* producer= */ 1 - worker, worker))
-      .events.emplace_back(context.eventQ.popFront());
+      .events.emplace_back(event);
   EXPECT_EQ(pdes.getEventCount(), 1);
 
   pdes.run();
@@ -1776,18 +1796,62 @@ TEST(PdesEngine, DestructorFreesEventsLeftInAnOutbox) {
     auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
     SimulationContext context;
     pdes.registerContext(&context);
-    pdes.scheduleAfter(
-        &context, /* delayFs= */ 5, [held = std::move(held)]() {});
     // As in ARunQueuesEventsLeftInAnOutbox.
     const size_t worker = pdes.contextToThreadNum(&context);
-    ASSERT_EQ(context.eventQ.size(), 1);
+    auto* const event = EventPool::get().pop();
+    event->context = &context;
+    event->func = [held = std::move(held)] {};
     pdes.outboxes_.at(pdes.outboxIndex(/* producer= */ 1 - worker, worker))
-        .events.emplace_back(context.eventQ.popFront());
+        .events.emplace_back(event);
     EXPECT_FALSE(heldByTheEvent.expired());
   }
 
   EXPECT_TRUE(heldByTheEvent.expired());
 }
+
+TEST_P(PdesEngineOutboxTest, RemoteEventsWaitInTheProducersOutbox) {
+  FLAGS_pdes_work_sharing = GetParam().workSharing;
+  PdesEngine engine(/* lookaheadTimeFs= */ 10, GetParam().numThreads);
+  SimulationContext sender;
+  SimulationContext receiver;
+  engine.registerContext(&sender);
+  engine.registerContext(&receiver);
+  std::vector<uint64_t> deliveries;
+  engine.scheduleAfter(&sender, /* delayFs= */ 5, [&] {
+    const auto event = engine.scheduleAfter(&receiver, /* delayFs= */ 5, [&] {
+      deliveries.emplace_back(engine.nowFs());
+    });
+    // Until the end barrier, only the worker running the sender appends to
+    // this outbox. Do not inspect the receiver's queue while its worker could
+    // be running.
+    const auto index = engine.outboxIndex(
+        engine.getCurrentThread()->threadId,
+        engine.contextToThreadNum(&receiver));
+    EXPECT_THAT(engine.outboxes_.at(index).events, ElementsAre(event.rawEvent));
+  });
+
+  engine.run(/* durationFs= */ 10);
+
+  EXPECT_TRUE(deliveries.empty());
+  EXPECT_EQ(receiver.pendingEventCount(), 1u);
+  for (const auto& outbox : engine.outboxes_) {
+    EXPECT_TRUE(outbox.events.empty());
+  }
+  engine.run();
+  EXPECT_THAT(deliveries, ElementsAre(10));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    WorkerSetups,
+    PdesEngineOutboxTest,
+    Values(
+        OutboxTestSetup{.name = "OneWorker", .numThreads = 1},
+        OutboxTestSetup{.name = "TwoWorkers", .numThreads = 2},
+        OutboxTestSetup{
+            .name = "TwoWorkersSharing",
+            .numThreads = 2,
+            .workSharing = true}),
+    [](const TestParamInfo<OutboxTestSetup>& info) { return info.param.name; });
 
 TEST(PdesEngine, AnEventForAnotherContextFromARunsLastFrameRunsInTheNextRun) {
   auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
@@ -1805,12 +1869,36 @@ TEST(PdesEngine, AnEventForAnotherContextFromARunsLastFrameRunsInTheNextRun) {
   pdes.run(/* durationFs= */ 10);
   EXPECT_FALSE(received);
   // The workers moved the event out of the outbox before run() returned.
-  EXPECT_EQ(receiver.eventQ.size(), 1);
+  EXPECT_EQ(receiver.pendingEventCount(), 1);
   EXPECT_EQ(pdes.getEventCount(), 1);
 
   pdes.run();
   EXPECT_TRUE(received);
   EXPECT_EQ(pdes.getEventCount(), 0);
+}
+
+TEST(PdesEngine, TwoSendersReachAContextInSourceOrder) {
+  PdesEngine engine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
+  SimulationContext left;
+  SimulationContext right;
+  SimulationContext destination;
+  engine.registerContext(&left);
+  engine.registerContext(&right);
+  engine.registerContext(&destination);
+  std::vector<int> received;
+  const auto send = [&](int value) {
+    engine.scheduleAfter(&destination, /* delayFs= */ 10, [&, value] {
+      received.emplace_back(value);
+    });
+  };
+  engine.scheduleAfter(&right, /* delayFs= */ 0, send, 2);
+  engine.scheduleAfter(&left, /* delayFs= */ 0, send, 1);
+
+  engine.run(/* durationFs= */ 10);
+  ASSERT_EQ(engine.getEventCount(), 2);
+  engine.run();
+
+  EXPECT_THAT(received, ElementsAre(1, 2));
 }
 
 TEST(PdesEngine, CancelBetweenRunsRemovesAnEventFromARunsLastFrame) {

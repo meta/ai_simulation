@@ -340,7 +340,8 @@ class PdesEngine {
   virtual void setLookaheadTimeFs(uint64_t lookaheadTimeFs);
 
   /**
-   * Returns the total pending events currently in the system.
+   * Returns the total pending events currently in the system. Call it between
+   * runs: during a run, the workers change the queues it counts.
    *
    * @return  Number of pending events.
    */
@@ -477,7 +478,7 @@ class PdesEngine {
       // At equal times, injections follow context events in submission order.
       event.setSortId(kDefaultCtxIdx, defaultEventCtr_++);
     }
-    event.context->eventQ.push(&event);
+    event.context->eventQ_.push(&event);
   }
 
   /**
@@ -852,6 +853,9 @@ class PdesEngine {
   FOLLY_GTEST_FRIEND_TEST(
       PdesEngine,
       AFailureToFillTheQueuesIsRethrownAfterTheNextFrame);
+  FOLLY_GTEST_FRIEND_TEST(
+      PdesEngineOutboxTest,
+      RemoteEventsWaitInTheProducersOutbox);
   FOLLY_GTEST_FRIEND_TEST(PdesEngine, ARunQueuesEventsLeftInAnOutbox);
   FOLLY_GTEST_FRIEND_TEST(PdesEngine, DestructorFreesEventsLeftInAnOutbox);
 };

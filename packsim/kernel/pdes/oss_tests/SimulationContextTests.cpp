@@ -12,7 +12,8 @@
 
 #include <gtest/gtest.h>
 
-#include "packsim/kernel/pdes/RawEvent.h"
+#include "packsim/kernel/pdes/Event.h"
+#include "packsim/kernel/pdes/PdesEngine.h"
 #include "packsim/kernel/pdes/SimulationContext.h"
 
 namespace packsim::pdes {
@@ -58,31 +59,41 @@ TEST(SimulationContext, NameWithPtrContainsNameAndPointer) {
   EXPECT_NE(rendered.find("0x"), std::string::npos);
 }
 
-TEST(SimulationContext, DestructorDrainsPendingEvents) {
-  SimulationContext ctx("drain");
-  ctx.eventQ.push(new RawEvent());
-  // The event must actually be enqueued so ~SimulationContext has something to
-  // drain; the destructor then frees it (any leak/use-after-free is caught by
-  // ASAN).
-  EXPECT_EQ(ctx.eventQ.size(), 1u);
-}
-
-TEST(SimulationContext, DestructorFreesACancelledEventStillQueued) {
-  auto owned = std::make_shared<int>(0);
-  const std::weak_ptr<int> watch = owned;
+TEST(SimulationContext, DestructorReleasesPendingCallbacks) {
+  PdesEngine engine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
+  auto held = std::make_shared<int>(0);
+  const std::weak_ptr<int> watch = held;
   {
-    SimulationContext ctx("drain-cancelled");
-    auto* const event = new RawEvent();
-    // Marking the event cancelled leaves its callable in place, so the
-    // callable's state lives exactly as long as the event.
-    event->func = [held = std::move(owned)]() {};
-    ctx.eventQ.push(event);
-    ctx.eventQ.markCancelled(event);
-    // Not counted, but still queued: the destructor must free it as well.
-    EXPECT_EQ(ctx.eventQ.size(), 0u);
+    SimulationContext ctx;
+    engine.registerContext(&ctx);
+    engine.scheduleAfter(&ctx, /* delayFs= */ 5, [held = std::move(held)] {});
+    ASSERT_EQ(ctx.pendingEventCount(), 1u);
+    ASSERT_FALSE(watch.expired());
   }
 
   EXPECT_TRUE(watch.expired());
+}
+
+// Only the leak checker of an address-sanitizer build sees whether the
+// destructor frees the cancelled entry. Every build checks the pending one.
+TEST(SimulationContext, DestructionFreesACancelledEventBehindAPendingOne) {
+  PdesEngine engine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
+  auto pending = std::make_shared<int>(0);
+  const std::weak_ptr<int> pendingWatch = pending;
+  {
+    SimulationContext ctx;
+    engine.registerContext(&ctx);
+    engine.scheduleAfter(
+        &ctx, /* delayFs= */ 5, [held = std::move(pending)] {});
+    const Event last = engine.scheduleAfter(&ctx, /* delayFs= */ 6, [] {});
+    // The cancelled entry stays queued behind the pending one, with its
+    // callback already destroyed.
+    last.cancel();
+    ASSERT_EQ(ctx.pendingEventCount(), 1u);
+    ASSERT_FALSE(pendingWatch.expired());
+  }
+
+  EXPECT_TRUE(pendingWatch.expired());
 }
 
 } // namespace packsim::pdes
