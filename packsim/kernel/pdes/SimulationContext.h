@@ -75,11 +75,10 @@ struct SimulationContext {
   // Unique index of this context, assigned at construction from idCtr_.
   const uint64_t ctxIdx;
 
-  // Id of the engine that last assigned this context to one of its worker
-  // threads; 0 until an engine first sees the context. Engine ids start at 1
-  // and are never reused, so a context handed to a new engine is assigned
-  // again there. The engine a context left must not run again (see
-  // PdesEngine::contextToThreadNum()).
+  // Id of the engine that last registered this context; 0 until the first
+  // registration. Engine ids start at 1 and are never reused, so a context
+  // registered with a new engine is assigned again there. The engine a context
+  // left must not run again (see PdesEngine::registerContext()).
   std::atomic_uint64_t engineId{0};
 
   // Index of the worker thread of engine `engineId` that this context is

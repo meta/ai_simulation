@@ -28,6 +28,7 @@ class SchedulerRunTest : public ::testing::Test {
  protected:
   void SetUp() override {
     sched_.setLookaheadTimeFs(10);
+    sched_.registerContext(&ctx_);
   }
 
   // Schedule an event `delayFs` after timeNow() that appends `delayFs` to
@@ -48,11 +49,16 @@ class SchedulerRunTest : public ::testing::Test {
 
 TEST_F(SchedulerRunTest, ScheduleAfterUsesTheStopTimeForANewContext) {
   sched_.runUntil(Time(10));
-  recordAfter(3);
+  Scheduler::SimulationContext late;
+  sched_.registerContext(&late);
+  bool ran = false;
+  const auto event =
+      sched_.scheduleAfter(&late, Duration(3), [&ran] { ran = true; });
+  EXPECT_EQ(event.getEventTimeFs(), 13);
 
   sched_.run();
 
-  EXPECT_EQ(executedDelaysFs_, (std::vector<uint64_t>{3}));
+  EXPECT_TRUE(ran);
   EXPECT_EQ(sched_.timeNow(), Time(13));
 }
 
@@ -60,6 +66,7 @@ TEST_F(SchedulerRunTest, ScheduleAfterOrdersFrameBoundaryEventsBySource) {
   // ctx_ was created first, so its event sorts before the receiver's own
   // event, and both sort before the one scheduled between runs.
   Scheduler::SimulationContext receiver;
+  sched_.registerContext(&receiver);
   std::vector<std::string> order;
   const auto record = [&](const char* source) { order.emplace_back(source); };
   sched_.scheduleAfter(&receiver, Time(10), record, "between runs");
@@ -86,6 +93,7 @@ TEST_F(SchedulerRunTest, ScheduleAfterRejectsWrappedLocalTime) {
 
 TEST_F(SchedulerRunTest, ScheduleAfterRejectsRemoteTimeBeforeFrameEnd) {
   Scheduler::SimulationContext receiver;
+  sched_.registerContext(&receiver);
   sched_.scheduleAfter(&ctx_, Duration(7), [&] {
     sched_.scheduleAfter(&receiver, Duration(2), [] {});
   });

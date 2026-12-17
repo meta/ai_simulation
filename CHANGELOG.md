@@ -425,6 +425,13 @@ on `main` has the detail.
 - `RoceSocketBase::fetchDataAndSend` takes the `Message` instead of its
   sequence number and WRITE fields, and whether the bytes start the message;
   an override must change with it.
+- Register a bare `SimulationContext` with `registerContext()` before scheduling
+  on it. `scheduleAfter()` throws `std::invalid_argument` for an unregistered
+  destination. `SimContext` already registers itself at construction.
+- Events scheduled before or between runs go directly into the destination
+  context's queue. Cancelling one immediately releases its callback,
+  invalidates its handle and removes it from `PdesEngine::getEventCount()`
+  without waiting for the next `run()`.
 - `Scheduler::EventHandle::cancel()` of an event in its context's queue now
   destroys the event's callback and ends its handles at once, so
   `getEventTimeFs()` returns 0. The event stays queued, marked cancelled, until

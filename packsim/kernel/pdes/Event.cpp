@@ -34,10 +34,9 @@ void cancelNow(RawEvent& event) noexcept {
     case RawEvent::kCancelled:
       return;
     case RawEvent::kNotQueued:
-      // The event waits in a backlog or an outbox, and the thread that moves
-      // it into its context's queue recycles it instead (see
-      // PdesEngine::queueNewEvents()). Or it is running, and its worker
-      // recycles it after the callback returns.
+      // An event waiting in an outbox is recycled at the frame boundary
+      // (PdesEngine::queueNewEvents()). A running event is recycled when
+      // its callback returns.
       event.queueIndex = RawEvent::kCancelled;
       return;
     default:

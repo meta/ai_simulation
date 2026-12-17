@@ -39,7 +39,9 @@ namespace packsim::pdes {
  *      RawEvent* front = queue.popFront(); // cancelled: recycle, do not run
  *
  * NOTE: Not thread-safe. Only the worker that runs the context touches its
- * queue during a frame; between frames, the thread driving the engine does.
+ * queue during a frame. Between frames, the context's assigned worker drains
+ * incoming outboxes into it, or the main thread does while the workers wait.
+ * Before and between runs, the caller has exclusive access.
  */
 class EventQueue {
  public:

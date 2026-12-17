@@ -84,11 +84,7 @@ struct WorkerThread {
   WorkerThread& operator=(const WorkerThread&) = delete;
   WorkerThread& operator=(WorkerThread&&) = delete;
 
-  ~WorkerThread() {
-    for (RawEvent* const event : eventBacklog) {
-      delete event;
-    }
-  }
+  ~WorkerThread() = default;
 
   // Thread that will back up this worker.
   std::unique_ptr<std::jthread> threadPtr;
@@ -112,12 +108,6 @@ struct WorkerThread {
   uint64_t lastEventTimeFs{0};
 
   uint64_t eventsExecuted{0};
-
-  // Events scheduled on this worker's contexts while the engine is not
-  // running. The main thread moves them into their contexts' queues before the
-  // next run's first frame. Between runs the engine is called from one thread
-  // at a time, so it needs no synchronization.
-  std::vector<RawEvent*> eventBacklog;
 
   // The number of events this worker left pending at the end of the frame:
   // those its running contexts scheduled on other contexts, and those left in
@@ -146,8 +136,8 @@ struct WorkerThread {
 /// user can decide how they associate events to various in memory objects
 /// (i.e., contexts) based on their design. For example, whether events are
 /// pulled together per node, per pod, per region or per building for a network
-/// simulation is user's call. Scheduling takes no lock except the first time
-/// the engine sees a context; during a run, an event for another context waits
+/// simulation is user's call. Register each context before scheduling on it.
+/// Scheduling takes no lock. During a run, an event for another context waits
 /// in an outbox until the frame ends. The run/stop state has its own mutex,
 /// taken at frame boundaries and by `stop()` and `getLastEventTimeFs()`.
 ///
@@ -172,6 +162,8 @@ struct WorkerThread {
 ///   Cutset cutset1; // represents network cutset 1
 ///   Cutset cutset2; // represents network cutset 2
 ///
+///   pdes.registerContext(&cutset1);
+///   pdes.registerContext(&cutset2);
 ///   pdes.scheduleAfter(&cutset1, /* delayFs= */ 0, [] {});
 ///   pdes.scheduleAfter(&cutset2, /* delayFs= */ 5, [] {});
 ///
@@ -220,6 +212,9 @@ class PdesEngine {
    * Schedule an event on `context` after a delay from the calling event or,
    * between runs, from the time where the last run stopped.
    *
+   * `SimContext` registers itself at construction. Call `registerContext()`
+   * explicitly for a bare `SimulationContext` before scheduling on it.
+   *
    * @param context  Target context that will run this event.
    * @param delayFs  Delay in femtoseconds.
    * @param func     Function to run for this event.
@@ -228,6 +223,7 @@ class PdesEngine {
    *                 never by non-const reference.
    *
    * @return Handle that can cancel the event before it runs.
+   * @throw std::invalid_argument if `context` is not registered here.
    * @throw std::runtime_error if the event time overflows, if an event on
    *        another context would run in the current frame, or if called
    *        during a run from outside the PDES worker pool.
@@ -238,6 +234,11 @@ class PdesEngine {
       const uint64_t delayFs,
       TFunc&& func,
       TArgs&&... args) {
+    // `producer` is null only before the first run() (workload setup) or
+    // between runs (e.g. a shell ping while paused). With no active frame,
+    // even a zero-delay event goes directly to the registered context's queue.
+    // During run(), getCurrentThread() rejects callers outside this engine's
+    // worker pool rather than returning null.
     auto* const producer = LIKELY(isRunning_) ? getCurrentThread() : nullptr;
     auto* const source = producer ? producer->currentContext : nullptr;
     const auto nowFs = source ? source->nowFs() : lastEventTimeFs_;
@@ -245,19 +246,33 @@ class PdesEngine {
     if (timeFs < nowFs) {
       throw std::runtime_error("Time overflow, cannot schedule the event.");
     }
-    if (source == context) {
-      return enqueueLocal(
-          *context,
-          timeFs,
-          std::forward<TFunc>(func),
-          std::forward<TArgs>(args)...);
+    if (UNLIKELY(
+            context == nullptr ||
+            (source != context &&
+             context->engineId.load(std::memory_order_acquire) != engineId_))) {
+      throw std::invalid_argument(
+          "Destination context is not registered with this PDES engine.");
     }
-    return enqueueRemote(
-        *context,
-        producer,
-        timeFs,
-        std::forward<TFunc>(func),
-        std::forward<TArgs>(args)...);
+    const bool isRemote = producer != nullptr && source != context;
+    // Another worker may be advancing the destination's clock. Check against
+    // the frame boundary instead, before taking ownership of the callback.
+    if (isRemote && timeFs < nextFrameTimeFs_) {
+      throw std::runtime_error(
+          "Cannot schedule an event on another context before the end of the "
+          "current frame");
+    }
+
+    auto* const event = EventPool::get().pop();
+    event->timeFs = timeFs;
+    event->context = context;
+    setEventFunc(
+        *event, std::forward<TFunc>(func), std::forward<TArgs>(args)...);
+    if (isRemote) {
+      enqueueRemote(*event, *producer);
+    } else {
+      enqueueLocal(*event, source);
+    }
+    return Event(event);
   }
 
   /**
@@ -332,11 +347,15 @@ class PdesEngine {
   virtual uint64_t getEventCount() const;
 
   /**
-   * Ensure that a context has been assigned to a thread so that, even if no
-   * events are scheduled on that context, the time on the context will be
-   * advanced. This is primarily of importance in unit testing, where we may
-   * advance the simulation time and then check for the state of an object at
-   * that time, outside of a simulation event.
+   * Assign `context` to a worker. Call it before scheduling on the context; an
+   * event may also call it during a run. The engine advances the clock of every
+   * registered context, even an idle one.
+   *
+   * NOTE: A context belongs to one engine at a time. After it is registered
+   * with a different engine, the engine it left must not run again: it still
+   * lists the context on its original worker.
+   *
+   * @param context  Context to assign to one of this engine's workers.
    */
   void registerContext(SimulationContext* context);
 
@@ -446,112 +465,54 @@ class PdesEngine {
 
  private:
   /**
-   * Queue an event of the running context on that context. Only the running
-   * context writes its own queue during a frame.
+   * Queue `event` directly on its context. During a frame only the running
+   * context writes its own queue; between runs the workers are idle, so the
+   * caller may write any context's queue.
    *
-   * @param context  The running context, which also runs the event.
-   * @param timeFs   Time of the event in femtoseconds.
-   * @param func     Function to run for this event.
-   * @param args     Arguments passed to the function as rvalues.
-   *
-   * @return  Handle that can cancel the event before it runs.
+   * @param event   Event to queue, with its time, context and function set.
+   * @param source  The running context, which is also the event's context;
+   *                null between runs.
    */
-  template <typename TFunc, typename... TArgs>
-  static Event enqueueLocal(
-      SimulationContext& context,
-      const uint64_t timeFs,
-      TFunc&& func,
-      TArgs&&... args) {
-    auto* const eventPtr = EventPool::get().pop();
-    eventPtr->timeFs = timeFs;
-    setEventFunc(
-        *eventPtr, std::forward<TFunc>(func), std::forward<TArgs>(args)...);
-    eventPtr->context = &context;
-    eventPtr->setSortId(context.ctxIdx, context.nextEventId++);
-    context.eventQ.push(eventPtr);
-    return Event(eventPtr);
+  void enqueueLocal(RawEvent& event, SimulationContext* const source) {
+    if (LIKELY(source != nullptr)) {
+      event.setSortId(source->ctxIdx, source->nextEventId++);
+    } else {
+      // At equal times, injections follow context events in submission order.
+      event.setSortId(kDefaultCtxIdx, defaultEventCtr_++);
+    }
+    event.context->eventQ.push(&event);
   }
 
   /**
-   * Send an event to `context` from another context, even one on the same
-   * worker, or from outside the engine between runs.
+   * Send `event` from the running context of `producer` to another context,
+   * even one on the same worker, through the outbox from `producer` to that
+   * context's worker.
    *
-   * @param context   Context that runs the event.
-   * @param producer  Worker running the calling event; null between runs.
-   * @param timeFs    Time of the event in femtoseconds.
-   * @param func      Function to run for this event.
-   * @param args      Arguments passed to the function as rvalues.
-   *
-   * @return  Handle that can cancel the event before it runs.
-   * @throw std::runtime_error if the event would run before the end of the
-   *        current frame.
+   * @param event     Event to send, with its time, context and function set.
+   * @param producer  Worker running the calling event.
    */
-  template <typename TFunc, typename... TArgs>
-  Event enqueueRemote(
-      SimulationContext& context,
-      detail::WorkerThread* const producer,
-      const uint64_t timeFs,
-      TFunc&& func,
-      TArgs&&... args) {
-    // `context` may be running on another worker, so the check must not read
-    // its clock: the answer would depend on how far that worker has got. It
-    // throws, as the causality check does, so `run()` reports the error to its
-    // caller instead of the process aborting.
-    if (timeFs < nextFrameTimeFs_) {
-      throw std::runtime_error(
-          "Cannot schedule an event on another context before the end of the "
-          "current frame");
-    }
-    const size_t threadId = contextToThreadNum(&context);
-    auto* const eventPtr = EventPool::get().pop();
-    if (producer != nullptr) {
-      SimulationContext* srcCtx = producer->currentContext;
-      eventPtr->setSortId(srcCtx->ctxIdx, srcCtx->nextEventId++);
-    } else {
-      eventPtr->setSortId(kDefaultCtxIdx, defaultEventCtr_++);
-    }
-
-    // Create a new event.
-    eventPtr->timeFs = timeFs;
-    setEventFunc(
-        *eventPtr, std::forward<TFunc>(func), std::forward<TArgs>(args)...);
-    eventPtr->context = &context;
-
-    // During a run the event waits in the outbox from this worker to the
-    // context's worker, which moves it into the context's queue when the frame
-    // ends, and this worker counts it as pending at the frame's end. Between
-    // runs it waits in the backlog of the context's worker.
-    if (producer != nullptr) {
-      outboxes_[outboxIndex(producer->threadId, threadId)].events.emplace_back(
-          eventPtr);
-      ++producer->pendingEventsAtFrameEnd;
-    } else {
-      threadPool_.at(threadId)->eventBacklog.emplace_back(eventPtr);
-    }
-
-    return Event(eventPtr);
+  void enqueueRemote(RawEvent& event, detail::WorkerThread& producer) {
+    const size_t destination = contextToThreadNum(event.context);
+    auto& source = *producer.currentContext;
+    event.setSortId(source.ctxIdx, source.nextEventId++);
+    outboxes_[outboxIndex(producer.threadId, destination)].events.emplace_back(
+        &event);
+    ++producer.pendingEventsAtFrameEnd;
   }
 
  protected:
   /**
-   * Tell the worker thread a given context is assigned to. That worker receives
-   * the events other contexts schedule on it and lists it in each frame;
-   * without work sharing it also runs all of the context's events. This
-   * round-robins all contexts across various threads with the assumption that
-   * all contexts are relatively similar in load. The assignment is cached in
-   * the context, so only the first lookup by this engine takes a lock.
+   * Return the worker that `context` is assigned to. Scheduling never assigns
+   * a worker: `registerContext()` does, and `rebalanceContexts()` may move the
+   * context to another worker between frames.
    *
-   * NOTE: A context belongs to one engine at a time: a lookup by another engine
-   * assigns it to that engine's threads. Once another engine has taken a
-   * context, the engine it left must not run again, because that engine still
-   * lists the context on the thread it had: destroy the old engine first, as
-   * `Scheduler::buildNewEngine()` does.
+   * @param context  Context registered with this engine.
    *
-   * @param  context  Context to assign to a thread ID.
-   *
-   * @return  Thread ID for the context which is between 0 and numThreads_
+   * @return Index of the worker that receives the context's incoming events.
    */
-  size_t contextToThreadNum(SimulationContext* context) const;
+  size_t contextToThreadNum(const SimulationContext* context) const {
+    return context->threadIdx.load(std::memory_order_relaxed);
+  }
 
   /**
    * Get the current worker thread.
@@ -592,9 +553,9 @@ class PdesEngine {
 
   /**
    * Prepare every worker's part of the next frame on this thread while the
-   * workers wait: move the backlogs, and any events left in the outboxes, into
-   * their contexts' queues, take every worker's snapshot and reset its claim
-   * index. Call it before a run's first frame and after a rebalance.
+   * workers wait: recover any events left in the outboxes, take every
+   * worker's snapshot and reset its claim index. Call it before a run's
+   * first frame and after a rebalance.
    */
   void prepareFrameOnMainThread();
 
@@ -689,19 +650,9 @@ class PdesEngine {
   }
 
   /**
-   * Move `worker`'s backlog of new events into their contexts' queues,
-   * recycling those cancelled while they waited. Call it on the main thread
-   * while the workers wait.
-   *
-   * @param worker  Worker whose backlog to drain.
-   */
-  static void drainEventBacklog(detail::WorkerThread& worker);
-
-  /**
-   * Move the new events in `events` into their contexts' queues, recycling
-   * those cancelled while they waited in a backlog or an outbox, and remove
-   * them from `events`. If queueing one throws, `events` keeps only the events
-   * after it.
+   * Move the outbox's events into their contexts' queues, recycling those
+   * cancelled while they waited. If queueing one throws, `events` keeps only
+   * the events after it.
    *
    * @param events  Events to move; none is in a context's queue.
    */
@@ -822,9 +773,9 @@ class PdesEngine {
   // loop.
   uint64_t pendingEventsAfterFrame_ = 0;
 
-  // Serializes assigning a context this engine has not seen to a thread.
-  mutable folly::SharedMutex threadIdConstructMutex_;
-  mutable size_t nextContextId_ = 0;
+  // Serializes registerContext().
+  std::mutex threadIdConstructMutex_;
+  size_t nextContextId_ = 0;
 
   std::vector<std::unique_ptr<detail::WorkerThread>> threadPool_;
 

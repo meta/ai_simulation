@@ -45,6 +45,7 @@ TEST(SchedulerTest, RequestPauseAndResume) {
   sched.setLookaheadTimeFs(10);
 
   Scheduler::SimulationContext ctx;
+  sched.registerContext(&ctx);
   std::vector<uint64_t> executed;
   sched.scheduleAfter(
       &ctx, Time(5), [&executed]() { executed.emplace_back(5); });
@@ -72,6 +73,7 @@ TEST(SchedulerTest, ClearPauseRequest) {
   sched.setLookaheadTimeFs(10);
 
   Scheduler::SimulationContext ctx;
+  sched.registerContext(&ctx);
   std::vector<uint64_t> executed;
   sched.scheduleAfter(
       &ctx, Time(5), [&executed]() { executed.emplace_back(5); });
@@ -97,6 +99,7 @@ TEST(SchedulerTest, PauseRequestNotCarriedAcrossRuns) {
   sched.run();
 
   Scheduler::SimulationContext ctx;
+  sched.registerContext(&ctx);
   std::vector<uint64_t> executed;
   sched.scheduleAfter(
       &ctx, Time(5), [&executed]() { executed.emplace_back(5); });

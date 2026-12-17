@@ -83,6 +83,7 @@ class Scheduler {
    *
    * @return  Handle that can cancel the event before it runs.
    *
+   * @throw std::invalid_argument if `ctx` is not registered here.
    * @throw std::runtime_error if the event time overflows, if an event on
    *        another context would run in the current frame, or if called
    *        during a run from outside the PDES pool.
@@ -110,7 +111,7 @@ class Scheduler {
    *
    * @return  Handle that can cancel the event before it runs.
    *
-   * @throw std::runtime_error as the `Duration` overload does.
+   * @throw std::invalid_argument or std::runtime_error as for `Duration`.
    */
   template <typename TFunc, typename... TArgs>
   EventHandle scheduleAfter(
@@ -167,6 +168,8 @@ class Scheduler {
 
   void buildNewEngine();
 
+  // Required before scheduling on a bare SimulationContext. SimContext does
+  // this in its constructor.
   void registerContext(SimulationContext* ctx);
 
   Time getLookaheadTime() const;

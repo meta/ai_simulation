@@ -24,6 +24,8 @@ TEST(EventDeathTest, CancelFromAnotherContextAbortsInDebugBuilds) {
         auto pdes = PdesEngine(/* lookaheadTimeFs= */ 100, /* numThreads= */ 1);
         SimulationContext canceller;
         SimulationContext target;
+        pdes.registerContext(&canceller);
+        pdes.registerContext(&target);
         const Event event =
             pdes.scheduleAfter(&target, /* delayFs= */ 150, []() {});
         pdes.scheduleAfter(

@@ -375,7 +375,6 @@ uint64_t PdesEngine::getEventCount() const {
     events += outbox.events.size();
   }
   for (const auto& thread : threadPool_) {
-    events += thread->eventBacklog.size();
     auto ctxs = thread->contexts.rlock();
     for (const auto& ctx : *ctxs) {
       events += ctx->eventQ.size();
@@ -392,27 +391,16 @@ uint64_t PdesEngine::getEventsExecuted() const {
   return events;
 }
 
-size_t PdesEngine::contextToThreadNum(SimulationContext* context) const {
-  // The release store below publishes `threadIdx` with the engine id. Between
-  // frames, rebalanceContexts() moves contexts with relaxed stores, which the
-  // frame barriers publish.
-  if (LIKELY(context->engineId.load(std::memory_order_acquire) == engineId_)) {
-    return context->threadIdx.load(std::memory_order_relaxed);
-  }
-  std::unique_lock constructionLock(threadIdConstructMutex_);
-  // Check again in case another thread assigned the context while this one
-  // waited for the lock.
-  if (context->engineId.load(std::memory_order_relaxed) != engineId_) {
-    const size_t threadId = nextContextId_++ % threadPool_.size();
-    threadPool_.at(threadId)->contexts.wlock()->emplace_back(context);
-    context->threadIdx.store(threadId, std::memory_order_relaxed);
-    context->engineId.store(engineId_, std::memory_order_release);
-  }
-  return context->threadIdx.load(std::memory_order_relaxed);
-}
-
 void PdesEngine::registerContext(SimulationContext* context) {
-  contextToThreadNum(context);
+  std::unique_lock constructionLock(threadIdConstructMutex_);
+  if (context->engineId.load(std::memory_order_relaxed) == engineId_) {
+    return;
+  }
+  const size_t threadId = nextContextId_++ % threadPool_.size();
+  threadPool_.at(threadId)->contexts.wlock()->emplace_back(context);
+  context->threadIdx.store(threadId, std::memory_order_relaxed);
+  // Publish the assignment before another worker can schedule on this context.
+  context->engineId.store(engineId_, std::memory_order_release);
 }
 
 detail::WorkerThread* PdesEngine::getCurrentThread() const {
@@ -444,7 +432,7 @@ void PdesEngine::runFrame(uint64_t const durationFs) {
   endSyncPointPtr_->arrive_and_wait();
   // The workers now move this frame's events into their contexts' queues while
   // this thread carries on. Until the next frame starts, it must not read or
-  // change the queues, the outboxes, the backlogs or the snapshots.
+  // change the queues, the outboxes or the snapshots.
   isQueueFillPending_ = true;
   pendingEventsAfterFrame_ = std::transform_reduce(
       threadPool_.begin(),
@@ -535,14 +523,13 @@ void PdesEngine::rethrowQueuedExceptions() {
 
 void PdesEngine::prepareFrameOnMainThread() {
   // The workers wait at the start barrier, so this thread is the only one
-  // touching the backlogs, the outboxes, the queues and the snapshots.
+  // touching the outboxes, the queues and the snapshots.
   XDCHECK(!isQueueFillPending_);
   // The outboxes still hold events only if a worker failed to fill its queues.
   for (detail::Outbox& outbox : outboxes_) {
     queueNewEvents(outbox.events);
   }
   for (const auto& thread : threadPool_) {
-    drainEventBacklog(*thread);
     thread->frameContexts = *thread->contexts.rlock();
     thread->nextClaim.store(0, std::memory_order_relaxed);
   }
@@ -578,10 +565,6 @@ void PdesEngine::queueWorkerException(
   if (event) {
     EventPool::get().push(event);
   }
-}
-
-void PdesEngine::drainEventBacklog(detail::WorkerThread& worker) {
-  queueNewEvents(worker.eventBacklog);
 }
 
 void PdesEngine::queueNewEvents(std::vector<RawEvent*>& events) {
@@ -814,9 +797,6 @@ void PdesEngine::rebalanceContexts() {
     }
     ctxs->clear();
     thread->currentContext = nullptr;
-
-    // Drain thread's backlog
-    drainEventBacklog(*thread);
   }
 
   // If flag is not set, reset the time spent per context to 0. We've already

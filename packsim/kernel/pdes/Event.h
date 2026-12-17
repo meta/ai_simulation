@@ -59,9 +59,9 @@ struct Event {
    * everything it holds, is destroyed at once; the event stays in its
    * context's queue, no longer counted, until it reaches the front, where its
    * worker recycles it, or until the queue drops cancelled entries
-   * (EventQueue::compact()). An event still waiting in a backlog or an outbox
-   * is only marked, and recycled, callback and all, when it is moved out of
-   * there. No-op on a default-constructed handle, on a stale handle (the event
+   * (EventQueue::compact()). An event still waiting in an outbox is only
+   * marked and is recycled with its callback when the outbox is drained.
+   * No-op on a default-constructed handle, on a stale handle (the event
    * already ran or was cancelled and its slot was recycled), and on an
    * already-cancelled event, so callers need not check isActive() first.
    * Called from the event's own callback, it does not stop that run; it only

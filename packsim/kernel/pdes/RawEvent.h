@@ -51,8 +51,8 @@ struct RawEvent {
   std::atomic_uint32_t version{0};
 
   // Where the event is: kQueued in its context's queue, kNotQueued while it
-  // waits in a backlog or an outbox, or runs, and kCancelled once it is
-  // cancelled, wherever it is (see EventQueue::markCancelled).
+  // waits in an outbox or runs, and kCancelled once it is cancelled, wherever
+  // it is (see EventQueue::markCancelled).
   // 4 bytes
   uint32_t queueIndex = kNotQueued;
 
@@ -98,19 +98,20 @@ struct RawEvent {
   }
 
   // Every access to `version` is relaxed. One thread at a time uses an event:
-  // the thread that moves it from a backlog or an outbox into its context's
-  // queue (the context's worker after a frame, or the main thread while the
-  // workers wait), and then the worker that runs the context, which pops,
-  // runs, cancels and resets the event and queues the context's own new
-  // events. A handle may read or cancel the event only on the thread that runs
-  // its context or between runs: the workers fill their queues between frames.
-  // Program order or the frame barriers (which also order a context's move to
-  // another thread) order each access against those it must see, and none of
-  // them publishes other data, so they only need to be tear-free: the bump
-  // needs no read-modify-write and no store a fence. `queueIndex` follows the
-  // same rule, and no thread reads it while another may write it, so it is a
-  // plain field. A handle used from another thread within a frame races the
-  // event under any memory order.
+  // the thread that schedules it (the caller between runs, or the worker that
+  // runs the sending context, which queues it locally or appends it to an
+  // outbox); for an outbox, the thread that moves it into its context's queue
+  // after the frame (the context's worker, or the main thread while the workers
+  // wait); and then the worker that runs the destination context, which pops,
+  // runs, cancels and resets the event. A handle may read or cancel the event
+  // only on the thread that runs its context or between runs: the workers fill
+  // their queues between frames. Program order or the frame barriers (which
+  // also order a context's move to another thread) order each access against
+  // those it must see, and none of them publishes other data, so they only need
+  // to be tear-free: the bump needs no read-modify-write and no store a fence.
+  // `queueIndex` follows the same rule, and no thread reads it while another
+  // may write it, so it is a plain field. A handle used from another thread
+  // within a frame races the event under any memory order.
   void endHandles() noexcept {
     version.store(
         version.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);

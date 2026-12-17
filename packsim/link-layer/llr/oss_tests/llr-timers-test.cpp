@@ -221,12 +221,11 @@ TEST_F(LlrTimersTest, DisabledDataAgeTimerIsNeverArmed) {
     bringToAdvance(llr);
     const auto queuedBefore = static_cast<int64_t>(ctx().eventQ.size());
     EXPECT_TRUE(txAndCapture(llr, makePacket(100)));
-    // The send's events wait in a backlog until the next run queues them.
-    scheduler().run(Time::fromUs(1));
-    // Started anyway, a disabled timer would expire at once (its length is 0)
-    // and send the link back to INIT.
-    EXPECT_EQ(llr.txState(), TxState::ADVANCE);
     const auto added = static_cast<int64_t>(ctx().eventQ.size()) - queuedBefore;
+    // If a disabled timer were armed, its zero delay would immediately send
+    // the link back to INIT.
+    scheduler().run(Time::fromUs(1));
+    EXPECT_EQ(llr.txState(), TxState::ADVANCE);
     llr.shutdown();
     // Bounded: draining to empty would simulate up to the latest queued event,
     // an hour away if a long timer was armed.
