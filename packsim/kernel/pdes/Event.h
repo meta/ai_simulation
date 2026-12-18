@@ -27,12 +27,11 @@ namespace packsim::pdes {
  *      ...
  *      timeout.cancel(); // no-op if onTimeout already ran
  *
- * NOTE: Use a handle only from its event's own context, or between runs; debug
- * builds check this in cancel(), except for a cancel made during a run from a
- * thread outside the worker pool or while new events are moved into their
- * queues (for example by the destructor of something a cancelled callback
- * held), which is just as unsafe. To cancel another context's event, schedule
- * an event on that context, at least a lookahead ahead, that cancels it there.
+ * NOTE: Use a handle only from its event's own context, or between runs;
+ * cancel() checks this in every build, except for a cancel made during a run
+ * from a thread outside the worker pool or while new events are moved into
+ * their queues (for example by the destructor of something a cancelled
+ * callback held), which is just as unsafe.
  * Destructors of what a cancelled callback holds run inside cancel() or while
  * new events are moved into their queues, possibly outside any context, so
  * they must not schedule events or read the engine's clock
@@ -65,7 +64,9 @@ struct Event {
    * already ran or was cancelled and its slot was recycled), and on an
    * already-cancelled event, so callers need not check isActive() first.
    * Called from the event's own callback, it does not stop that run; it only
-   * makes isActive() return false.
+   * makes isActive() return false. Unless the handle is default-constructed
+   * or stale, aborts when called during a run from a context other than the
+   * event's own.
    */
   void cancel() const noexcept;
 

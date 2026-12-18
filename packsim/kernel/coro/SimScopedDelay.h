@@ -66,9 +66,8 @@ class SimScopedDelay {
 
   /**
    * Cancel the scheduled resume if the frame is destroyed before the delay
-   * fired (the teardown case). No-op if the delay already fired or was never
-   * armed — `Event::cancel()` is guarded by a version check (see pdes/Event.h),
-   * so cancelling a fired or stale event handle is safe.
+   * fired (the teardown case). After the delay fires, or if the coroutine
+   * never awaited it, the handle is empty and the cancel does nothing.
    */
   ~SimScopedDelay() noexcept {
     scheduledResume_.cancel();
@@ -87,7 +86,15 @@ class SimScopedDelay {
    * @param h  Handle to the suspended coroutine frame.
    */
   void await_suspend(std::coroutine_handle<> h) noexcept {
-    scheduledResume_ = ctx_->schedule(delay_, [h] { h.resume(); });
+    // The callback may use `this`: the suspended coroutine frame holds this
+    // awaitable until the callback runs, and destroying the frame first runs
+    // ~SimScopedDelay, which cancels the event. The callback empties the
+    // handle before it resumes the coroutine, because resuming may destroy
+    // this awaitable.
+    scheduledResume_ = ctx_->schedule(delay_, [this, h] {
+      scheduledResume_ = {};
+      h.resume();
+    });
   }
 
   /** No-op. simScopedDelay does not produce a value. */
@@ -96,8 +103,9 @@ class SimScopedDelay {
  private:
   const folly::not_null<SimContext*> ctx_;
   const Time delay_;
-  // PDES event handle of the scheduled resume. Cancelled by ~SimScopedDelay if
-  // the frame is destroyed before the resume fires.
+  // Handle of the PDES event that resumes the coroutine, emptied when the
+  // event's callback starts. ~SimScopedDelay cancels the event if the
+  // coroutine frame is destroyed before then.
   Scheduler::EventHandle scheduledResume_{};
 };
 

@@ -41,13 +41,12 @@ TEST(EventDeathTest, RegisteringAfterTheOriginalEngineIsGoneAborts) {
       "Context reused is already registered");
 }
 
-TEST(EventDeathTest, CancelFromAnotherContextAbortsInDebugBuilds) {
-  // The statement builds its own engine: in a debug build it runs in the death
-  // test's forked child, and this binary starts no thread before the fork, so
-  // the engine's worker can start there. In an opt build the check is compiled
-  // out and the statement runs here, on one worker, where the cancel is safe.
+TEST(EventDeathTest, CancelFromAnotherContextAborts) {
+  // The statement builds its own engine: it runs in the death test's forked
+  // child, and this binary starts no thread before the fork, so the engine's
+  // worker can start there.
   // NOLINTNEXTLINE(facebook-gtest-expect-death)
-  EXPECT_DEBUG_DEATH(
+  EXPECT_DEATH(
       {
         auto pdes = PdesEngine(/* lookaheadTimeFs= */ 100, /* numThreads= */ 1);
         SimulationContext canceller;

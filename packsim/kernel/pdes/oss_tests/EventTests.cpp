@@ -21,6 +21,14 @@ TEST(Event, DefaultConstructedIsInvalidAndInactive) {
   EXPECT_EQ(event.getEventTimeFs(), 0u);
 }
 
+TEST(Event, CancelThroughADefaultConstructedHandleDoesNothing) {
+  const Event event;
+
+  event.cancel();
+
+  EXPECT_FALSE(event.isActive());
+}
+
 TEST(Event, ValidHandleReflectsRawEventState) {
   RawEvent raw;
   raw.timeFs = 42;

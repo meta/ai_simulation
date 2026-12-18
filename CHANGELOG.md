@@ -443,8 +443,8 @@ on `main` has the detail.
   64 and outnumber the rest, when the engine drops them all at the start of a
   frame. This bounds the dead events that a timer leaves behind when it is
   restarted by cancelling and rescheduling its event. Results do not change.
-  Debug builds abort when a context cancels another context's event during a
-  run.
+  In every build, `cancel()` aborts when a context cancels another context's
+  event during a run.
 - `SimpleNicDatapath` can no longer be copied or moved, since it may hold the
   event that ends a busy period; hold it by pointer.
 - `RoceSocketBase::ackRcvd` takes the receive credit the ACK carries, and

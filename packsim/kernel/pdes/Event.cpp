@@ -30,13 +30,12 @@ void Event::cancel() const noexcept {
   }
   // From another context, marking the event would change a queue that another
   // worker may be using (see the NOTE on Event).
-  XDCHECK(
-      RunningContext::get() == nullptr ||
-      RunningContext::get() == rawEvent->context)
+  const SimulationContext* const runningContext = RunningContext::get();
+  XCHECK(runningContext == nullptr || runningContext == rawEvent->context)
       << fmt::format(
              "Context {} cancelled an event of context {}; cancel it from "
              "its own context",
-             RunningContext::get()->nameWithPtr(),
+             runningContext->nameWithPtr(),
              rawEvent->context->nameWithPtr());
   switch (rawEvent->queueIndex) {
     case RawEvent::kCancelled:
