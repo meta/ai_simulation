@@ -34,11 +34,11 @@ namespace packsim::coro {
  * Naming note: "Scoped" here means the task's lifetime is scoped to its owner
  * (RAII), not a container of tasks — contrast `folly::coro::AsyncScope`, which
  * is a multi-task scope. The single owned move-only coroutine analog is
- * `folly::coro::Task` (lazy/awaited) ~ packsim's `SimResultTask`; folly has no
- * "held, externally-destroyed background task" because it cancels cooperatively
- * via `folly::CancellationToken` rather than by destroying frames. PackSim
- * destroys frames, which is safe only while the frame is parked on an awaitable
- * that cleans up after itself (see "Teardown contract").
+ * `folly::coro::movable_task` (lazy/awaited) ~ packsim's `SimResultTask`; folly
+ * has no "held, externally-destroyed background task" because it cancels
+ * cooperatively via `folly::CancellationToken` rather than by destroying
+ * frames. PackSim destroys frames, which is safe only while the frame is parked
+ * on an awaitable that cleans up after itself (see "Teardown contract").
  *
  * Example:
  *

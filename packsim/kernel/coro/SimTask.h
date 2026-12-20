@@ -115,8 +115,9 @@ static_assert(std::is_trivially_destructible_v<SimTask>);
 // ============================================================================
 
 /**
- * Value-returning coroutine return type. Inspired by `folly::coro::Task<T>`
- * but specialized for PackSim's PDES single-context model.
+ * Value-returning coroutine return type. Inspired by
+ * `folly::coro::movable_task<T>` but specialized for PackSim's PDES
+ * single-context model.
  *
  *
  * ### Differences vs `SimTask`
@@ -136,8 +137,8 @@ static_assert(std::is_trivially_destructible_v<SimTask>);
  * runFoo()`, so the body needs to begin executing as soon as the helper is
  * invoked — the async work it kicks off (sending a frame, arming a timer)
  * should hit the PDES queue immediately, not defer to the moment of `co_await`.
- * Lazy start (folly::coro::Task's choice) would require a separate "kick" step
- * which doesn't fit the simulation runtime.
+ * Lazy start (folly::coro::movable_task's choice) would require a separate
+ * "kick" step which doesn't fit the simulation runtime.
  *
  * ### Single-await contract
  * A SimResultTask<T> can be `co_await`'d at most once. The value is moved
@@ -159,7 +160,7 @@ static_assert(std::is_trivially_destructible_v<SimTask>);
  * When the producer body finishes, its `final_suspend` returns an awaiter
  * whose `await_suspend` returns the parent's `coroutine_handle`, transferring
  * control directly to the parent without going through the scheduler. This
- * matches `folly::coro::Task<T>` behavior and is HALO-friendly.
+ * matches `folly::coro::movable_task<T>` behavior and is HALO-friendly.
  *
  * ### Single-SimContext only
  * Unlike a `SimTask` (which may migrate with `simScheduleOn`), producer and
@@ -245,8 +246,8 @@ SimResultTask {
 
     // Continuation of the awaiting coroutine. Set by
     // `Awaiter::await_suspend`; resumed by `FinalAwaiter::await_suspend`
-    // via symmetric transfer. (folly::coro::Task and cppcoro call this the
-    // "continuation"; same concept.)
+    // via symmetric transfer. (folly::coro::movable_task and cppcoro call this
+    // the "continuation"; same concept.)
     std::coroutine_handle<> continuation_{};
 
     promise_type() noexcept {}
