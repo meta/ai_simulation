@@ -17,6 +17,16 @@
 
 namespace packsim {
 
+// How forward progress lowers the exponent in a range, in the NIC's encoding.
+enum class AdpRetxDecMode : int32_t {
+  // Quarter the timeout: exponent - 2.
+  TO_DIV_4 = 0,
+  // Halve the timeout: exponent - 1.
+  TO_DIV_2 = 1,
+  // Drop to the range's lowBound.
+  TO_LOW_BOUND = 2,
+};
+
 // Exponents [lowBound, lowBound + size]; exponent g times out after
 // timeBase << g.
 struct AdpRetxTimeoutRange {
@@ -26,6 +36,10 @@ struct AdpRetxTimeoutRange {
   uint8_t size{0};
   // Timeouts in a row at one exponent before the next; at least 1.
   uint16_t retryNum{0};
+  // How forward progress lowers the exponent in this range.
+  AdpRetxDecMode decMode{AdpRetxDecMode::TO_DIV_4};
+  // Range to step down to from lowBound; at most this range's index.
+  uint8_t prevRangeIndex{0};
 };
 
 // Profile of adaptive retransmission (AdpRetx), a NIC's back-off of the
@@ -58,6 +72,10 @@ struct AdpRetxTimeoutProfile {
  * schedule enters the range holding it, or else restarts at the start range's
  * lowBound. Each exponent in a range serves retryNum timeouts in a row; past a
  * range's top comes the next range's lowBound, and the last top holds.
+ * After a timeout, forward progress lowers the exponent by the range's
+ * decMode, not below lowBound, from where it steps to prevRangeIndex and keeps
+ * the exponent, so the next escalation can come out shorter (see
+ * onForwardProgress()).
  *
  * Example usage:
  *
@@ -116,6 +134,17 @@ class AdpRetxTimeoutSchedule {
   /** Advance once the armed timeout has expired without forward progress. */
   void onTimeout() noexcept;
 
+  /**
+   * Lower the timeout after an ACK that acknowledges new packets. At its
+   * range's lowest exponent the schedule continues in the range's
+   * prevRangeIndex and keeps the exponent, which then lies above that range's
+   * top, so the next escalation goes on to the range after prevRangeIndex, as
+   * the NIC's description of the algorithm reads: with the adjacent range as
+   * prevRangeIndex it re-arms the same exponent; with a range skipped it arms
+   * that range's lowest, which can be shorter.
+   */
+  void onForwardProgress() noexcept;
+
   // Whether a timeout has expired since construction.
   bool isEscalated() const noexcept {
     return rangeIndex_.has_value();
@@ -128,7 +157,7 @@ class AdpRetxTimeoutSchedule {
   uint8_t exponent_;
   // Range the schedule is in; unset until the first timeout.
   std::optional<uint8_t> rangeIndex_;
-  // Timeouts at exponent_ since it last changed.
+  // Timeouts in a row at exponent_; forward progress restarts the count.
   uint16_t timeoutsAtExponent_{0};
 };
 

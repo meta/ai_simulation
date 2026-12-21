@@ -45,8 +45,11 @@ AdpRetxTimeoutProfile makeProfile(std::vector<AdpRetxTimeoutRange> ranges) {
 // initial exponents 0 and 1, one range of exponents 0 to 2 used once each, and
 // the QP's budget.
 AdpRetxTimeoutProfile makeSampleProfile() {
-  AdpRetxTimeoutProfile profile =
-      makeProfile({{.lowBound = 0, .size = 2, .retryNum = 1}});
+  AdpRetxTimeoutProfile profile = makeProfile(
+      {{.lowBound = 0,
+        .size = 2,
+        .retryNum = 1,
+        .decMode = AdpRetxDecMode::TO_DIV_2}});
   profile.initRangeSize = 2;
   profile.qpTotalTimeout = true;
   return profile;
@@ -61,7 +64,19 @@ AdpRetxTimeoutProfile makeTwoRangeProfile() {
 
 // Exponents 6 to 8, each used 1000 times in a row.
 AdpRetxTimeoutProfile makeLongRetryProfile() {
-  return makeProfile({{.lowBound = 6, .size = 2, .retryNum = 1000}});
+  return makeProfile(
+      {{.lowBound = 6,
+        .size = 2,
+        .retryNum = 1000,
+        .decMode = AdpRetxDecMode::TO_LOW_BOUND}});
+}
+
+// Exponents 8 to 10, then 11 to 15, used once each and lowered by decMode;
+// range 1 steps down to range 0.
+AdpRetxTimeoutProfile makeProgressProfile(const AdpRetxDecMode decMode) {
+  return makeProfile(
+      {{.lowBound = 8, .size = 2, .retryNum = 1, .decMode = decMode},
+       {.lowBound = 11, .size = 4, .retryNum = 1, .decMode = decMode}});
 }
 
 // Timeouts the schedule arms, the initial one first, as `count` expire.
@@ -88,6 +103,27 @@ std::vector<int> armedExponents(
     schedule.onTimeout();
   }
   return exponents;
+}
+
+// Exponents after each of `count` forward progress events.
+std::vector<int> exponentsAfterProgress(
+    AdpRetxTimeoutSchedule& schedule,
+    const size_t count) {
+  std::vector<int> exponents;
+  exponents.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    schedule.onForwardProgress();
+    exponents.emplace_back(schedule.currentExponent());
+  }
+  return exponents;
+}
+
+// A schedule on a progress profile that has climbed to exponent 15.
+AdpRetxTimeoutSchedule makeClimbedSchedule(
+    const AdpRetxTimeoutProfile& profile) {
+  AdpRetxTimeoutSchedule schedule(profile, /*initExponent=*/8);
+  armedExponents(schedule, /*count=*/8);
+  return schedule;
 }
 
 } // namespace
@@ -232,6 +268,22 @@ TEST_F(AdpRetxTimeoutProfileValidationTest, RejectsZeroRetryNum) {
   expectRejected("ranges[0].retryNum is 0; it must be in [1, 65535]");
 }
 
+TEST_F(AdpRetxTimeoutProfileValidationTest, RejectsReservedDecMode) {
+  profile_.ranges[0].decMode = static_cast<AdpRetxDecMode>(3);
+  expectRejected("ranges[0].decMode is 3; it must be in [0, 2]");
+}
+
+// A thrift enum value past 8 bits is kept whole, not wrapped onto a valid mode.
+TEST_F(AdpRetxTimeoutProfileValidationTest, RejectsDecModeAbove255) {
+  profile_.ranges[0].decMode = static_cast<AdpRetxDecMode>(256);
+  expectRejected("ranges[0].decMode is 256; it must be in [0, 2]");
+}
+
+TEST_F(AdpRetxTimeoutProfileValidationTest, RejectsPrevRangeIndexAboveOwn) {
+  profile_.ranges[0].prevRangeIndex = 1;
+  expectRejected("ranges[0].prevRangeIndex is 1; it must be in [0, 0]");
+}
+
 TEST(AdpRetxTimeoutScheduleTest, RejectsAnInvalidProfile) {
   AdpRetxTimeoutProfile profile = makeSampleProfile();
   profile.retryCnt = 0;
@@ -342,6 +394,106 @@ TEST(AdpRetxTimeoutScheduleTest, EscalatesOnTheFirstTimeout) {
   EXPECT_FALSE(schedule.isEscalated());
   schedule.onTimeout();
   EXPECT_TRUE(schedule.isEscalated());
+}
+
+TEST(AdpRetxTimeoutScheduleTest, HalvingProgressStepsDownOneExponentAtATime) {
+  const AdpRetxTimeoutProfile profile =
+      makeProgressProfile(AdpRetxDecMode::TO_DIV_2);
+  AdpRetxTimeoutSchedule schedule = makeClimbedSchedule(profile);
+  // Range 1's lowBound, 11, hands over to range 0, which stops at 8.
+  const std::vector<int> expected{14, 13, 12, 11, 10, 9, 8, 8};
+  EXPECT_EQ(exponentsAfterProgress(schedule, expected.size()), expected);
+}
+
+TEST(
+    AdpRetxTimeoutScheduleTest,
+    QuarteringProgressStepsDownTwoExponentsAtATime) {
+  const AdpRetxTimeoutProfile profile =
+      makeProgressProfile(AdpRetxDecMode::TO_DIV_4);
+  AdpRetxTimeoutSchedule schedule = makeClimbedSchedule(profile);
+  const std::vector<int> expected{13, 11, 9, 8, 8};
+  EXPECT_EQ(exponentsAfterProgress(schedule, expected.size()), expected);
+}
+
+TEST(AdpRetxTimeoutScheduleTest, LowBoundProgressDropsRangeByRange) {
+  const AdpRetxTimeoutProfile profile =
+      makeProgressProfile(AdpRetxDecMode::TO_LOW_BOUND);
+  AdpRetxTimeoutSchedule schedule = makeClimbedSchedule(profile);
+  const std::vector<int> expected{11, 8, 8};
+  EXPECT_EQ(exponentsAfterProgress(schedule, expected.size()), expected);
+}
+
+TEST(AdpRetxTimeoutScheduleTest, RangeThatIsItsOwnPreviousStaysAtItsLowBound) {
+  AdpRetxTimeoutProfile profile =
+      makeProgressProfile(AdpRetxDecMode::TO_LOW_BOUND);
+  profile.ranges[1].prevRangeIndex = 1;
+  AdpRetxTimeoutSchedule schedule = makeClimbedSchedule(profile);
+  const std::vector<int> expected{11, 11};
+  EXPECT_EQ(exponentsAfterProgress(schedule, expected.size()), expected);
+}
+
+TEST(
+    AdpRetxTimeoutScheduleTest,
+    StepDownToTheAdjacentRangeReArmsTheSameTimeout) {
+  AdpRetxTimeoutProfile profile =
+      makeProgressProfile(AdpRetxDecMode::TO_LOW_BOUND);
+  profile.initLowBound = 11;
+  AdpRetxTimeoutSchedule schedule(profile, /*initExponent=*/11);
+  schedule.onTimeout();
+  schedule.onForwardProgress();
+
+  EXPECT_EQ(armedExponents(schedule, /*count=*/2), (std::vector<int>{11, 11}));
+}
+
+TEST(AdpRetxTimeoutScheduleTest, StepDownPastARangeCanShortenTheNextTimeout) {
+  AdpRetxTimeoutProfile profile = makeProfile(
+      {{.lowBound = 8,
+        .size = 2,
+        .retryNum = 1,
+        .decMode = AdpRetxDecMode::TO_LOW_BOUND},
+       {.lowBound = 11,
+        .size = 1,
+        .retryNum = 1,
+        .decMode = AdpRetxDecMode::TO_LOW_BOUND},
+       {.lowBound = 13,
+        .size = 2,
+        .retryNum = 1,
+        .decMode = AdpRetxDecMode::TO_LOW_BOUND,
+        .prevRangeIndex = 0}});
+  profile.initLowBound = 13;
+  AdpRetxTimeoutSchedule schedule(profile, /*initExponent=*/13);
+  schedule.onTimeout();
+  schedule.onForwardProgress();
+
+  EXPECT_EQ(armedExponents(schedule, /*count=*/2), (std::vector<int>{13, 11}));
+}
+
+TEST(AdpRetxTimeoutScheduleTest, ProgressBeforeAnyTimeoutChangesNothing) {
+  AdpRetxTimeoutProfile profile =
+      makeProgressProfile(AdpRetxDecMode::TO_LOW_BOUND);
+  profile.initRangeSize = 2;
+  AdpRetxTimeoutSchedule schedule(profile, /*initExponent=*/9);
+  schedule.onForwardProgress();
+  EXPECT_EQ(schedule.currentExponent(), 9);
+  EXPECT_FALSE(schedule.isEscalated());
+}
+
+TEST(AdpRetxTimeoutScheduleTest, ProgressRestartsTheRetryCount) {
+  const AdpRetxTimeoutProfile profile = makeTwoRangeProfile();
+  AdpRetxTimeoutSchedule schedule(profile, /*initExponent=*/8);
+  armedExponents(schedule, /*count=*/2);
+  schedule.onForwardProgress();
+  // Without the restart, exponent 8 would serve only once more.
+  EXPECT_EQ(armedExponents(schedule, /*count=*/3), (std::vector<int>{8, 8, 9}));
+}
+
+TEST(AdpRetxTimeoutScheduleTest, LowBoundProgressUndoesLongRetries) {
+  const AdpRetxTimeoutProfile profile = makeLongRetryProfile();
+  AdpRetxTimeoutSchedule schedule(profile, /*initExponent=*/6);
+  armedExponents(schedule, /*count=*/1 + 1'000);
+  ASSERT_EQ(schedule.currentTimeout(), Duration::fromUs(512));
+  schedule.onForwardProgress();
+  EXPECT_EQ(schedule.currentTimeout(), Duration::fromUs(256));
 }
 
 } // namespace packsim

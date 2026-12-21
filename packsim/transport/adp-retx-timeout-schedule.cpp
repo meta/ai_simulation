@@ -30,6 +30,11 @@ constexpr size_t kMaxRanges = 4;
 constexpr unsigned kMaxExponent = std::numeric_limits<uint8_t>::max();
 // A queue pair's retry count is a 3-bit field (InfiniBand's retry_cnt).
 constexpr unsigned kMaxRetryCnt = 7;
+// Exponent steps that quarter and halve a timeout.
+constexpr int kQuarterStep = 2;
+constexpr int kHalfStep = 1;
+// Highest decMode; the NIC reserves the values above it.
+constexpr auto kMaxDecMode = static_cast<uint8_t>(AdpRetxDecMode::TO_LOW_BOUND);
 
 // base << shift, saturating at kLongestDuration.
 Duration shiftSaturating(const Duration base, const unsigned shift) noexcept {
@@ -62,6 +67,24 @@ void requireWithin(
 // Highest exponent of a range.
 unsigned topExponent(const AdpRetxTimeoutRange& range) noexcept {
   return range.lowBound + range.size;
+}
+
+// The exponent that forward progress lowers `exponent` to under `range`'s
+// decMode, never below its lowBound.
+uint8_t loweredExponent(
+    const AdpRetxTimeoutRange& range,
+    const uint8_t exponent) noexcept {
+  switch (range.decMode) {
+    case AdpRetxDecMode::TO_DIV_4:
+      return static_cast<uint8_t>(
+          std::max<int>(range.lowBound, exponent - kQuarterStep));
+    case AdpRetxDecMode::TO_DIV_2:
+      return static_cast<uint8_t>(
+          std::max<int>(range.lowBound, exponent - kHalfStep));
+    case AdpRetxDecMode::TO_LOW_BOUND:
+      break;
+  }
+  return range.lowBound;
 }
 
 } // namespace
@@ -108,6 +131,9 @@ void AdpRetxTimeoutSchedule::validate(const AdpRetxTimeoutProfile& profile) {
     requireWithin(
         topExponent(range), 0, kMaxExponent, "ranges[{}].lowBound + size", i);
     requireWithin(range.retryNum, 1, UINT16_MAX, "ranges[{}].retryNum", i);
+    const auto decMode = static_cast<uint32_t>(range.decMode);
+    requireWithin(decMode, 0, kMaxDecMode, "ranges[{}].decMode", i);
+    requireWithin(range.prevRangeIndex, 0, i, "ranges[{}].prevRangeIndex", i);
   }
 }
 
@@ -164,6 +190,18 @@ void AdpRetxTimeoutSchedule::onTimeout() noexcept {
     ++*rangeIndex_;
     exponent_ = ranges[*rangeIndex_].lowBound;
   }
+}
+
+void AdpRetxTimeoutSchedule::onForwardProgress() noexcept {
+  if (!rangeIndex_.has_value()) {
+    return;
+  }
+  const AdpRetxTimeoutRange& range = profile_->ranges[*rangeIndex_];
+  exponent_ = loweredExponent(range, exponent_);
+  if (exponent_ == range.lowBound && range.prevRangeIndex < *rangeIndex_) {
+    rangeIndex_ = range.prevRangeIndex;
+  }
+  timeoutsAtExponent_ = 0;
 }
 
 } // namespace packsim
