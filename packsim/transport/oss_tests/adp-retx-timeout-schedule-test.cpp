@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -56,6 +57,37 @@ AdpRetxTimeoutProfile makeTwoRangeProfile() {
   return makeProfile(
       {{.lowBound = 8, .size = 2, .retryNum = 2},
        {.lowBound = 11, .size = 2, .retryNum = 3}});
+}
+
+// Exponents 6 to 8, each used 1000 times in a row.
+AdpRetxTimeoutProfile makeLongRetryProfile() {
+  return makeProfile({{.lowBound = 6, .size = 2, .retryNum = 1000}});
+}
+
+// Timeouts the schedule arms, the initial one first, as `count` expire.
+std::vector<Duration> armedTimeouts(
+    AdpRetxTimeoutSchedule& schedule,
+    const size_t count) {
+  std::vector<Duration> timeouts;
+  timeouts.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    timeouts.emplace_back(schedule.currentTimeout());
+    schedule.onTimeout();
+  }
+  return timeouts;
+}
+
+// Exponents the schedule arms, the initial one first, as `count` expire.
+std::vector<int> armedExponents(
+    AdpRetxTimeoutSchedule& schedule,
+    const size_t count) {
+  std::vector<int> exponents;
+  exponents.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    exponents.emplace_back(schedule.currentExponent());
+    schedule.onTimeout();
+  }
+  return exponents;
 }
 
 } // namespace
@@ -198,6 +230,118 @@ TEST_F(AdpRetxTimeoutProfileValidationTest, RejectsRangeTopAbove255) {
 TEST_F(AdpRetxTimeoutProfileValidationTest, RejectsZeroRetryNum) {
   profile_.ranges[0].retryNum = 0;
   expectRejected("ranges[0].retryNum is 0; it must be in [1, 65535]");
+}
+
+TEST(AdpRetxTimeoutScheduleTest, RejectsAnInvalidProfile) {
+  AdpRetxTimeoutProfile profile = makeSampleProfile();
+  profile.retryCnt = 0;
+  EXPECT_THAT(
+      [&profile] { AdpRetxTimeoutSchedule(profile, /*initExponent=*/0); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr("retryCnt is 0")));
+}
+
+TEST(AdpRetxTimeoutScheduleTest, RejectsInitialExponentOutsideTheProfile) {
+  const AdpRetxTimeoutProfile profile = makeSampleProfile();
+  EXPECT_THAT(
+      [&profile] { AdpRetxTimeoutSchedule(profile, /*initExponent=*/2); },
+      ThrowsMessage<std::invalid_argument>(
+          HasSubstr("initExponent is 2; it must be in [0, 1]")));
+}
+
+TEST(AdpRetxTimeoutScheduleTest, TwoRangeProfileClimbsBothRanges) {
+  const AdpRetxTimeoutProfile profile = makeTwoRangeProfile();
+  AdpRetxTimeoutSchedule schedule(profile, /*initExponent=*/8);
+  // The initial timeout, then each exponent retryNum times.
+  const std::vector<int> expected{
+      8, 8, 8, 9, 9, 10, 10, 11, 11, 11, 12, 12, 12, 13, 13, 13};
+  EXPECT_EQ(armedExponents(schedule, expected.size()), expected);
+}
+
+TEST(AdpRetxTimeoutScheduleTest, TwoRangeProfileWaits187MsOverSixteenTimeouts) {
+  const AdpRetxTimeoutProfile profile = makeTwoRangeProfile();
+  AdpRetxTimeoutSchedule schedule(profile, /*initExponent=*/8);
+  Duration total;
+  for (const Duration timeout : armedTimeouts(schedule, /*count=*/16)) {
+    total += timeout;
+  }
+  // 4 us * (3 * 256 + 2 * (512 + 1024) + 3 * (2048 + 4096 + 8192)).
+  EXPECT_EQ(total, Duration::fromUs(187'392));
+}
+
+TEST(AdpRetxTimeoutScheduleTest, SampleProfileFromExponentZeroDoubles) {
+  const AdpRetxTimeoutProfile profile = makeSampleProfile();
+  AdpRetxTimeoutSchedule schedule(profile, /*initExponent=*/0);
+  const std::vector<Duration> expected{
+      Duration::fromUs(4),
+      Duration::fromUs(4),
+      Duration::fromUs(8),
+      Duration::fromUs(16),
+      Duration::fromUs(16)};
+  EXPECT_EQ(armedTimeouts(schedule, expected.size()), expected);
+}
+
+TEST(AdpRetxTimeoutScheduleTest, SampleProfileFromExponentOneDoubles) {
+  const AdpRetxTimeoutProfile profile = makeSampleProfile();
+  AdpRetxTimeoutSchedule schedule(profile, /*initExponent=*/1);
+  const std::vector<Duration> expected{
+      Duration::fromUs(8),
+      Duration::fromUs(8),
+      Duration::fromUs(16),
+      Duration::fromUs(16)};
+  EXPECT_EQ(armedTimeouts(schedule, expected.size()), expected);
+}
+
+TEST(AdpRetxTimeoutScheduleTest, InitialExponentServesOncePlusRetryNumTimes) {
+  const AdpRetxTimeoutProfile profile = makeLongRetryProfile();
+  AdpRetxTimeoutSchedule schedule(profile, /*initExponent=*/6);
+  std::vector<Duration> expected(1 + 1'000, Duration::fromUs(256));
+  expected.emplace_back(Duration::fromUs(512));
+  EXPECT_EQ(armedTimeouts(schedule, expected.size()), expected);
+}
+
+TEST(AdpRetxTimeoutScheduleTest, InitialExponentInNoRangeRestartsAtStartRange) {
+  AdpRetxTimeoutProfile profile = makeProfile(
+      {{.lowBound = 5, .size = 1, .retryNum = 2},
+       {.lowBound = 8, .size = 1, .retryNum = 2}});
+  profile.initLowBound = 2;
+  profile.startRangeIndex = 1;
+  AdpRetxTimeoutSchedule schedule(profile, /*initExponent=*/2);
+  // Exponent 2 serves once, then range 1 from its lowBound.
+  const std::vector<int> expected{2, 8, 8, 9, 9, 9};
+  EXPECT_EQ(armedExponents(schedule, expected.size()), expected);
+}
+
+TEST(AdpRetxTimeoutScheduleTest, MaxTimeoutCapsEachTimeout) {
+  AdpRetxTimeoutProfile profile = makeSampleProfile();
+  profile.maxTimeout = Duration::fromUs(10);
+  AdpRetxTimeoutSchedule schedule(profile, /*initExponent=*/0);
+  const std::vector<Duration> expected{
+      Duration::fromUs(4),
+      Duration::fromUs(4),
+      Duration::fromUs(8),
+      Duration::fromUs(10),
+      Duration::fromUs(10)};
+  EXPECT_EQ(armedTimeouts(schedule, expected.size()), expected);
+}
+
+TEST(AdpRetxTimeoutScheduleTest, TimeoutSaturatesAtTheLongestDuration) {
+  const AdpRetxTimeoutProfile profile =
+      makeProfile({{.lowBound = 32, .size = 223, .retryNum = 1}});
+  AdpRetxTimeoutSchedule schedule(profile, /*initExponent=*/32);
+  // 4e9 fs * 2^32 fits in 64 bits and serves twice; exponents 33 to 255
+  // saturate, and 255 holds.
+  std::vector<Duration> expected(226, kLongestDuration);
+  expected[0] = expected[1] = Duration(17'179'869'184'000'000'000ULL);
+  EXPECT_EQ(armedTimeouts(schedule, expected.size()), expected);
+  EXPECT_EQ(schedule.currentExponent(), 255);
+}
+
+TEST(AdpRetxTimeoutScheduleTest, EscalatesOnTheFirstTimeout) {
+  const AdpRetxTimeoutProfile profile = makeSampleProfile();
+  AdpRetxTimeoutSchedule schedule(profile, /*initExponent=*/0);
+  EXPECT_FALSE(schedule.isEscalated());
+  schedule.onTimeout();
+  EXPECT_TRUE(schedule.isEscalated());
 }
 
 } // namespace packsim

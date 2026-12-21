@@ -7,6 +7,7 @@
 
 #include "packsim/transport/adp-retx-timeout-schedule.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <limits>
@@ -121,6 +122,48 @@ Duration AdpRetxTimeoutSchedule::totalBudget(
     return kLongestDuration;
   }
   return Duration(maxTimeoutFs * profile.retryCnt);
+}
+
+AdpRetxTimeoutSchedule::AdpRetxTimeoutSchedule(
+    const AdpRetxTimeoutProfile& profile,
+    const uint8_t initExponent)
+    : profile_(&profile), exponent_(initExponent) {
+  validate(profile);
+  const unsigned initTop = profile.initLowBound + profile.initRangeSize - 1;
+  requireWithin(initExponent, profile.initLowBound, initTop, "initExponent");
+}
+
+Duration AdpRetxTimeoutSchedule::currentTimeout() const noexcept {
+  return std::min(
+      shiftSaturating(profile_->timeBase, exponent_), profile_->maxTimeout);
+}
+
+void AdpRetxTimeoutSchedule::onTimeout() noexcept {
+  const std::vector<AdpRetxTimeoutRange>& ranges = profile_->ranges;
+  if (!rangeIndex_.has_value()) {
+    // The initial timeout serves once on its own; the range counts from zero.
+    const auto holder = std::ranges::find_if(ranges, [this](const auto& range) {
+      return range.lowBound <= exponent_ && exponent_ <= topExponent(range);
+    });
+    if (holder == ranges.end()) {
+      rangeIndex_ = profile_->startRangeIndex;
+      exponent_ = ranges[profile_->startRangeIndex].lowBound;
+    } else {
+      rangeIndex_ = static_cast<uint8_t>(holder - ranges.begin());
+    }
+    return;
+  }
+  const AdpRetxTimeoutRange& range = ranges[*rangeIndex_];
+  if (++timeoutsAtExponent_ < range.retryNum) {
+    return;
+  }
+  timeoutsAtExponent_ = 0;
+  if (exponent_ < topExponent(range)) {
+    ++exponent_;
+  } else if (*rangeIndex_ + 1U < ranges.size()) {
+    ++*rangeIndex_;
+    exponent_ = ranges[*rangeIndex_].lowBound;
+  }
 }
 
 } // namespace packsim

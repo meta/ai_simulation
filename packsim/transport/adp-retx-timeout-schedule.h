@@ -8,7 +8,10 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <vector>
+
+#include <folly/memory/not_null.h>
 
 #include "packsim/kernel/duration.h"
 
@@ -50,12 +53,20 @@ struct AdpRetxTimeoutProfile {
 };
 
 /**
- * Retransmission timeout of one QP under AdpRetx.
+ * Retransmission timeout of one QP under AdpRetx: timeBase << exponent, capped
+ * at maxTimeout. The initial exponent serves one timeout on its own; then the
+ * schedule enters the range holding it, or else restarts at the start range's
+ * lowBound. Each exponent in a range serves retryNum timeouts in a row; past a
+ * range's top comes the next range's lowBound, and the last top holds.
  *
  * Example usage:
  *
  *      AdpRetxTimeoutSchedule::validate(profile);  // when the config loads
  *      const Duration budget = AdpRetxTimeoutSchedule::totalBudget(profile);
+ *      AdpRetxTimeoutSchedule schedule(profile, initExponent);
+ *      armTimer(schedule.currentTimeout());
+ *      schedule.onTimeout();  // the timer expired without forward progress
+ *      armTimer(schedule.currentTimeout());
  */
 class AdpRetxTimeoutSchedule {
  public:
@@ -77,6 +88,48 @@ class AdpRetxTimeoutSchedule {
    *                 saturated at the longest Duration.
    */
   static Duration totalBudget(const AdpRetxTimeoutProfile& profile) noexcept;
+
+  /**
+   * Start a QP's schedule at `initExponent`, before any timeout.
+   *
+   * @param profile       The profile; must outlive the schedule.
+   * @param initExponent  Exponent of the first timeout, drawn by the caller.
+   *
+   * @throw std::invalid_argument if the profile fails validate() or
+   *        initExponent is not one of its initial exponents.
+   */
+  AdpRetxTimeoutSchedule(
+      const AdpRetxTimeoutProfile& profile,
+      uint8_t initExponent);
+  // A temporary profile would not outlive the schedule.
+  AdpRetxTimeoutSchedule(AdpRetxTimeoutProfile&&, uint8_t) = delete;
+  AdpRetxTimeoutSchedule(const AdpRetxTimeoutProfile&&, uint8_t) = delete;
+
+  // Exponent of the next timeout.
+  uint8_t currentExponent() const noexcept {
+    return exponent_;
+  }
+
+  // The next timeout to arm: timeBase << currentExponent(), up to maxTimeout.
+  Duration currentTimeout() const noexcept;
+
+  /** Advance once the armed timeout has expired without forward progress. */
+  void onTimeout() noexcept;
+
+  // Whether a timeout has expired since construction.
+  bool isEscalated() const noexcept {
+    return rangeIndex_.has_value();
+  }
+
+ private:
+  // The profile the schedule follows.
+  folly::not_null<const AdpRetxTimeoutProfile*> profile_;
+  // Exponent of the next timeout.
+  uint8_t exponent_;
+  // Range the schedule is in; unset until the first timeout.
+  std::optional<uint8_t> rangeIndex_;
+  // Timeouts at exponent_ since it last changed.
+  uint16_t timeoutsAtExponent_{0};
 };
 
 } // namespace packsim
