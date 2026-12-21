@@ -50,8 +50,14 @@ class CollectiveBarrier {
    * the blocked thread runs nothing else, and every other worker waits for it
    * at the end of the frame, so we are not doing that.
    *
+   * Call arrive() from an event of this rank's context: the arrival is sent
+   * from it to the leader's context.
+   *
    * @param callback The function to be called once all ranks arrive at the
    * barrier
+   *
+   * @throw std::invalid_argument If, during a run, this rank's context is not
+   *        the running context.
    */
   void arrive(std::function<void()> callback);
 

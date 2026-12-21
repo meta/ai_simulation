@@ -44,8 +44,10 @@ struct AppendBumped {
 
 // Neither call that schedules on another context returns a handle, so neither
 // event can be cancelled.
-static_assert(std::is_void_v<
-              decltype(std::declval<SimContext&>().scheduleNextFrame([] {}))>);
+static_assert(
+    std::is_void_v<decltype(std::declval<SimContext&>().scheduleNextFrame(
+        std::declval<SimContext&>(),
+        [] {}))>);
 static_assert(
     std::is_void_v<decltype(std::declval<SimContext&>().scheduleRemote(
         std::declval<SimContext&>(),
@@ -213,7 +215,8 @@ TEST_F(SimContextTest, ScheduleNextFrameDelaysByExactlyLookahead) {
   uint64_t receivedFs = 0;
 
   sender.schedule(Time::fromNs(5), [&]() {
-    receiver.scheduleNextFrame([&]() { receivedFs = receiver.now().getFs(); });
+    sender.scheduleNextFrame(
+        receiver, [&]() { receivedFs = receiver.now().getFs(); });
   });
 
   // Act.
@@ -263,7 +266,7 @@ TEST_F(SimContextTest, ScheduleNextFrameReachesTheRunningContextToo) {
   uint64_t ranFs = 0;
 
   ctx.schedule(Time::fromNs(5), [&]() {
-    ctx.scheduleNextFrame([&]() { ranFs = ctx.now().getFs(); });
+    ctx.scheduleNextFrame(ctx, [&]() { ranFs = ctx.now().getFs(); });
   });
 
   // Act.
@@ -319,23 +322,25 @@ TEST_F(SimContextTest, ScheduleRemoteBeforeTheFrameEndThrows) {
   EXPECT_FALSE(received);
 }
 
-TEST(SimContextDeathTest, ScheduleRemoteOnAContextThatIsNotRunningDies) {
-  // Debug builds only: the check compiles out of optimized builds, where the
-  // event is still scheduled. Construct the worker pool in the child, not
-  // before the fork.
-  // NOLINTNEXTLINE(facebook-gtest-expect-death)
-  EXPECT_DEBUG_DEATH(
-      {
-        Scheduler scheduler;
-        SimContext sender(&scheduler, "sender");
-        SimContext bystander(&scheduler, "bystander");
-        SimContext receiver(&scheduler, "receiver");
-        sender.schedule(Time::fromNs(5), [&]() {
-          bystander.scheduleRemote(receiver, Time::fromNs(5), [] {});
-        });
-        scheduler.run();
-      },
-      "call scheduleRemote\\(\\) on the context whose event is running");
+TEST_F(SimContextTest, ScheduleRemoteOnAContextThatIsNotRunningThrows) {
+  // Arrange: an event of `sender` sends as `bystander`. The delay is a full
+  // lookahead, so only the sender is wrong.
+  SimContext sender(&scheduler_, "sender");
+  SimContext bystander(&scheduler_, "bystander");
+  SimContext receiver(&scheduler_, "receiver");
+  bool received = false;
+
+  sender.schedule(Time::fromNs(5), [&]() {
+    bystander.scheduleRemote(
+        receiver, Duration(kLookaheadFs), [&]() { received = true; });
+  });
+
+  // Act and assert.
+  EXPECT_THAT(
+      [this] { scheduler_.run(); },
+      ThrowsMessage<std::invalid_argument>(
+          HasSubstr("the sender is the running context")));
+  EXPECT_FALSE(received);
 }
 
 } // namespace packsim

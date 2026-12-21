@@ -144,9 +144,10 @@ struct WorkerThread {
 ///   running context. The event goes straight into that context's queue, and
 ///   the call returns a handle that can cancel it.
 /// - `scheduleRemote` schedules a remote event on any context, and returns no
-///   handle. During a run, the event waits in an outbox until the frame ends,
-///   so it must be due in a later frame; a delay of at least one lookahead
-///   always is.
+///   handle. The caller names the sender: during a run, the running context.
+///   During a run, the event waits in an outbox until the frame ends, so it
+///   must be due in a later frame; a delay of at least one lookahead always
+///   is.
 /// Between runs, both calls put the event straight into its context's queue.
 /// Scheduling takes no lock. The run/stop state has its own mutex, taken at
 /// frame boundaries and by `stop()` and `getLastEventTimeFs()`.
@@ -159,10 +160,11 @@ struct WorkerThread {
 /// events still run on one thread at a time and in the same order, so results
 /// do not depend on which thread runs them.
 ///
-/// NOTE: While `run()` executes, call `scheduleAfter`, `scheduleRemote` and
-/// `nowFs()` only from an event on a worker of this engine. Between runs, use
-/// one thread at a time. `stop()`, `requestPause()` and `getLastEventTimeFs()`
-/// may be called from any thread.
+/// NOTE: While `run()` executes, call `scheduleAfter` and `scheduleRemote` only
+/// from an event on a worker of this engine, and read the time from a context
+/// (`nowFs(context)`), not from `nowFs()`. Between runs, use one thread at a
+/// time. `stop()`, `requestPause()` and `getLastEventTimeFs()` may be called
+/// from any thread.
 ///
 /// Example usage:
 ///
@@ -213,6 +215,7 @@ class PdesEngine {
   // adds the delay to the calling event's time, or between runs to the stop
   // time, so no event lands before its sender's time. Both calls name the
   // destination, because between runs no context is running.
+  // scheduleRemote() also names the sender.
   /**
    * Schedule a local event. During a run, it runs on the running context,
    * `delayFs` after the calling event. Between runs, `context` may be any
@@ -245,6 +248,7 @@ class PdesEngine {
       TArgs&&... args) {
     return Event(
         scheduleEvent<Scheduling::LOCAL>(
+            /* sender= */ nullptr,
             context,
             delayFs,
             std::forward<TFunc>(func),
@@ -252,8 +256,9 @@ class PdesEngine {
   }
 
   /**
-   * Schedule a remote event on any registered context, `delayFs` after the
-   * calling event, or between runs after the time the last run stopped.
+   * Schedule a remote event from `sender` on any registered context, `delayFs`
+   * after the calling event, or between runs after the time the last run
+   * stopped.
    *
    * During a run, the event waits in the caller's outbox until the frame ends,
    * even when `context` is the running context. So it must be due in a later
@@ -264,24 +269,29 @@ class PdesEngine {
    * be used on its event's own context, and the caller usually runs on another
    * one.
    *
+   * @param sender   Context that sends the event: during a run, the running
+   *                 context; between runs, any context.
    * @param context  Context that runs the event.
    * @param delayFs  Delay in femtoseconds.
    * @param func     Function to run for this event.
    * @param args     Arguments passed to the function as rvalues (see
    *                 scheduleAfter()).
    *
-   * @throw std::invalid_argument if `context` is not registered here.
+   * @throw std::invalid_argument if `sender` is null or, during a run, is not
+   *        the running context, or if `context` is not registered here.
    * @throw std::runtime_error if the event time overflows, if during a run
    *        the event would be due before the end of the current frame, or if
    *        called during a run from outside the PDES worker pool.
    */
   template <typename TFunc, typename... TArgs>
   void scheduleRemote(
+      SimulationContext* sender,
       SimulationContext* context,
       const uint64_t delayFs,
       TFunc&& func,
       TArgs&&... args) {
     scheduleEvent<Scheduling::REMOTE>(
+        sender,
         context,
         delayFs,
         std::forward<TFunc>(func),
@@ -325,13 +335,12 @@ class PdesEngine {
   virtual uint64_t nowFs(SimulationContext* context) const;
 
   /**
-   * Returns the current time for the current context.
+   * Returns the time where the last `run()` stopped. During a run, read the
+   * time from a context instead (`nowFs(context)`).
    *
-   * @return  Context time in femtoseconds; while the engine is not running,
-   *          the time where the last `run()` stopped (0 before the first run).
+   * @return  Time in femtoseconds; 0 before the first run.
    *
-   * @throw std::runtime_error if called while the engine runs from a thread
-   *        outside the PDES pool.
+   * @throw std::logic_error if called while the engine runs.
    */
   virtual uint64_t nowFs() const;
 
@@ -486,10 +495,13 @@ class PdesEngine {
    *
    * @tparam kScheduling  The public call that schedules the event.
    *
+   * @param sender  The sender a remote call named; null for a local call.
+   *
    * @return The queued event.
    */
   template <Scheduling kScheduling, typename TFunc, typename... TArgs>
   RawEvent* scheduleEvent(
+      SimulationContext* sender,
       SimulationContext* context,
       const uint64_t delayFs,
       TFunc&& func,
@@ -514,6 +526,10 @@ class PdesEngine {
           "Destination context is not registered with this PDES engine.");
     }
     if constexpr (kScheduling == Scheduling::REMOTE) {
+      if (UNLIKELY(
+              sender == nullptr || (producer != nullptr && sender != source))) {
+        throwNotTheSender(source, sender);
+      }
       // The event reaches its context's queue only when the frame ends, and
       // another worker may be advancing that context's clock meanwhile. So
       // compare the event time with the end of the frame, not with that clock,
@@ -537,7 +553,7 @@ class PdesEngine {
     setEventFunc(
         *event, std::forward<TFunc>(func), std::forward<TArgs>(args)...);
     if (kScheduling == Scheduling::REMOTE && producer != nullptr) {
-      enqueueRemote(*event, *producer);
+      enqueueRemote(*event, *producer, *sender);
     } else {
       enqueueLocal(*event, source);
     }
@@ -556,6 +572,19 @@ class PdesEngine {
   [[noreturn]] static void throwNotTheRunningContext(
       const SimulationContext* source,
       const SimulationContext& context);
+
+  /**
+   * Throw the error for a remote scheduling call (scheduleRemote()) whose
+   * sender is null, or during a run is not the running context.
+   *
+   * @param source  The running context; null between runs.
+   * @param sender  The sender the call named.
+   *
+   * @throw std::invalid_argument always.
+   */
+  [[noreturn]] static void throwNotTheSender(
+      const SimulationContext* source,
+      const SimulationContext* sender);
 
   /**
    * Queue `event` directly on its context. During a frame only the running
@@ -583,11 +612,14 @@ class PdesEngine {
    *
    * @param event     Event to send, with its time, context and function set.
    * @param producer  Worker running the calling event.
+   * @param sender    The running context, whose event sends `event`.
    */
-  void enqueueRemote(RawEvent& event, detail::WorkerThread& producer) {
+  void enqueueRemote(
+      RawEvent& event,
+      detail::WorkerThread& producer,
+      SimulationContext& sender) {
     const size_t destination = contextToThreadNum(event.context);
-    auto& source = *RunningContext::get();
-    event.setSortId(source.ctxIdx, source.nextEventId++);
+    event.setSortId(sender.ctxIdx, sender.nextEventId++);
     outboxes_[outboxIndex(producer.threadId, destination)].events.emplace_back(
         &event);
     ++producer.pendingEventsAtFrameEnd;

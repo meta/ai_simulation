@@ -47,9 +47,9 @@ namespace packsim::coro {
  *      then atomically increments the arrival counter.
  *   2. The participant whose fetch_add returns N is the dispatcher. For
  *      each (participantCtx, resume_cb) pair in the queue, the dispatcher
- *      calls participantCtx->scheduleNextFrame(resume_cb) — one cross-context
- *      hop per participant, +1 × lookahead. All resumes fire at sim-time
- *      T+lookahead.
+ *      calls dispatcherCtx->scheduleNextFrame(*participantCtx, resume_cb) —
+ *      one cross-context hop per participant, +1 × lookahead. All resumes
+ *      fire at sim-time T+lookahead.
  *
  *   Total per-barrier latency: 1 × lookahead (vs the 2 × lookahead of
  *   a coord-routed N-1-N design).
@@ -195,7 +195,8 @@ class SimBarrier : public std::enable_shared_from_this<SimBarrier> {
      * capture (SBO usually covers a single coroutine_handle, but is
      * implementation-defined) and (2) scheduleNextFrame's internal
      * allocation. DMPSCQueue is pre-allocated at construction and
-     * does not allocate per-enqueue.
+     * does not allocate per-enqueue. A dispatcher whose `participantCtx` is
+     * not the running context also terminates: scheduleNextFrame throws.
      *
      * @param h  Handle to the suspended coroutine frame.
      */
@@ -210,8 +211,11 @@ class SimBarrier : public std::enable_shared_from_this<SimBarrier> {
    * until all numParticipants have arrived; resume happens on
    * `participantCtx` 1 × lookahead after the dispatcher fires.
    *
-   * @param participantCtx  Context to resume the coroutine on. MUST
-   *                        outlive the eventual resume.
+   * @param participantCtx  Context the coroutine runs on: call arrive()
+   *                        from one of its events. The coroutine resumes
+   *                        on it, and if this participant arrives last, it
+   *                        sends every resume. MUST outlive the eventual
+   *                        resume.
    *
    * @return  An Awaitable that must be `co_await`-ed; suspends the
    *          calling coroutine until all numParticipants have arrived.
@@ -250,8 +254,8 @@ class SimBarrier : public std::enable_shared_from_this<SimBarrier> {
     // folly::not_null<SimContext*> at the enqueue site.
     SimContext* ctx{};
 
-    // Resume callback ([h]{ h.resume(); }) the dispatcher hands to
-    // ctx->scheduleNextFrame on the Nth arrival.
+    // Resume callback ([h]{ h.resume(); }) the dispatcher schedules on ctx
+    // with scheduleNextFrame on the Nth arrival.
     std::function<void()> resumeCb;
   };
 

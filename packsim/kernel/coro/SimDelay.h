@@ -52,7 +52,7 @@ inline const Time kZeroDelay{0};
  *
  * NOTE: Single SimContext only — the resume callback fires on the same
  * SimContext that scheduled it. Cross-context delay = co_await
- * simScheduleOn(other) followed by co_await simDelay(other, ...).
+ * simScheduleOn(ctx, other) followed by co_await simDelay(other, ...).
  */
 struct SimDelay {
   // SimContext that schedules and dispatches this delay's resume callback.

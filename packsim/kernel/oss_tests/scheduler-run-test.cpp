@@ -31,8 +31,9 @@ class SchedulerRunTest : public ::testing::Test {
     sched_.registerContext(&ctx_);
   }
 
-  // Schedule an event `delayFs` after timeNow() that appends `delayFs` to
-  // executedDelaysFs_.
+  // Schedule an event on ctx_ that appends `delayFs` to executedDelaysFs_,
+  // `delayFs` after the running event's time, or between runs after the stop
+  // time.
   void recordAfter(const uint64_t delayFs) {
     sched_.scheduleAfter(&ctx_, Duration(delayFs), [this, delayFs]() {
       executedDelaysFs_.emplace_back(delayFs);
@@ -74,7 +75,7 @@ TEST_F(SchedulerRunTest, EventsDueAtAFrameBoundaryRunInSourceOrder) {
     sched_.scheduleAfter(&receiver, Duration(8), record, "local");
   });
   sched_.scheduleAfter(&ctx_, Duration(7), [&] {
-    sched_.scheduleRemote(&receiver, Duration(3), record, "remote");
+    sched_.scheduleRemote(&ctx_, &receiver, Duration(3), record, "remote");
   });
 
   sched_.run();
@@ -95,7 +96,7 @@ TEST_F(SchedulerRunTest, ScheduleRemoteRejectsATimeBeforeTheFrameEnd) {
   Scheduler::SimulationContext receiver;
   sched_.registerContext(&receiver);
   sched_.scheduleAfter(&ctx_, Duration(7), [&] {
-    sched_.scheduleRemote(&receiver, Duration(2), [] {});
+    sched_.scheduleRemote(&ctx_, &receiver, Duration(2), [] {});
   });
 
   EXPECT_THAT(
@@ -182,8 +183,8 @@ TEST_F(SchedulerRunTest, RunUntilPastTimeThrows) {
 }
 
 TEST_F(SchedulerRunTest, RunUntilFromAnEventHasNoEffect) {
-  // Without the running check, timeNow() inside the event reads 5 fs and the
-  // past end throws out of run().
+  // Without the running check, runUntil() would read timeNow(), which throws
+  // during a run.
   sched_.scheduleAfter(
       &ctx_, Duration(5), [this]() { sched_.runUntil(Time(0)); });
 

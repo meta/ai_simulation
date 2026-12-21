@@ -20,10 +20,10 @@ namespace packsim::coro {
  * Cross-context coroutine migration awaitable.
  *
  * Suspends the coroutine on the current SimContext and resumes it on the
- * target SimContext. The resume is scheduled via `scheduleNextFrame()`, which
- * adds the engine's lookahead delay to avoid causality paradoxes — the
- * coroutine resumes at `now() + lookahead` on the target context, not at
- * the same logical time it suspended.
+ * target SimContext. The current context sends the resume with
+ * `scheduleNextFrame()`, which adds the engine's lookahead delay to avoid
+ * causality paradoxes — the coroutine resumes at `now() + lookahead` on the
+ * target context, not at the same logical time it suspended.
  *
  * The only thread-safe primitive for moving a coroutine across
  * SimContexts. Per-context primitives (SimSignal, SimFuture, SimQueue) are
@@ -42,7 +42,7 @@ namespace packsim::coro {
  *       computeOnA();
  *
  *       // Migrate to context B (resumes after lookahead delay).
- *       co_await simScheduleOn(ctxB);
+ *       co_await simScheduleOn(ctxA, ctxB);
  *       computeOnB();
  *     }
  *
@@ -53,12 +53,14 @@ namespace packsim::coro {
  * smallest link delay. The resume runs on the target context's PDES (Parallel
  * Discrete Event Simulation) worker thread.
  *
- * Footgun: simScheduleOn(currentContext) still incurs a lookahead delay (the
- * scheduler doesn't optimize same-context self-migration). Avoid calling
- * simScheduleOn on the context the coroutine is already running on — use a
- * plain simYield(ctx) if you only want to defer to the next dispatch.
+ * Footgun: simScheduleOn(ctx, ctx) still incurs a lookahead delay (the
+ * scheduler doesn't optimize same-context self-migration). Avoid targeting
+ * the context the coroutine is already running on — use a plain
+ * simYield(ctx) if you only want to defer to the next dispatch.
  */
 struct SimScheduleOn {
+  // Context the coroutine runs on when it suspends, which sends the resume.
+  const folly::not_null<SimContext*> currentCtx;
   // Target context to migrate to. MUST outlive both the suspended
   // coroutine and the scheduled resume callback.
   const folly::not_null<SimContext*> targetCtx;
@@ -71,16 +73,17 @@ struct SimScheduleOn {
 
   /**
    * Suspend the coroutine and schedule its resumption on `targetCtx` via
-   * `scheduleNextFrame` (adds engine lookahead delay to avoid causality
-   * paradoxes). Scheduler OOM (bad_alloc from `scheduleNextFrame`) escapes this
-   * `noexcept` boundary and terminates the process (see SimTask.h, "Error
-   * model"). The lookahead is always positive: `PdesEngine` rejects 0 when
-   * it is constructed or set (see `PdesEngine.SetLookaheadTimeRejectsZero`).
+   * `currentCtx->scheduleNextFrame` (adds engine lookahead delay to avoid
+   * causality paradoxes). A scheduler error (bad_alloc, or a `currentCtx`
+   * that is not the running context) escapes this `noexcept` boundary and
+   * terminates the process (see SimTask.h, "Error model"). The lookahead is
+   * always positive: `PdesEngine` rejects 0 when it is constructed or set
+   * (see `PdesEngine.SetLookaheadTimeRejectsZero`).
    *
    * @param h        Handle to the suspended coroutine frame.
    */
   void await_suspend(std::coroutine_handle<> h) const noexcept {
-    targetCtx->scheduleNextFrame([h] { h.resume(); });
+    currentCtx->scheduleNextFrame(*targetCtx, [h] { h.resume(); });
   }
 
   /** No-op. SimScheduleOn doesn't produce a value. */
@@ -90,13 +93,14 @@ struct SimScheduleOn {
 /**
  * Factory for a SimScheduleOn awaitable.
  *
+ * @param currentCtx   The simulation context the coroutine runs on now.
  * @param targetCtx    The simulation context to migrate the coroutine onto.
  *                     MUST outlive the resulting awaitable's resume.
  *
  * @return             A SimScheduleOn awaitable; must be `co_await`-ed.
  *
  * @throw std::invalid_argument
- *                     If a raw nullptr is passed for `targetCtx`. The
+ *                     If a raw nullptr is passed for either context. The
  *                     throw fires in the caller's parameter-binding frame
  *                     (the `noexcept` on this function only covers the
  *                     body, which cannot fail).
@@ -104,9 +108,10 @@ struct SimScheduleOn {
 [[nodiscard(
     "simScheduleOn's return value must be co_await'd; discarding it creates a "
     "coroutine primitive that is never scheduled")]]
-FOLLY_ALWAYS_INLINE SimScheduleOn
-simScheduleOn(folly::not_null<SimContext*> targetCtx) noexcept {
-  return SimScheduleOn{targetCtx};
+FOLLY_ALWAYS_INLINE SimScheduleOn simScheduleOn(
+    folly::not_null<SimContext*> currentCtx,
+    folly::not_null<SimContext*> targetCtx) noexcept {
+  return SimScheduleOn{currentCtx, targetCtx};
 }
 
 } // namespace packsim::coro

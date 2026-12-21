@@ -33,18 +33,19 @@ class Scheduler {
   // Do not expose absolute-time event scheduling. Even the Time overload
   // takes a relative delay; the engine alone computes the event timestamp.
   /**
-   * Schedule `std::invoke(func, std::move(args)...)` on `ctx` at `timeNow()`
-   * plus `delay`. `timeNow()` is the calling context's current time while the
-   * engine runs; otherwise it is where the last `run()` stopped (0 before the
-   * first run). `func` and `args` are decay-copied into the event, which runs
-   * once and passes the stored arguments to `func` as rvalues: a callee takes
-   * each by value (taking it over) or by `const&`, never by non-const
-   * reference. While the engine runs, `ctx` must be the context whose event
-   * is running. To schedule on another context, use `scheduleRemote`.
+   * Schedule `std::invoke(func, std::move(args)...)` on `ctx`, `delay` after
+   * the running event's time while the engine runs, or otherwise after the
+   * time where the last `run()` stopped (0 before the first run). `func` and
+   * `args` are decay-copied into the event, which runs once and passes the
+   * stored arguments to `func` as rvalues: a callee takes each by value
+   * (taking it over) or by `const&`, never by non-const reference. While the
+   * engine runs, `ctx` must be the context whose event is running. To
+   * schedule on another context, use `scheduleRemote`.
    *
    * @param ctx    Context that runs the event: while the engine runs, the
    *               running context.
-   * @param delay  Offset from `timeNow()`.
+   * @param delay  Offset from the running event's time, or between runs from
+   *               the stop time.
    * @param func   Callable, function pointer or member-function pointer.
    * @param args   Arguments stored in the event and passed to `func` as
    *               rvalues.
@@ -74,7 +75,7 @@ class Scheduler {
    * `scheduleAfter` with the delay held in a `Time`.
    *
    * @param ctx    Context that runs the event.
-   * @param delay  Offset from `timeNow()`.
+   * @param delay  Offset, as for `Duration`.
    * @param func   Callable, function pointer or member-function pointer.
    * @param args   Arguments stored in the event and passed to `func`.
    *
@@ -96,34 +97,42 @@ class Scheduler {
   }
 
   /**
-   * Schedule `std::invoke(func, std::move(args)...)` on `ctx`, which may be
-   * any registered context, at `timeNow()` plus `delay`, as `scheduleAfter`
-   * does. While the engine runs, the event waits in an outbox until the frame
-   * ends, even when `ctx` is the running context. So it must be due in a
-   * later frame; a delay of at least the lookahead always is.
+   * Schedule `std::invoke(func, std::move(args)...)` from `sender` on `ctx`,
+   * which may be any registered context, `delay` after the running event's
+   * time while the engine runs, or otherwise after the time where the last
+   * `run()` stopped. While the engine runs, the event waits in an outbox until
+   * the frame ends, even when `ctx` is the running context. So it must be due
+   * in a later frame; a delay of at least the lookahead always is.
    *
    * It returns no handle, so the event cannot be cancelled. A handle may only
    * be used on its event's own context, and the caller usually runs on another
    * one.
    *
-   * @param ctx    Context that runs the event.
-   * @param delay  Offset from `timeNow()`.
-   * @param func   Callable, function pointer or member-function pointer.
-   * @param args   Arguments stored in the event and passed to `func` as
-   *               rvalues (see `scheduleAfter`).
+   * @param sender  Context that sends the event: while the engine runs, the
+   *                running context; between runs, any context.
+   * @param ctx     Context that runs the event.
+   * @param delay   Offset from the running event's time, or between runs from
+   *                the stop time.
+   * @param func    Callable, function pointer or member-function pointer.
+   * @param args    Arguments stored in the event and passed to `func` as
+   *                rvalues (see `scheduleAfter`).
    *
-   * @throw std::invalid_argument if `ctx` is not registered here.
+   * @throw std::invalid_argument if `sender` is null or, while the engine
+   *        runs, is not the running context, or if `ctx` is not registered
+   *        here.
    * @throw std::runtime_error if the event time overflows, if while the
    *        engine runs the event would be due before the end of the current
    *        frame, or if called during a run from outside the PDES pool.
    */
   template <typename TFunc, typename... TArgs>
   void scheduleRemote(
+      SimulationContext* sender,
       SimulationContext* ctx,
       const Duration delay,
       TFunc&& func,
       TArgs&&... args) {
     engine_.scheduleRemote(
+        sender,
         ctx,
         delay.getFs(),
         std::forward<TFunc>(func),
@@ -133,20 +142,23 @@ class Scheduler {
   /**
    * `scheduleRemote` with the delay held in a `Time`.
    *
-   * @param ctx    Context that runs the event.
-   * @param delay  Offset from `timeNow()`.
-   * @param func   Callable, function pointer or member-function pointer.
-   * @param args   Arguments stored in the event and passed to `func`.
+   * @param sender  Context that sends the event.
+   * @param ctx     Context that runs the event.
+   * @param delay   Offset, as for `Duration`.
+   * @param func    Callable, function pointer or member-function pointer.
+   * @param args    Arguments stored in the event and passed to `func`.
    *
    * @throw std::invalid_argument or std::runtime_error as for `Duration`.
    */
   template <typename TFunc, typename... TArgs>
   void scheduleRemote(
+      SimulationContext* sender,
       SimulationContext* ctx,
       Time const delay,
       TFunc&& func,
       TArgs&&... args) {
     scheduleRemote(
+        sender,
         ctx,
         Duration(delay.getFs()),
         std::forward<TFunc>(func),
@@ -155,6 +167,14 @@ class Scheduler {
 
   uint64_t getTotalEvents();
 
+  /**
+   * Return the time where the last `run()` stopped: 0 before the first run.
+   * While the engine runs, read the time from a context (`SimContext::now()`).
+   *
+   * @return  The stop time.
+   *
+   * @throw std::logic_error if called while the engine runs.
+   */
   Time timeNow();
 
   void run();

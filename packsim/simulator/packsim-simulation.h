@@ -68,7 +68,14 @@ class PackSimSimulation {
     return &flexTopo_;
   }
 
-  void workloadRankComplete(const FlexDeviceId& id);
+  /**
+   * Record that every workload rank on node `id` has finished, and stop the
+   * engine once no rank is left, unless the DAG coordinator ends the run.
+   *
+   * @param id           The workload node whose ranks have all finished.
+   * @param completedAt  The node's time when its last rank finished.
+   */
+  void workloadRankComplete(const FlexDeviceId& id, Time completedAt);
 
   bool isWorkloadComplete() const noexcept;
 

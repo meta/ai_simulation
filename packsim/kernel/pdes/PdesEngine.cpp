@@ -348,13 +348,12 @@ uint64_t PdesEngine::nowFs(SimulationContext* context) const {
 }
 
 uint64_t PdesEngine::nowFs() const {
-  if (UNLIKELY(!isRunning_)) {
-    return lastEventTimeFs_;
+  if (UNLIKELY(isRunning_)) {
+    throw std::logic_error(
+        "PdesEngine::nowFs() was called during a run; read the time from a "
+        "context instead");
   }
-  // getCurrentThread() throws for a caller outside this engine's worker pool,
-  // where RunningContext::get() is null or another engine's context.
-  getCurrentThread();
-  return RunningContext::get()->currentTimeFs;
+  return lastEventTimeFs_;
 }
 
 uint64_t PdesEngine::getLookaheadTimeFs() const {
@@ -372,6 +371,22 @@ void PdesEngine::throwNotTheRunningContext(
           "scheduleRemote to schedule on another context",
           source != nullptr ? source->nameWithPtr() : std::string("(none)"),
           context.nameWithPtr()));
+}
+
+void PdesEngine::throwNotTheSender(
+    const SimulationContext* const source,
+    const SimulationContext* const sender) {
+  if (sender == nullptr) {
+    throw std::invalid_argument(
+        "scheduleRemote needs a sender: the context whose event sends the "
+        "event, or between runs any context");
+  }
+  throw std::invalid_argument(
+      fmt::format(
+          "scheduleRemote named context {} as the sender while context {} was "
+          "running; during a run, the sender is the running context",
+          sender->nameWithPtr(),
+          source != nullptr ? source->nameWithPtr() : std::string("(none)")));
 }
 
 void PdesEngine::setLookaheadTimeFs(const uint64_t lookaheadTimeFs) {
@@ -423,7 +438,7 @@ detail::WorkerThread* PdesEngine::getCurrentThread() const {
   if (UNLIKELY(tlsCurrentWorker.engine != this)) {
     throw std::runtime_error(
         "This thread is not part of the PDES thread pool. During a run, only "
-        "an event on this engine may schedule events or call nowFs().");
+        "an event on this engine may schedule events.");
   }
   return tlsCurrentWorker.worker;
 }

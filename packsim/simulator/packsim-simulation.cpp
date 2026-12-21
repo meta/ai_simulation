@@ -353,7 +353,9 @@ void PackSimSimulation::buildWorkloadRanks() {
       auto endpoint = flexTopo_.getWorkloadNode(id);
       endpoint->buildWorkloadRank(wCfg, rank);
       endpoint->setOnAllWorkloadsCompleteCallback(
-          [this](const FlexDeviceId& id) { workloadRankComplete(id); });
+          [this, nodeCtx = endpoint->getSimCtx()](const FlexDeviceId& id) {
+            workloadRankComplete(id, nodeCtx->now());
+          });
       if (depInfos_) {
         globalDagCoordinator_->addDagNode(
             depInfos_->workloadToDagId.at(*wCfg.workloadId()),
@@ -415,13 +417,15 @@ bool PackSimSimulation::isWorkloadComplete() const noexcept {
   return incompleteWorkloadRanks_.empty();
 }
 
-void PackSimSimulation::workloadRankComplete(const FlexDeviceId& id) {
+void PackSimSimulation::workloadRankComplete(
+    const FlexDeviceId& id,
+    const Time completedAt) {
   std::unique_lock lk(workloadRankMutex_);
   incompleteWorkloadRanks_.erase(id);
   const auto remainingRanks = incompleteWorkloadRanks_.size();
   // This function may be called in non-deterministic order; keep track of the
   // maximum time seen
-  lastRankComplete_ = std::max(lastRankComplete_, scheduler_.timeNow());
+  lastRankComplete_ = std::max(lastRankComplete_, completedAt);
 
   XLOGF(
       DBG,

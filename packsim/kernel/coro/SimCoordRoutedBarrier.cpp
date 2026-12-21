@@ -89,7 +89,8 @@ void SimCoordRoutedBarrier::Awaitable::await_suspend(
   // scheduleNextFrame with a member-fn pointer binds `barrier.unwrap()`
   // as the `this` argument, then forwards (participantCtx, resumeCb)
   // into postArrival when the cross-context hop completes.
-  barrier->coordCtx_->scheduleNextFrame(
+  participantCtx->scheduleNextFrame(
+      *barrier->coordCtx_,
       &SimCoordRoutedBarrier::postArrival,
       barrier.unwrap(),
       participantCtx,
@@ -113,7 +114,8 @@ void SimCoordRoutedBarrier::postArrival(
     // the moved-from std::function objects (valid-but-unspecified state
     // is OK for destruction).
     for (auto& arrival : arrivals_) {
-      arrival.participantCtx->scheduleNextFrame(std::move(arrival.resumeCb));
+      coordCtx_->scheduleNextFrame(
+          *arrival.participantCtx, std::move(arrival.resumeCb));
     }
     arrivals_.clear();
   }

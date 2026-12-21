@@ -54,12 +54,12 @@ namespace packsim::coro {
  * ----------------
  *   1. Participant calls `co_await barrier.arrive(participantCtx)`.
  *      Internally:
- *      coordCtx_->scheduleNextFrame(&SimCoordRoutedBarrier::postArrival, this,
- *                                 participantCtx, cb)
+ *      participantCtx->scheduleNextFrame(*coordCtx_,
+ *          &SimCoordRoutedBarrier::postArrival, this, participantCtx, cb)
  *      → +1 × lookahead (cross-context hop into coord).
  *   2. coord runs postArrival single-threaded; appends to arrivals_.
  *   3. On the Nth arrival, coord loops arrivals_ and does
- *      ctx->scheduleNextFrame(cb) for each participant
+ *      coordCtx_->scheduleNextFrame(*ctx, cb) for each participant
  *      → +1 × lookahead (cross-context hop back).
  *   Total per-barrier latency: 2 × lookahead.
  *
@@ -196,7 +196,8 @@ class SimCoordRoutedBarrier {
     // SimTask, so this raw pointer is always valid during use.
     const folly::not_null<SimCoordRoutedBarrier*> barrier;
 
-    // Context the suspended coroutine resumes on after all N have arrived.
+    // Context the coroutine runs on when it arrives, which sends the arrival.
+    // The coroutine resumes on it after all N have arrived.
     const folly::not_null<SimContext*> participantCtx;
 
     Awaitable(
@@ -222,8 +223,9 @@ class SimCoordRoutedBarrier {
     }
 
     /**
-     * Suspend and post arrival to coord. Terminates on scheduler OOM
-     * (see SimTask.h, "Error model"); `noexcept` means `std::terminate` runs at
+     * Suspend and post arrival to coord. Terminates on a scheduler error
+     * (bad_alloc, or a `participantCtx` that is not the running context; see
+     * SimTask.h, "Error model"); `noexcept` means `std::terminate` runs at
      * the failing site before any destructor would observe a partial
      * state (`inFlight_` incremented but no postArrival queued).
      *
@@ -239,8 +241,10 @@ class SimCoordRoutedBarrier {
    * Arrive at the barrier and obtain an awaitable. co_await it to
    * suspend until all numParticipants have arrived.
    *
-   * @param participantCtx  Context to resume the coroutine on. MUST
-   *                        outlive the eventual resume.
+   * @param participantCtx  Context the coroutine runs on: call arrive()
+   *                        from one of its events. It sends the arrival,
+   *                        and the coroutine resumes on it. MUST outlive
+   *                        the eventual resume.
    *
    * @return  An Awaitable that must be `co_await`-ed; suspends the
    *          calling coroutine until all numParticipants have arrived

@@ -67,12 +67,16 @@ class GlobalDagCoordinator {
    * iteration for the given DAG id.
    *
    * @param  dagId     DAG id of the DAG whose iteration the node completed.
-   * @param  context   Context that represents the node.
+   * @param  context   Context that represents the node. Call arrive() from
+   *                   one of its events: it sends the arrival to the
+   *                   coordinator's context.
    * @param  callback  Starts this node's next iteration of the DAG. Called
    *                   with the number of iterations completed once every node
    *                   of the DAG has arrived, unless no DAG needs another
    *                   iteration.
    *
+   * @throw std::invalid_argument If, during a run, `context` is not the
+   *        running context.
    * @throw std::runtime_error If `dagId` is not a DAG of this coordinator.
    *        When the arrival is processed, on the coordinator's context, if
    *        `context` is not a node of the DAG, already arrived in this

@@ -556,7 +556,8 @@ SimTask example11AckPath(
 // ============================================================
 // Example 12: Cross-context scheduling via simScheduleOn
 //
-// BEFORE (callbacks): callers used `targetCtx->scheduleNextFrame([] { ... })`
+// BEFORE (callbacks): callers used
+// `currentCtx->scheduleNextFrame(*targetCtx, [] { ... })`
 // directly with a callback closure. simScheduleOn wraps it as a co_await,
 // so control flow stays linear across the context-migration boundary.
 // ============================================================
@@ -571,7 +572,7 @@ SimTask example12CrossContext(
       "  t={:>5}ns: [nic_ctx] NIC processing done, migrating...\n",
       nicCtx->nowNs());
 
-  co_await simScheduleOn(swCtx);
+  co_await simScheduleOn(nicCtx, swCtx);
   fmt::print("  t={:>5}ns: [sw_ctx] Now on switch context!\n", swCtx->nowNs());
 
   co_await simDelay(swCtx, Time::fromNs(20));

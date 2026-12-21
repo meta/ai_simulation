@@ -122,8 +122,8 @@ enum class SimEventMode : uint8_t {
  *
  * All operations (wait, broadcast, reset, cancelWaiter) MUST happen on the
  * SimContext passed at construction. To broadcast from another context,
- * marshal via `ctx->scheduleNextFrame([&e] { e.broadcast(); })` or use
- * `co_await simScheduleOn(targetCtx)` first.
+ * marshal via `currentCtx->scheduleNextFrame(*ctx, [&e] { e.broadcast(); })`
+ * or use `co_await simScheduleOn(currentCtx, ctx)` first.
  */
 class SimEvent {
  public:

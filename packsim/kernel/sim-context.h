@@ -13,10 +13,8 @@
 #include <utility>
 
 #include <folly/CppAttributes.h>
-#include <folly/logging/xlog.h>
 
 #include "packsim/kernel/duration.h"
-#include "packsim/kernel/pdes/RunningContext.h"
 #include "packsim/kernel/pdes/SimulationContext.h"
 #include "packsim/kernel/profile-recorder.h"
 #include "packsim/kernel/random.h"
@@ -58,11 +56,13 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
   // API here; pass a delay through to the scheduler.
   /**
    * Schedule `std::invoke(func, std::move(args)...)` on this context, `delay`
-   * after `Scheduler::timeNow()` (see `Scheduler::scheduleAfter`). While the
-   * engine runs, call it only from an event of this context. To schedule on
-   * another context, use `scheduleRemote` or `scheduleNextFrame`.
+   * after the running event's time while the engine runs, or otherwise after
+   * the time where the last run stopped (see `Scheduler::scheduleAfter`).
+   * While the engine runs, call it only from an event of this context. To
+   * schedule on another context, use `scheduleRemote` or `scheduleNextFrame`.
    *
-   * @param delay  Offset from `Scheduler::timeNow()`.
+   * @param delay  Offset from the running event's time, or between runs from
+   *               the stop time.
    * @param func   Callable, function pointer or member-function pointer.
    * @param args   Arguments stored in the event and passed to `func` as
    *               rvalues, so `func` takes each by value or by `const&`, never
@@ -84,7 +84,7 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
   /**
    * `schedule` with the delay held in a `Time`.
    *
-   * @param delay  Offset from `Scheduler::timeNow()`.
+   * @param delay  Offset, as for `Duration`.
    * @param func   Callable, function pointer or member-function pointer.
    * @param args   Arguments stored in the event and passed to `func`.
    *
@@ -103,9 +103,10 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
   }
 
   /**
-   * Schedule `std::invoke(func, std::move(args)...)` on this context at
-   * `Scheduler::timeNow()`. While the engine runs, call it only from an event
-   * of this context. To schedule on another context, use `scheduleRemote` or
+   * Schedule `std::invoke(func, std::move(args)...)` on this context at the
+   * running event's time while the engine runs, or otherwise at the time where
+   * the last run stopped. While the engine runs, call it only from an event of
+   * this context. To schedule on another context, use `scheduleRemote` or
    * `scheduleNextFrame`.
    *
    * @param func  Callable, function pointer or member-function pointer.
@@ -126,9 +127,11 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
   }
 
   /**
-   * Schedule `std::invoke(func, std::move(args)...)` on this context, one
-   * lookahead after `Scheduler::timeNow()`. Any context may call it, this one
-   * included, and so may code that runs while the engine is stopped.
+   * Schedule `std::invoke(func, std::move(args)...)` from this context on
+   * `destination`, one lookahead after the running event's time, or between
+   * runs after the stop time. Call it on the sending context: while the
+   * engine runs, the context whose event is running. `destination` may be
+   * this context.
    *
    * Frames are one lookahead long, so during a run the event runs in the frame
    * after the caller's. That is the earliest frame in which a context may
@@ -146,30 +149,34 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
    * be used on its event's own context, and the caller usually runs on another
    * one.
    *
-   * @param func  Callable, function pointer or member-function pointer.
-   * @param args  Arguments stored in the event and passed to `func` as
-   *              rvalues, so `func` takes each by value or by `const&`, never
-   *              by non-const reference (see `Scheduler::scheduleAfter`).
+   * @param destination  Context that runs the event.
+   * @param func         Callable, function pointer or member-function pointer.
+   * @param args         Arguments stored in the event and passed to `func` as
+   *                     rvalues, so `func` takes each by value or by `const&`,
+   *                     never by non-const reference (see
+   *                     `Scheduler::scheduleAfter`).
    *
-   * @throw std::runtime_error if the event time overflows or if called while
-   *        the engine runs from outside the PDES pool.
+   * @throw std::invalid_argument or std::runtime_error as `scheduleRemote`
+   *        does.
    */
   template <typename TFunc, typename... TArgs>
-  void scheduleNextFrame(TFunc&& func, TArgs&&... args) {
-    scheduler_->scheduleRemote(
-        this,
+  void
+  scheduleNextFrame(SimContext& destination, TFunc&& func, TArgs&&... args) {
+    scheduleRemote(
+        destination,
         getLookaheadTime(),
         std::forward<TFunc>(func),
         std::forward<TArgs>(args)...);
   }
 
   /**
-   * Schedule `std::invoke(func, std::move(args)...)` on `destination`, `delay`
-   * after `Scheduler::timeNow()`. Call it on the sending context: while the
-   * engine runs, that is the context whose event is running, which debug
-   * builds check. The call reads the scheduler pointer of this context only.
-   * Every context shares the same scheduler, and another worker may be
-   * writing the cache lines of `destination`.
+   * Schedule `std::invoke(func, std::move(args)...)` from this context on
+   * `destination`, `delay` after this context's time: the running event's
+   * time while the engine runs, or otherwise the time where the last run
+   * stopped. Call it on the sending context: while the engine runs, the
+   * context whose event is running. The call reads the scheduler pointer of
+   * this context only. Every context shares the same scheduler, and another
+   * worker may be writing the cache lines of `destination`.
    *
    * While the engine runs, the event waits in an outbox until the frame ends,
    * even when `destination` is this context. So it must be due in a later
@@ -179,13 +186,15 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
    * It returns no handle, so the event cannot be cancelled.
    *
    * @param destination  Context that runs the event.
-   * @param delay        Offset from `Scheduler::timeNow()`.
+   * @param delay        Offset from the running event's time, or between runs
+   *                     from the stop time.
    * @param func         Callable, function pointer or member-function pointer.
    * @param args         Arguments stored in the event and passed to `func` as
    *                     rvalues (see `Scheduler::scheduleAfter`).
    *
-   * @throw std::invalid_argument if `destination` is not registered with this
-   *        context's scheduler.
+   * @throw std::invalid_argument if, while the engine runs, this context is
+   *        not the running one, or if `destination` is not registered with
+   *        this context's scheduler.
    * @throw std::runtime_error if the event time overflows, if while the
    *        engine runs the event would be due before the end of the current
    *        frame, or if called during a run from outside the PDES pool.
@@ -196,11 +205,8 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
       const Duration delay,
       TFunc&& func,
       TArgs&&... args) {
-    XDCHECK(
-        pdes::RunningContext::get() == nullptr ||
-        pdes::RunningContext::get() == this)
-        << "call scheduleRemote() on the context whose event is running";
     scheduler_->scheduleRemote(
+        this,
         &destination,
         delay,
         std::forward<TFunc>(func),
@@ -211,7 +217,7 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
    * `scheduleRemote` with the delay held in a `Time`.
    *
    * @param destination  Context that runs the event.
-   * @param delay        Offset from `Scheduler::timeNow()`.
+   * @param delay        Offset, as for `Duration`.
    * @param func         Callable, function pointer or member-function pointer.
    * @param args         Arguments stored in the event and passed to `func`.
    *

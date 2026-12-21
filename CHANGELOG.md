@@ -235,9 +235,11 @@ on `main` has the detail.
   `Scheduler::run(Time)` runs for a span, and its zero runs until no events are
   left; `runUntil` at the current time runs nothing.
 - Remote scheduling with a chosen delay, which reaches any context and returns
-  no handle: `PdesEngine::scheduleRemote()`, `Scheduler::scheduleRemote()`, and
+  no handle: `PdesEngine::scheduleRemote(sender, context, delayFs, ...)`,
+  `Scheduler::scheduleRemote(sender, ctx, delay, ...)`, and
   `SimContext::scheduleRemote(destination, delay, ...)`, which is called on the
-  sending context.
+  sending context. During a run, the sender must be the running context; the
+  engine throws `std::invalid_argument` otherwise.
 - `packsim/examples/make_example_config.py`, the Python script that writes
   `packsim/examples/incast-2host.json`, using nothing beyond the standard
   library.
@@ -465,8 +467,21 @@ on `main` has the detail.
   `EthernetChannel::sendPacket()` return nothing. When a channel's ports run on
   different contexts, `sendPacket()` accepts only the other port as `dst`.
 - `SimContext::scheduleRemote(func, args...)` is now
-  `SimContext::scheduleNextFrame(func, args...)`, and returns nothing: it
-  schedules on that context one lookahead later, in the next frame.
+  `SimContext::scheduleNextFrame(destination, func, args...)`, called on the
+  sending context, and returns nothing: it schedules on `destination` one
+  lookahead after the running event's time (between runs, after the stop
+  time), in the next frame. Likewise, `coro::simScheduleOn(targetCtx)` is now
+  `coro::simScheduleOn(currentCtx, targetCtx)`: the current context sends the
+  resume.
+- Call `SimBarrier::arrive()`, `SimCoordRoutedBarrier::arrive()` and
+  `GlobalDagCoordinator::arrive()` from an event of the context they are
+  given, and `CollectiveBarrier::arrive()` from an event of its rank's
+  context. That context now sends the arrival, except in `SimBarrier`, where
+  it sends every participant's resume if its participant arrives last.
+- `Scheduler::timeNow()` and `PdesEngine::nowFs()` without a context return the
+  time where the last run stopped, and throw `std::logic_error` during a run;
+  read the time from a context instead (`SimContext::now()`).
+  `PackSimSimulation::workloadRankComplete()` takes the node's completion time.
 - `SimpleNicDatapath` can no longer be copied or moved, since it may hold the
   event that ends a busy period; hold it by pointer.
 - `RoceSocketBase::ackRcvd` takes the receive credit the ACK carries, and

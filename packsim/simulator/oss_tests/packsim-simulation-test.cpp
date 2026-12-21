@@ -674,7 +674,7 @@ TEST(PackSimSimulationTest, WorkloadRankCompleteEmptiesIncompleteSet) {
 
   // Marking every workload node's rank complete must drain the incomplete set.
   for (const auto& node : sim.getFlexTopology()->getAllWorkloadNodes()) {
-    sim.workloadRankComplete(node->getFlexId());
+    sim.workloadRankComplete(node->getFlexId(), Time(0));
   }
 
   EXPECT_TRUE(sim.isWorkloadComplete());

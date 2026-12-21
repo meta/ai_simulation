@@ -156,11 +156,11 @@ namespace packsim::coro {
  * To call start() / reset() / stop() / cancel() from another context,
  * enqueue a remote event:
  *
- *     targetCtx->scheduleNextFrame([&sw] { sw.reset(); });
+ *     currentCtx->scheduleNextFrame(*targetCtx, [&sw] { sw.reset(); });
  *
- * or `co_await simScheduleOn(targetCtx)` before calling the mutator. The
- * consumer side (the coroutine that `co_await`s `expiration()`) must
- * already be running on the stopwatch's context — migrate via
+ * or `co_await simScheduleOn(currentCtx, targetCtx)` before calling the
+ * mutator. The consumer side (the coroutine that `co_await`s `expiration()`)
+ * must already be running on the stopwatch's context — migrate via
  * `simScheduleOn` before awaiting if it isn't.
  *
  * Single-waiter contract: at most one waiter may be suspended on

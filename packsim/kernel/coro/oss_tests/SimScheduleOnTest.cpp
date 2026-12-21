@@ -87,7 +87,7 @@ TEST_F(SimScheduleOnTest, BasicMigration) {
     co_await simDelay(&ctxA, Time::fromNs(kPreMigrateDelayNs));
     log.emplace_back("on_A_after_delay", ctxA.nowNs());
 
-    co_await simScheduleOn(&ctxB);
+    co_await simScheduleOn(&ctxA, &ctxB);
     log.emplace_back("on_B_after_migrate", ctxB.nowNs());
 
     co_await simDelay(&ctxB, Time::fromNs(kPostMigrateDelayNs));
@@ -128,9 +128,9 @@ TEST_F(SimScheduleOnTest, BackAndForthMigration) {
   auto task = [&]() -> SimTask {
     for (int i = 0; i < kRoundTrips; ++i) {
       aCount++;
-      co_await simScheduleOn(&ctxB);
+      co_await simScheduleOn(&ctxA, &ctxB);
       bCount++;
-      co_await simScheduleOn(&ctxA);
+      co_await simScheduleOn(&ctxB, &ctxA);
     }
     aCount++;
   };
@@ -157,7 +157,7 @@ TEST_F(SimScheduleOnMultiThreadTest, MultiThreadMigrationCountsCorrect) {
   std::atomic<int> resumeCount{0};
 
   auto task = [&]() -> SimTask {
-    co_await simScheduleOn(&ctxB);
+    co_await simScheduleOn(&ctxA, &ctxB);
     resumeCount.fetch_add(1, std::memory_order_relaxed);
   };
 
@@ -184,11 +184,11 @@ TEST_F(SimScheduleOnMultiThreadTest, MultiThreadBidirectionalNoLostWakeups) {
   std::atomic<int> bToACount{0};
 
   auto aToB = [&]() -> SimTask {
-    co_await simScheduleOn(&ctxB);
+    co_await simScheduleOn(&ctxA, &ctxB);
     aToBCount.fetch_add(1, std::memory_order_relaxed);
   };
   auto bToA = [&]() -> SimTask {
-    co_await simScheduleOn(&ctxA);
+    co_await simScheduleOn(&ctxB, &ctxA);
     bToACount.fetch_add(1, std::memory_order_relaxed);
   };
 
@@ -217,7 +217,7 @@ TEST_F(SimScheduleOnMultiThreadTest, MultiThreadStressNoLostWakeups) {
 
     std::atomic<int> count{0};
     auto task = [&]() -> SimTask {
-      co_await simScheduleOn(&ctxB);
+      co_await simScheduleOn(&ctxA, &ctxB);
       count.fetch_add(1, std::memory_order_relaxed);
     };
 
@@ -233,10 +233,10 @@ TEST_F(SimScheduleOnMultiThreadTest, MultiThreadStressNoLostWakeups) {
 
 // simScheduleOn from a context to itself: still goes through scheduleNextFrame
 // (with lookahead). Documents that there is no same-context optimization
-// in the awaiter itself — callers should avoid simScheduleOn(currentCtx).
+// in the awaiter itself — callers should avoid simScheduleOn(ctx, ctx).
 //
 // Contrast with simYield(ctx): a plain yield on the same context defers to
-// the next dispatch with zero time advance. simScheduleOn(currentCtx) pays
+// the next dispatch with zero time advance. simScheduleOn(ctx, ctx) pays
 // the lookahead even though no actual migration happens — that is the
 // footgun the header docstring warns about.
 TEST_F(SimScheduleOnTest, SameContextStillAddsLookaheadDelay) {
@@ -248,7 +248,8 @@ TEST_F(SimScheduleOnTest, SameContextStillAddsLookaheadDelay) {
   // and unambiguous about the resume time we observed.
   std::optional<uint64_t> resumeTimeNs;
   auto task = [&]() -> SimTask {
-    co_await simScheduleOn(&ctx); // no-op semantically, but adds lookahead
+    // No-op semantically, but adds lookahead.
+    co_await simScheduleOn(&ctx, &ctx);
     resumeTimeNs = ctx.nowNs();
   };
 
@@ -277,7 +278,7 @@ TEST_F(SimScheduleOnTest, CrossContextSimSignalViaSimScheduleOn) {
 
   // Consumer starts on ctxB, migrates to ctxA, awaits signal there.
   auto consumer = [&]() -> SimTask {
-    co_await simScheduleOn(&ctxA);
+    co_await simScheduleOn(&ctxB, &ctxA);
     co_await sig.wait();
     consumerWakeNs = ctxA.nowNs();
   };

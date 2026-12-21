@@ -81,8 +81,8 @@ void Scheduler::run(const Time time) {
 }
 
 void Scheduler::runUntil(const Time end) {
-  // While the engine runs, timeNow() is the calling event's context time;
-  // return before reading it, as run() does nothing then.
+  // While the engine runs, run() does nothing and timeNow() throws, so return
+  // before reading it.
   if (!isNotRunning()) {
     return;
   }

@@ -112,7 +112,7 @@ void SimBarrier::Awaitable::await_suspend(
     // immune to a future edit accidentally dropping the std::move.
     SimContext* const ctx = entry.ctx;
     auto resumeCb = std::move(entry.resumeCb);
-    ctx->scheduleNextFrame(std::move(resumeCb));
+    participantCtx->scheduleNextFrame(*ctx, std::move(resumeCb));
   }
   barrier->arrived_.store(0, std::memory_order_release);
 }
