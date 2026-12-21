@@ -43,15 +43,43 @@ AdpRetx::~AdpRetx() {
 PsnAction AdpRetx::checkPsn(
     uint32_t& expectedPsn,
     const uint32_t receivedPsn,
-    const bool /* oooSupport */) {
+    const bool oooSupport) {
   if (receivedPsn < expectedPsn) {
     return PsnAction::ACK_DUPLICATE;
   }
-  if (receivedPsn > expectedPsn) {
+  if (receivedPsn == expectedPsn) {
+    ++expectedPsn;
+    while (bufferedPsns_.erase(expectedPsn) == 1) {
+      ++expectedPsn;
+    }
+    return PsnAction::ACCEPT;
+  }
+  if (!oooSupport || !bufferedPsns_.insert(receivedPsn).second) {
     return PsnAction::DROP;
   }
-  ++expectedPsn;
-  return PsnAction::ACCEPT;
+  return PsnAction::BUFFER_WITHOUT_ACK;
+}
+
+void AdpRetx::deferAck(const uint32_t seqNum, const uint32_t psn) {
+  deferredAcks_.emplace_back(seqNum, psn);
+}
+
+std::vector<std::pair<uint32_t, uint32_t>> AdpRetx::takeReadyDeferredAcks(
+    const uint32_t expectedPsn) {
+  std::optional<std::pair<uint32_t, uint32_t>> newest;
+  std::erase_if(deferredAcks_, [&](const auto& ack) {
+    if (ack.second >= expectedPsn) {
+      return false;
+    }
+    if (!newest.has_value() || ack.second > newest->second) {
+      newest = ack;
+    }
+    return true;
+  });
+  if (!newest.has_value()) {
+    return {};
+  }
+  return {*newest};
 }
 
 void AdpRetx::onPacketScheduled(const RoceSendInfo& info) {

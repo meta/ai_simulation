@@ -8,8 +8,12 @@
 #pragma once
 
 #include <cstdint>
+#include <iterator>
 #include <optional>
+#include <utility>
+#include <vector>
 
+#include <folly/container/F14Set.h>
 #include <folly/memory/not_null.h>
 
 #include "packsim/kernel/duration.h"
@@ -28,9 +32,11 @@ namespace packsim {
  * made forward progress for the current timeout, the sender resends every
  * unacknowledged packet from the oldest (Go-Back-N) and escalates the timeout
  * as AdpRetxTimeoutSchedule says, failing after the profile's total budget
- * without progress; the receiver accepts packets in PSN order. Progress only
- * moves the timer's deadline: the pending event re-arms itself when the
- * deadline moved later, and is replaced when it moved earlier. Usage:
+ * without progress. The receiver acknowledges cumulatively and never sends a
+ * NACK; with the NIC's out-of-order support it keeps packets past a gap and
+ * holds their ACK until the gap fills. Progress only moves the timer's
+ * deadline: the pending event re-arms itself when the deadline moved later, and
+ * is replaced when it moved earlier. Usage:
  *
  *     AdpRetx recovery(profile, socket, simCtx, initExponent);
  *     recovery.onPacketScheduled(info);
@@ -62,14 +68,23 @@ class AdpRetx final : public ErrorRecovery {
   AdpRetx& operator=(const AdpRetx&) = delete;
   AdpRetx(AdpRetx&&) = delete;
   AdpRetx& operator=(AdpRetx&&) = delete;
-  PsnAction checkPsn(uint32_t& expectedPsn, uint32_t receivedPsn, bool)
-      override;
+  PsnAction checkPsn(
+      uint32_t& expectedPsn,
+      uint32_t receivedPsn,
+      bool oooSupport) override;
 
   // Every ACK covers every PSN below the next expected one.
   uint32_t adjustAckPsn(uint32_t, uint32_t expectedPsn)
       const noexcept override {
     return expectedPsn - 1;
   }
+
+  void deferAck(uint32_t seqNum, uint32_t psn) override;
+
+  // The newest held ACK that `expectedPsn` covers, alone: every ACK is
+  // cumulative, so one says all the others would.
+  std::vector<std::pair<uint32_t, uint32_t>> takeReadyDeferredAcks(
+      uint32_t expectedPsn) override;
 
   void onPacketScheduled(const RoceSendInfo& info) override;
   AckResult onAck(uint32_t psn) override;
@@ -134,6 +149,10 @@ class AdpRetx final : public ErrorRecovery {
   // How long the queue pair may go without progress before it fails.
   const Duration totalBudget_;
   RetransmitQueue reTxQ_;
+  // PSNs the receiver keeps past a gap.
+  folly::F14FastSet<uint32_t> bufferedPsns_;
+  // Held ACKs: the sequence number and PSN of each packet that asked for one.
+  std::vector<std::pair<uint32_t, uint32_t>> deferredAcks_;
   // The highest cumulatively acknowledged PSN; PSNs start at 1.
   uint32_t lastAckedPsn_{0};
   // One past the highest sequence number of a fully acknowledged message.

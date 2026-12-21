@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <map>
 #include <set>
 #include <utility>
 #include <vector>
@@ -74,7 +75,9 @@ class RoceAdpRetxTest : public RoceTransportSimTest {
         src.onPacketSent(pkt, nullptr);
         return true;
       }
-      return deliver(src, dst, pkt);
+      const auto delay = extraDelayNs_.find(psn);
+      return deliver(
+          src, dst, pkt, delay == extraDelayNs_.end() ? 0 : delay->second);
     });
     std::set<std::pair<uint32_t, bool>> ackDroppedOnce;
     dst.setSendPacketFn([&, this](const PacketPtr& pkt) {
@@ -132,6 +135,9 @@ class RoceAdpRetxTest : public RoceTransportSimTest {
   std::set<uint32_t> droppedPsns_;
   // ACKs whose first copy the wire drops: the PSN and whether coalesced.
   std::set<std::pair<uint32_t, bool>> droppedAcks_;
+  // How much longer than kWireDelayNs each data packet with these PSNs takes,
+  // in ns.
+  std::map<uint32_t, uint64_t> extraDelayNs_;
   // Packets the sender retransmitted.
   uint64_t retxPkts_{0};
 };
@@ -220,6 +226,31 @@ TEST_F(RoceAdpRetxTest, ACoalescedAckCompletesEveryMessageBelowItsPsn) {
   EXPECT_GT(ackedNs[0], 0u);
   EXPECT_LT(ackedNs[0], 32'000u);
   EXPECT_GT(ackedNs[1], 32'000u);
+}
+
+// PSN 2 arrives 2 us after PSNs 3 and 4. With out-of-order support the
+// receiver keeps them and acknowledges all four once PSN 2 is in.
+TEST_F(RoceAdpRetxTest, OutOfOrderSupportKeepsPacketsPastALatePacket) {
+  nicCfg_.outofOrderPktSupport() = true;
+  dstNicCfg_.outofOrderPktSupport() = true;
+  extraDelayNs_ = {{2, 2'000}};
+
+  const std::vector<uint64_t> ackedNs = send({kFourPacketsBytes});
+
+  EXPECT_GT(ackedNs[0], 0u);
+  EXPECT_LT(ackedNs[0], 32'000u);
+  EXPECT_EQ(retxPkts_, 0u);
+}
+
+// The same, delivered in order: the receiver drops PSNs 3 and 4 and the
+// timeout resends them.
+TEST_F(RoceAdpRetxTest, InOrderDeliveryResendsPacketsPastALatePacket) {
+  extraDelayNs_ = {{2, 2'000}};
+
+  const std::vector<uint64_t> ackedNs = send({kFourPacketsBytes});
+
+  EXPECT_GT(ackedNs[0], 32'000u);
+  EXPECT_GT(retxPkts_, 0u);
 }
 
 } // namespace packsim

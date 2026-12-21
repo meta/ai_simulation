@@ -6,8 +6,10 @@
  */
 
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -188,6 +190,38 @@ TEST_F(AdpRetxTest, ReceiverAcceptsTheExpectedPsn) {
       recovery_.checkPsn(expectedPsn, /*receivedPsn=*/5, /*oooSupport=*/false),
       PsnAction::ACCEPT);
   EXPECT_EQ(expectedPsn, 6u);
+}
+
+TEST_F(AdpRetxTest, PacketsPastAGapAreKeptUntilItFills) {
+  uint32_t expectedPsn = 5;
+
+  EXPECT_EQ(
+      recovery_.checkPsn(expectedPsn, /*receivedPsn=*/7, /*oooSupport=*/true),
+      PsnAction::BUFFER_WITHOUT_ACK);
+  EXPECT_EQ(
+      recovery_.checkPsn(expectedPsn, /*receivedPsn=*/7, /*oooSupport=*/true),
+      PsnAction::DROP);
+  EXPECT_EQ(
+      recovery_.checkPsn(expectedPsn, /*receivedPsn=*/6, /*oooSupport=*/true),
+      PsnAction::BUFFER_WITHOUT_ACK);
+  EXPECT_EQ(expectedPsn, 5u);
+  EXPECT_EQ(
+      recovery_.checkPsn(expectedPsn, /*receivedPsn=*/5, /*oooSupport=*/true),
+      PsnAction::ACCEPT);
+  EXPECT_EQ(expectedPsn, 8u);
+}
+
+TEST_F(AdpRetxTest, OnlyTheNewestCoveredAckIsReleased) {
+  recovery_.deferAck(/*seqNum=*/10, /*psn=*/7);
+  recovery_.deferAck(/*seqNum=*/11, /*psn=*/9);
+  recovery_.deferAck(/*seqNum=*/12, /*psn=*/12);
+
+  using Acks = std::vector<std::pair<uint32_t, uint32_t>>;
+  EXPECT_EQ(
+      recovery_.takeReadyDeferredAcks(/*expectedPsn=*/10), (Acks{{11, 9}}));
+  EXPECT_EQ(recovery_.takeReadyDeferredAcks(/*expectedPsn=*/10), Acks{});
+  EXPECT_EQ(
+      recovery_.takeReadyDeferredAcks(/*expectedPsn=*/13), (Acks{{12, 12}}));
 }
 
 TEST_F(AdpRetxTest, AckPsnIsCumulative) {

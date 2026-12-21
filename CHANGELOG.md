@@ -46,9 +46,10 @@ on `main` has the detail.
   has made progress for its current timeout. The timeout starts at a random
   exponent, backs off through up to four ranges, steps down after progress,
   and never exceeds the queue pair's ACK timeout; a queue pair with no progress
-  for its total budget fails. The receiver accepts packets in PSN order and
-  never sends a NACK. `timeoutRanges` has no default and must be set. It runs
-  with `NicConfig.ackCoalescingFactor` and
+  for its total budget fails. The receiver never sends a NACK; with
+  `NicConfig.outofOrderPktSupport` it keeps packets that arrive past a gap,
+  otherwise it drops them. `timeoutRanges` has no default and must be set. It
+  runs with `NicConfig.ackCoalescingFactor` and
   `RoceV2TransportConfig.maxUnackedPktsPerQp`, which Go-Back-N cannot.
 - `DcqcnConfig.npMinTimeBetweenCnpsUs`: under DCQCN, a NIC port sends at
   most one CNP every that many microseconds over all its queue pairs (per

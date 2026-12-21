@@ -607,12 +607,14 @@ on the more modest machines typical of open-source CI the difference is small.
 Pass `--pdes_threads=N` to use more.
 
 **Packet spraying over a fabric that can drop packets needs
-`selectiveGapRepair`.** The `spray` tiebreak picks a random link for each
-packet, so the receiving NICs need `outofOrderPktSupport`. With it on, RoCEv2
-`goBackN` loss recovery repairs a PSN gap only when
-`GoBackNLrConfig.selectiveGapRepair` is true. With it false, the receiver
-accepts every PSN without sending a gap NACK, and no retransmit timer runs, so
-no gap NACK or timer resends a dropped packet. A dropped data packet leaves its
+`selectiveGapRepair` under `goBackN`, or the `adpRetx` arm.** The `spray` tiebreak
+picks a random link for each packet, so the receiving NICs need
+`outofOrderPktSupport`. With it on, RoCEv2 `goBackN` loss recovery repairs a
+PSN gap only when `GoBackNLrConfig.selectiveGapRepair` is true, while `adpRetx`
+keeps the packets past a gap and its timeout resends the missing ones. With
+`selectiveGapRepair` false, the receiver accepts every PSN without sending a gap
+NACK, and no retransmit timer runs, so no gap NACK or timer resends a dropped
+packet. A dropped data packet leaves its
 message incomplete at the receiver, even though the sender completes the
 message once its last packet is acknowledged. A dropped last packet or ACK
 leaves the message incomplete at the sender, and later send completions on that
