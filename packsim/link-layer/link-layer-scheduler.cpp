@@ -116,9 +116,9 @@ coro::SimScopedTask LinkLayerScheduler::txDriver() {
   // structurally. `shutdown()` reset()s this owned `SimScopedTask`, destroying
   // the frame at whatever `co_await` it is parked on; the awaitables cancel
   // themselves on frame-destroy (the idle `simWaitFirst` / `SimEvent` wait
-  // below, the `SimScopedDelay` of an unpreemptible transmit, the wire
-  // stopwatch + splice race in `sendDataFrame`). No shutdown operand or
-  // per-transmit check is needed.
+  // below, `SimScopedDelay` in `sendCtlosFrame` and
+  // `sendDataFrameWithoutSplice`, the wire stopwatch + splice race in
+  // `sendDataFrame`). No shutdown operand or per-transmit check is needed.
   while (true) {
     // POLL BEFORE AWAIT: try the port BEFORE awaiting any signal. This
     // recovers from missed Pulse-mode broadcasts that fired while we
@@ -138,11 +138,7 @@ coro::SimScopedTask LinkLayerScheduler::txDriver() {
       if (FLAGS_packsim_trace_wire_events) {
         XLOGF(INFO, "TRACE-DRV T={:014} ev=POLL-HIT src=CTLOS", ctx_->nowFs());
       }
-      // CtlOS does not preempt CtlOS, and nothing else preempts CtlOS, so
-      // there is no splice race: serialize, wait, deliver.
-      const TxTiming tx = beginTx(ctlos->frame, TxKind::CTLOS);
-      co_await coro::simScopedDelay(ctx_, tx.txComplete);
-      endTx(ctlos->frame, tx.propDelay, TxKind::CTLOS);
+      co_await sendCtlosFrame(ctlos->frame);
       arbiter_->onFrameTransmitted(*ctlos);
       continue;
     }
@@ -159,12 +155,7 @@ coro::SimScopedTask LinkLayerScheduler::txDriver() {
       if (hasCtlosSource) {
         co_await sendDataFrame(frame->frame);
       } else {
-        // No CtlOS producer, so nothing can splice into this frame. Completes
-        // at the time `sendDataFrame`'s wire stopwatch would reach, with the
-        // same trace events.
-        const TxTiming tx = beginTx(frame->frame, TxKind::DATA);
-        co_await coro::simScopedDelay(ctx_, tx.txComplete);
-        endTx(frame->frame, tx.propDelay, TxKind::DATA);
+        co_await sendDataFrameWithoutSplice(frame->frame);
       }
       arbiter_->onFrameTransmitted(*frame);
       continue;
@@ -207,53 +198,50 @@ coro::SimScopedTask LinkLayerScheduler::txDriver() {
   }
 }
 
-LinkLayerScheduler::TxTiming LinkLayerScheduler::beginTx(
-    const EthernetFrame& frame,
-    const TxKind kind) {
+coro::SimResultTask<void> LinkLayerScheduler::sendCtlosFrame(
+    const EthernetFrame& frame) {
+  // Non-preemptible transmit. CtlOS does not preempt CtlOS, and nothing
+  // else can preempt CtlOS, so there is no splice race — sample the
+  // propagation delay up front (at serialization start), wait
+  // for local serialization, then schedule the remote-receive event.
   const Time txCompleteTime = computeTxCompleteTime(frame.pkt, linkRate_);
   if (FLAGS_packsim_trace_wire_events) {
     XLOGF(
         INFO,
-        "TRACE-DRV T={:014} ev=TX-START-{} txComplete={}",
+        "TRACE-DRV T={:014} ev=TX-START-NONPRE txComplete={}",
         ctx_->nowFs(),
-        traceLabel(kind),
         txCompleteTime.getNs());
   }
-  // Sample the propagation delay at serialization start; `endTx` hands it to
-  // `scheduleRemoteReceive`.
-  return TxTiming{
-      .txComplete = txCompleteTime,
-      .propDelay = channel_->startSerialize(frame, port_)};
+  const Time propDelay = channel_->startSerialize(frame, port_);
+  co_await coro::simScopedDelay(ctx_, txCompleteTime);
+  channel_->scheduleRemoteReceive(frame, port_, propDelay);
+  // Start the §5.2.11.2 spacing budget for the next CtlOS from the moment this
+  // one leaves the wire.
+  ctlosReadyAt_ = ctx_->now() + minCtlosSpacing_;
+  if (FLAGS_packsim_trace_wire_events) {
+    XLOGF(INFO, "TRACE-DRV T={:014} ev=TX-DONE-NONPRE", ctx_->nowFs());
+  }
 }
 
-void LinkLayerScheduler::endTx(
-    const EthernetFrame& frame,
-    const Time propDelay,
-    const TxKind kind) {
-  channel_->scheduleRemoteReceive(frame, port_, propDelay);
-  if (kind == TxKind::CTLOS) {
-    // Start the §5.2.11.2 spacing budget for the next CtlOS from the moment
-    // this one leaves the wire.
-    ctlosReadyAt_ = ctx_->now() + minCtlosSpacing_;
-  }
+coro::SimResultTask<void> LinkLayerScheduler::sendDataFrameWithoutSplice(
+    const EthernetFrame& frame) {
+  // No CtlOS producer, so nothing can splice into this frame. Completes at the
+  // time `sendDataFrame`'s wire stopwatch would reach, with the same trace
+  // events.
+  const Time txCompleteTime = computeTxCompleteTime(frame.pkt, linkRate_);
   if (FLAGS_packsim_trace_wire_events) {
     XLOGF(
         INFO,
-        "TRACE-DRV T={:014} ev=TX-DONE-{}",
+        "TRACE-DRV T={:014} ev=TX-START-PRE txComplete={}",
         ctx_->nowFs(),
-        traceLabel(kind));
+        txCompleteTime.getNs());
   }
-}
-
-const char* LinkLayerScheduler::traceLabel(const TxKind kind) noexcept {
-  switch (kind) {
-    case TxKind::CTLOS:
-      return "NONPRE";
-    case TxKind::DATA:
-      return "PRE";
+  const Time propDelay = channel_->startSerialize(frame, port_);
+  co_await coro::simScopedDelay(ctx_, txCompleteTime);
+  channel_->scheduleRemoteReceive(frame, port_, propDelay);
+  if (FLAGS_packsim_trace_wire_events) {
+    XLOGF(INFO, "TRACE-DRV T={:014} ev=TX-DONE-PRE", ctx_->nowFs());
   }
-  // Also reached by a value outside the enum.
-  return "PRE";
 }
 
 coro::SimResultTask<void> LinkLayerScheduler::sendDataFrame(
@@ -270,14 +258,21 @@ coro::SimResultTask<void> LinkLayerScheduler::sendDataFrame(
   // single wake, draining the entire queue before resuming is cheaper
   // and avoids a boundary-condition leak where a popped frame could be
   // thrown away if the wire-time expired on the same PDES timestamp.
-  // The propagation delay is sampled up front — held across splices and
-  // passed to scheduleRemoteReceive once the wire-time budget is fully
-  // consumed.
-  const TxTiming tx = beginTx(frame, TxKind::DATA);
+  const Time txCompleteTime = computeTxCompleteTime(frame.pkt, linkRate_);
+  if (FLAGS_packsim_trace_wire_events) {
+    XLOGF(
+        INFO,
+        "TRACE-DRV T={:014} ev=TX-START-PRE txComplete={}",
+        ctx_->nowFs(),
+        txCompleteTime.getNs());
+  }
+  // Sample propDelay up front — held across splices and passed to
+  // scheduleRemoteReceive once the wire-time budget is fully consumed.
+  const Time propDelay = channel_->startSerialize(frame, port_);
 
-  // `maxDuration` is unused — start() with txComplete as the
+  // `maxDuration` is unused — start() with txCompleteTime as the
   // budget. `pause()` / `resume()` preserve elapsed across splices.
-  coro::SimStopwatch wireTimer{ctx_, tx.txComplete};
+  coro::SimStopwatch wireTimer{ctx_, txCompleteTime};
   wireTimer.start();
 
   // End of the §5.2.11.2 no-preempt prefix, as an absolute deadline. Wall clock
@@ -306,7 +301,10 @@ coro::SimResultTask<void> LinkLayerScheduler::sendDataFrame(
     if (winner == 0) {
       // Stopwatch expired — wire serialization fully consumed. Commit
       // the remote-receive event for the data frame.
-      endTx(frame, tx.propDelay, TxKind::DATA);
+      channel_->scheduleRemoteReceive(frame, port_, propDelay);
+      if (FLAGS_packsim_trace_wire_events) {
+        XLOGF(INFO, "TRACE-DRV T={:014} ev=TX-DONE-PRE", ctx_->nowFs());
+      }
       co_return;
     }
 
@@ -348,11 +346,8 @@ coro::SimResultTask<void> LinkLayerScheduler::sendDataFrame(
       if (!ctlosFrame.has_value()) {
         break;
       }
-      // The same non-preemptible CtlOS transmit as `txDriver`'s, then notify
-      // completion.
-      const TxTiming ctlosTx = beginTx(ctlosFrame->frame, TxKind::CTLOS);
-      co_await coro::simScopedDelay(ctx_, ctlosTx.txComplete);
-      endTx(ctlosFrame->frame, ctlosTx.propDelay, TxKind::CTLOS);
+      // Reuse the non-preemptible CtlOS transmit, then notify completion.
+      co_await sendCtlosFrame(ctlosFrame->frame);
       arbiter_->onFrameTransmitted(*ctlosFrame);
     }
 

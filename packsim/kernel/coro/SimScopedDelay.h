@@ -33,7 +33,7 @@ namespace packsim::coro {
  *     owner calling `cancel()`. Wrong tool for a per-frame transient delay.
  *
  * Use `SimScopedDelay` for a one-shot delay INSIDE a coroutine that may be
- * destroyed mid-delay at teardown (e.g. `LinkLayerScheduler::txDriver`'s
+ * destroyed mid-delay at teardown (e.g. `LinkLayerScheduler::sendCtlosFrame`'s
  * serialization wait, so the `txDriver` can be `reset()` while parked there).
  * It is the delay companion to `SimScopedTask`'s scoped/RAII teardown model —
  * see `SimScopedTask`'s "When to use this" note for when the scoped/RAII

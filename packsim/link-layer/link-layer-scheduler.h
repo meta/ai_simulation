@@ -33,14 +33,15 @@ namespace packsim::wire {
  * Coroutine-based wire driver for `EthernetPort`.
  *
  * Owns a single `txDriver` coroutine (an owned `SimScopedTask`) that pulls one
- * frame at a time from `TxArbiter::nextOutboundFrame()` / `nextCtlosFrame()`
- * pull API and pushes it onto the wire. A CtlOS, and a PFC or data frame on a
- * port with no CtlOS producer (neither LLR nor CBFC), cannot be preempted, so
- * the driver transmits it inline: `beginTx`, a delay for the serialization
- * time, `endTx`. On a port with a CtlOS producer a PFC or data frame goes
- * through `sendDataFrame`, which handles PCS splice: when a CtlOS arrives
- * mid-frame, the wire stopwatch pauses, the CtlOS is drained via
- * `nextCtlosFrame()` and transmitted, then the stopwatch resumes.
+ * frame at a time through the `TxArbiter::nextCtlosFrame()` /
+ * `nextOutboundFrame()` pull API and awaits a child coroutine that transmits
+ * it. A CtlOS goes out through `sendCtlosFrame`; nothing preempts it. A PFC or
+ * data frame goes out through `sendDataFrame` on a port with a CtlOS producer
+ * (LLR or CBFC), and through `sendDataFrameWithoutSplice` on a port with
+ * neither, where nothing can splice into it. `sendDataFrame` handles PCS
+ * splice: when a CtlOS arrives mid-frame, the wire stopwatch pauses, the CtlOS
+ * is drained via `nextCtlosFrame()` and sent through `sendCtlosFrame`, then
+ * the stopwatch resumes.
  *
  * Priority is encoded inside `nextOutboundFrame()` — the scheduler is
  * deliberately ignorant of priority tiers, allowing the port to evolve
@@ -153,46 +154,29 @@ class LinkLayerScheduler final {
  private:
   coro::SimScopedTask txDriver();
 
-  // Which transmit path a frame takes. A CtlOS is never preempted; a PFC or
-  // data frame may be spliced into by a CtlOS. Names the frame in the wire
-  // trace (`NONPRE` / `PRE`), and a CtlOS also restarts the §5.2.11.2
-  // spacing budget when it leaves the wire.
-  enum class TxKind { CTLOS, DATA };
-
-  // One frame's serialization, as `beginTx` started it.
-  struct TxTiming {
-    // Wire-serialization time: how long the transmitter stays busy.
-    Time txComplete;
-    // Propagation delay sampled at serialization start, handed to `endTx`.
-    Time propDelay;
-  };
+  /**
+   * Non-preemptible TX path, used for every CtlOS. Puts `frame` on the wire
+   * and waits for its serialization time to pass; nothing can splice into a
+   * CtlOS. When the frame has left the wire, schedules its arrival at the far
+   * end and starts the §5.2.11.2 spacing budget for the next CtlOS
+   * (`ctlosReadyAt_`).
+   *
+   * @param frame  The CtlOS frame to transmit
+   * @return       Awaitable task that completes when serialization finishes
+   */
+  coro::SimResultTask<void> sendCtlosFrame(const EthernetFrame& frame);
 
   /**
-   * Put `frame` on the wire: compute its serialization time and start
-   * serializing it on the channel. The caller waits `txComplete` (or, in
-   * `sendDataFrame`, runs it down on a pausable stopwatch) and then calls
-   * `endTx`.
+   * TX path for PFC and data frames on a port with no CtlOS producer, where
+   * nothing can splice into the frame: put it on the wire and wait for
+   * serialization to complete, exactly as long as `sendDataFrame` would. When
+   * the frame has left the wire, schedules its arrival at the far end.
    *
-   * @param frame  The frame to transmit.
-   * @param kind   Its transmit path.
-   *
-   * @return       The frame's serialization time and propagation delay.
+   * @param frame  The data or PFC frame to transmit
+   * @return       Awaitable task that completes when serialization finishes
    */
-  TxTiming beginTx(const EthernetFrame& frame, TxKind kind);
-
-  /**
-   * Finish a frame `beginTx` started, once its serialization time has run
-   * out: schedule its arrival at the far end and, for a CtlOS, start the
-   * §5.2.11.2 spacing budget for the next one.
-   *
-   * @param frame      The frame that finished serializing.
-   * @param propDelay  `TxTiming::propDelay` from its `beginTx`.
-   * @param kind       Its transmit path, as passed to `beginTx`.
-   */
-  void endTx(const EthernetFrame& frame, Time propDelay, TxKind kind);
-
-  // Trace label of a transmit path: `NONPRE` for a CtlOS, `PRE` otherwise.
-  static const char* traceLabel(TxKind kind) noexcept;
+  coro::SimResultTask<void> sendDataFrameWithoutSplice(
+      const EthernetFrame& frame);
 
   /**
    * Preemptible TX path — used for PFC and data frames on a port with a
@@ -278,8 +262,7 @@ class LinkLayerScheduler final {
   Time noPreemptPrefix_{};
 
   // Earliest time the next CtlOS may leave the wire under §5.2.11.2's spacing
-  // rule. Advanced by `endTx` for a CtlOS; zero until the first CtlOS goes
-  // out.
+  // rule. Advanced by `sendCtlosFrame`; zero until the first CtlOS goes out.
   Time ctlosReadyAt_{};
 
   // Wakes the driver exactly when `ctlosReadyAt_` arrives, as a losing-safe

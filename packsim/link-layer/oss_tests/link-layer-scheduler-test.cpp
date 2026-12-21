@@ -143,9 +143,9 @@ TEST_F(LinkLayerSchedulerTest, ShutdownDrainsInFlightDataTransmit) {
 }
 
 // The CtlOS analogue of ShutdownDrainsInFlightDataTransmit: tear the port
-// down while the txDriver is parked on a CtlOS transmit (a CtlOS control frame
+// down while the txDriver is parked in `sendCtlosFrame` (a CtlOS control frame
 // mid-serialization, on `simScopedDelay`). The destroy-based teardown
-// cancels that `simScopedDelay` on frame-destroy.
+// cancels `sendCtlosFrame`'s `simScopedDelay` on frame-destroy.
 TEST_F(LinkLayerSchedulerTest, ShutdownDrainsInFlightCtlosTransmit) {
   // Enable LLR so the port has a CtlOS source; global timer OFF so the only
   // CtlOS producer is our explicit injection below. skipInitNegotiation=true
@@ -161,16 +161,16 @@ TEST_F(LinkLayerSchedulerTest, ShutdownDrainsInFlightCtlosTransmit) {
   // A received LLR_INIT posts an LLR_INIT_ECHO CtlOS; its onPost wakes
   // the scheduler (signalCtlosAvailable -> broadcastInline), which
   // synchronously resumes the txDriver in THIS stack: it pulls the CtlOS via
-  // nextCtlosFrame() and parks on the CtlOS transmit's simScopedDelay (the
+  // nextCtlosFrame() and parks on sendCtlosFrame's simScopedDelay (the
   // wire-serialization wait).
   port1_->llr()->rxCtlos(LlrCtlosType::LLR_INIT, /*seq=*/0, /*initData=*/0);
 
-  // Precondition: the CtlOS was pulled for transmit (slots drained) and
+  // Precondition: the CtlOS was pulled into sendCtlosFrame (slots drained) and
   // is still serializing — we have NOT run the scheduler, so the wire-time
   // simScopedDelay has not fired. Else the test would not exercise mid-CtlOS
   // teardown.
   ASSERT_TRUE(port1_->llr()->ctlosSlots().empty())
-      << "CtlOS must have been pulled for transmit";
+      << "CtlOS must have been pulled into sendCtlosFrame";
 
   // Tear down while parked: ~EthernetPort -> teardownLlr ->
   // teardownWireDriver -> shutdown() -> txDriver_.reset() destroys the frame at
