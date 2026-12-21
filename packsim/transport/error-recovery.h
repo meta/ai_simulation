@@ -9,7 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <iterator>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -21,6 +21,8 @@
 #include "packsim/kernel/duration.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
+#include "packsim/kernel/time.h"
+#include "packsim/transport/retransmit-queue.h"
 #include "packsim/transport/roce-send-info.h"
 
 namespace packsim {
@@ -117,10 +119,7 @@ class ErrorRecovery {
   ErrorRecovery& operator=(ErrorRecovery&&) = delete;
 
   // A batch of packets to retransmit, returned by getRetransmitBatch().
-  struct RetransmitBatch {
-    std::vector<RoceSendInfo> packets;
-    uint64_t totalBytes{0};
-  };
+  using RetransmitBatch = packsim::RetransmitBatch;
 
   struct RetransmitStats {
     // Total packets returned for retransmission.
@@ -459,11 +458,9 @@ class GoBackNRecovery final : public ErrorRecovery {
 
   folly::not_null<ErrorRecoverySocket*> socket_;
   folly::not_null<SimContext*> simCtx_;
-  std::deque<RoceSendInfo> reTxQ_;
+  RetransmitQueue reTxQ_;
   folly::F14FastSet<uint32_t> bufferedPsns_;
   std::vector<std::pair<uint32_t, uint32_t>> deferredAcks_;
-  size_t reTxPtr_{0};
-  uint32_t retransmitPacketLimit_{UINT32_MAX};
   Time retransmitTimeout_;
   uint32_t maxRetransmitTimeoutAttempts_;
   uint32_t retransmitTimeoutAttempts_{0};

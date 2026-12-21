@@ -126,8 +126,7 @@ PsnAction GoBackNRecovery::checkPsn(
 
 void GoBackNRecovery::onPacketScheduled(const RoceSendInfo& info) {
   if (!info.isRetransmit) {
-    reTxQ_.emplace_back(info);
-    reTxPtr_ = reTxQ_.size();
+    reTxQ_.push(info);
     if (acksAreCumulative() && info.asksForAck() &&
         !retransmitEvent_.isActive()) {
       retransmitTimeoutAttempts_ = 0;
@@ -144,28 +143,11 @@ AckResult GoBackNRecovery::onAck(const uint32_t psn) {
   }
   AckResult result;
   for (uint32_t i = lastReceivedPsn_ + 1; i <= psn; ++i) {
-    if (reTxQ_.empty()) {
-      throw std::runtime_error("Retransmit queue empty during ACK processing");
-    }
-    if (reTxQ_.front().psn != i) {
-      throw std::runtime_error(
-          fmt::format(
-              "Retransmit queue PSN mismatch: expected {}, got {}",
-              i,
-              reTxQ_.front().psn));
-    }
-    const auto& info = reTxQ_.front();
+    const RoceSendInfo info = reTxQ_.popAcked(i);
     if (acksAreCumulative() && info.isLastPkt) {
-      if (info.sequenceNum == std::numeric_limits<uint32_t>::max()) {
-        throw std::runtime_error(
-            "Sequence number wrapped around during ACK processing");
-      }
       result.nextIncompleteSeqNum = std::max(
-          result.nextIncompleteSeqNum.value_or(0), info.sequenceNum + 1);
-    }
-    reTxQ_.pop_front();
-    if (reTxPtr_ > 0) {
-      --reTxPtr_;
+          result.nextIncompleteSeqNum.value_or(0),
+          RetransmitQueue::seqNumAfter(info));
     }
   }
   lastReceivedPsn_ = psn;
@@ -190,17 +172,19 @@ void GoBackNRecovery::onNack(
               i,
               reTxQ_.front().psn));
     }
-    reTxQ_.pop_front();
+    reTxQ_.popFront();
   }
   // The NACK's expected PSN acknowledges every PSN before it.
   const bool acksNewPsns = lastReceivedPsn_ < (expectedPsn - 1);
   if (acksNewPsns) {
     lastReceivedPsn_ = expectedPsn - 1;
   }
-  reTxPtr_ = 0;
   retransmitTrigger_ = RetransmitTrigger::NACK;
-  retransmitPacketLimit_ =
-      selectiveGapRepair_ && !rnrBackoffIdx.has_value() ? 1 : UINT32_MAX;
+  reTxQ_.rewind(
+      /*index=*/0,
+      /*packetLimit=*/selectiveGapRepair_ && !rnrBackoffIdx.has_value()
+          ? 1
+          : UINT32_MAX);
   if (acksAreCumulative()) {
     // Progress restarts the timeout retry budget, as an ACK does. So does an
     // RNR NACK: the responder is alive but not ready, which, as in InfiniBand,
@@ -295,27 +279,8 @@ void GoBackNRecovery::scheduleNackResend(
 
 GoBackNRecovery::RetransmitBatch GoBackNRecovery::getRetransmitBatch(
     const uint64_t quota) {
-  RetransmitBatch batch;
-  while (batch.totalBytes < quota && retransmitPacketLimit_ > 0) {
-    if (reTxQ_.size() < reTxPtr_) {
-      throw std::runtime_error("Retransmit pointer exceeds queue size");
-    }
-    if (reTxQ_.empty() || reTxPtr_ == reTxQ_.size()) {
-      break;
-    }
-    auto info = reTxQ_[reTxPtr_];
-    if (!batch.packets.empty() && batch.totalBytes + info.packetSize > quota) {
-      break;
-    }
-    info.isRetransmit = true;
-    reTxPtr_++;
-    --retransmitPacketLimit_;
-    batch.totalBytes += info.packetSize;
-    info.callbackOnSend = false;
-    batch.packets.emplace_back(info);
-  }
+  RetransmitBatch batch = reTxQ_.takeBatch(quota);
   if (!batch.packets.empty()) {
-    batch.packets.back().callbackOnSend = true;
     if (!retransmitTrigger_.has_value()) {
       throw std::runtime_error("Retransmit batch has no trigger");
     }
@@ -340,8 +305,7 @@ GoBackNRecovery::RetransmitBatch GoBackNRecovery::getRetransmitBatch(
 }
 
 bool GoBackNRecovery::hasRetransmitPending() const noexcept {
-  return !reTxQ_.empty() && reTxPtr_ != reTxQ_.size() &&
-      retransmitPacketLimit_ > 0;
+  return reTxQ_.hasPending();
 }
 
 void GoBackNRecovery::resetRetransmitTimeout() {
@@ -354,11 +318,7 @@ void GoBackNRecovery::resetRetransmitTimeout() {
     return;
   }
   retransmitEvent_.cancel();
-  const bool ackPending =
-      std::any_of(reTxQ_.begin(), reTxQ_.end(), [](const RoceSendInfo& info) {
-        return info.asksForAck();
-      });
-  if (ackPending) {
+  if (reTxQ_.anyAsksForAck()) {
     retransmitEvent_ = simCtx_->schedule(
         retransmitTimeout_, &GoBackNRecovery::onRetransmitTimeout, this);
   }
@@ -375,24 +335,19 @@ void GoBackNRecovery::onRetransmitTimeout() {
     failRecovery();
     return;
   }
-  auto tailIndex = reTxQ_.size();
-  while (tailIndex > 0) {
-    --tailIndex;
-    if (reTxQ_[tailIndex].asksForAck()) {
-      ++retransmitTimeoutAttempts_;
-      reTxPtr_ = tailIndex;
-      retransmitTrigger_ = RetransmitTrigger::TIMER;
-      retransmitPacketLimit_ = 1;
-      // Schedule the next timeout before waking the socket. The wakeup may
-      // send a new packet that asks for an ACK, and onPacketScheduled() then
-      // starts a timer unless one is pending. The handle of this running
-      // timeout already reads as inactive, so if the wakeup came first, the
-      // packet would reset the timeout count and start a second timer.
-      retransmitEvent_ = simCtx_->schedule(
-          retransmitTimeout_, &GoBackNRecovery::onRetransmitTimeout, this);
-      socket_->wakeupForSend();
-      return;
-    }
+  if (const auto tailIndex = reTxQ_.findNewestAskingForAck()) {
+    ++retransmitTimeoutAttempts_;
+    reTxQ_.rewind(*tailIndex, /*packetLimit=*/1);
+    retransmitTrigger_ = RetransmitTrigger::TIMER;
+    // Schedule the next timeout before waking the socket. The wakeup may
+    // send a new packet that asks for an ACK, and onPacketScheduled() then
+    // starts a timer unless one is pending. The handle of this running
+    // timeout already reads as inactive, so if the wakeup came first, the
+    // packet would reset the timeout count and start a second timer.
+    retransmitEvent_ = simCtx_->schedule(
+        retransmitTimeout_, &GoBackNRecovery::onRetransmitTimeout, this);
+    socket_->wakeupForSend();
+    return;
   }
   // No entry that asks for an ACK left: resetRetransmitTimeout() only arms this
   // timer while one exists, so reaching here means the queue drained between
