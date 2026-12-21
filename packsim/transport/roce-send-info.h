@@ -47,7 +47,8 @@ struct RoceSendInfo {
   bool creditAckReq{false};
   // Asks for an ACK: its PSN is a multiple of NicConfig.ackCoalescingFactor.
   bool coalescedAckReq{false};
-  // A coalesced ACK: it acknowledges every PSN below `psn`, completing nothing.
+  // A coalesced ACK: it acknowledges every PSN below `psn`; only adaptive
+  // retransmission completes messages on it.
   bool isCoalescedAck{false};
   // In an ACK or coalesced ACK, the connection of the socket that sent the data
   // it acknowledges (Socket::getConnection); a deferred ACK takes the one of

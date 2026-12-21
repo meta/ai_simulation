@@ -107,6 +107,19 @@ TEST_F(AdpRetxTest, AckReturnsTheCumulativeCompletionWatermark) {
   EXPECT_EQ(result.nextIncompleteSeqNum, 12u);
 }
 
+TEST_F(AdpRetxTest, AckReportsEveryPsnBelowTheNextAsAcknowledged) {
+  EXPECT_EQ(recovery_.onAck(/*psn=*/1).ackedBelowPsn, 2u);
+}
+
+TEST_F(AdpRetxTest, CoalescedAckCoversEveryPsnBelowItsOwn) {
+  ASSERT_TRUE(recovery_.supportsAckCoalescing());
+
+  const AckResult result = recovery_.onCoalescedAck(/*nextPsn=*/3);
+
+  EXPECT_EQ(result.nextIncompleteSeqNum, 11u);
+  EXPECT_EQ(result.ackedBelowPsn, 3u);
+}
+
 TEST_F(AdpRetxTest, RepeatedAckKeepsTheWatermark) {
   recovery_.onAck(/*psn=*/2);
 

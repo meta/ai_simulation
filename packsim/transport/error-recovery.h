@@ -61,8 +61,8 @@ class ErrorRecoverySocket {
   ErrorRecoverySocket() = default;
 };
 
-// Result returned by ErrorRecovery::onAck() instructing the socket how to
-// complete sent messages.
+// Result returned by ErrorRecovery::onAck() and onCoalescedAck() instructing
+// the socket how to complete sent messages and how far its window may move.
 struct AckResult {
   // The next sequence number that is NOT yet complete. The socket completes
   // every sent message whose sequenceNumber < this value.
@@ -76,6 +76,11 @@ struct AckResult {
   // precedence over nextIncompleteSeqNum; a stale result's watermark is
   // ignored.
   bool isStale{false};
+
+  // For a strategy whose ACKs are cumulative: every PSN below this one is
+  // acknowledged, so the socket's per-QP window advances to it, stale or not.
+  // std::nullopt (default) leaves the window to completions.
+  std::optional<uint32_t> ackedBelowPsn;
 };
 
 // Result of a PSN check on the receive path. DROP is first so a
@@ -154,13 +159,33 @@ class ErrorRecovery {
   virtual PsnAction
   checkPsn(uint32_t& expectedPsn, uint32_t receivedPsn, bool oooSupport) = 0;
 
-  // Override the PSN written into outgoing ACK packets. Default: no change.
+  // Override the PSN written into outgoing ACK packets; a coalesced ACK keeps
+  // its own. Default: no change.
   // Strategies that use cumulative ACKs override this to return
   // `expectedPsn - 1` regardless of which packet triggered the ACK.
   virtual uint32_t adjustAckPsn(
       uint32_t requestedAckPsn,
       [[maybe_unused]] uint32_t expectedPsn) const noexcept {
     return requestedAckPsn;
+  }
+
+  /**
+   * Process a coalesced ACK (RoceSendInfo::isCoalescedAck), which acknowledges
+   * every PSN below `nextPsn` and names no message. The default completes
+   * nothing, as a strategy without ACK coalescing never gets one.
+   *
+   * @param nextPsn  The PSN after the highest one the receiver holds in order.
+   *
+   * @return         How the socket completes sent messages.
+   */
+  virtual AckResult onCoalescedAck(uint32_t /* nextPsn */) {
+    return AckResult{.isStale = true};
+  }
+
+  // Whether the strategy runs with ACK coalescing at its receiver
+  // (NicConfig.ackCoalescingFactor). Default: no.
+  virtual bool supportsAckCoalescing() const noexcept {
+    return false;
   }
 
   // True if the strategy needs byte-count message completion (vs. relying
@@ -183,7 +208,7 @@ class ErrorRecovery {
    * can now be completed (and whether the ACK should be ignored). The
    * strategy is responsible for its own state updates
    * (e.g. popping its retransmit queue); the socket consults the result
-   * only for sentMsgs_ completion.
+   * for sentMsgs_ completion and, through ackedBelowPsn, for its window.
    *
    * @param psn   The packet sequence number from the ACK.
    *

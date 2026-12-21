@@ -15,6 +15,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -62,6 +63,12 @@
 namespace packsim {
 
 namespace {
+
+// What a sender's NicConfig.ackCoalescingFactor needs of the receiver.
+constexpr std::string_view kReceiverCoalescingNeeds =
+    "A sender's NicConfig.ackCoalescingFactor needs the receiver's "
+    "creditFlowControl off and no loss recovery other than adaptive "
+    "retransmission";
 
 // The two headers cannot see each other, so the floor each side applies to a
 // granted share is checked here.
@@ -397,11 +404,13 @@ std::optional<uint32_t> resolveAckCoalescingFactor(
             factor));
   }
   if (roceCfg.creditFlowControl ||
-      roceCfg.errorRecovery != RoceTransportConfig::ErrorRecovery::NONE) {
+      (roceCfg.errorRecovery != RoceTransportConfig::ErrorRecovery::NONE &&
+       roceCfg.errorRecovery != RoceTransportConfig::ErrorRecovery::ADP_RETX)) {
     throw std::invalid_argument(
         fmt::format(
             "NicConfig.ackCoalescingFactor {} needs "
-            "RoceV2TransportConfig.creditFlowControl off and no loss recovery",
+            "RoceV2TransportConfig.creditFlowControl off and no loss recovery "
+            "other than adaptive retransmission",
             factor));
   }
   return static_cast<uint32_t>(factor);
@@ -815,7 +824,9 @@ void RoceSocketBase::createAndSendPkt(const SendInfo& info) {
     return;
   }
 
-  const uint32_t psn = info.isAck && errorRecovery_
+  // A coalesced ACK keeps its PSN, the next one expected, which the sender
+  // reads as every PSN below it.
+  const uint32_t psn = info.isAck && !info.isCoalescedAck && errorRecovery_
       ? errorRecovery_->adjustAckPsn(info.psn, expectedPsn_)
       : info.psn;
   // A resend of a WRITE's first packet scheduled before the WRITE's last ACK
@@ -908,10 +919,17 @@ void RoceSocketBase::onPacketRcvd(const PacketPtr& pktPtr) {
   }
 
   if (pkt->isCoalescedAck) {
-    // It completes no message (RoceSendInfo::isCoalescedAck).
+    // Only adaptive retransmission completes messages on it
+    // (RoceSendInfo::isCoalescedAck).
     countAckRcvd();
     if (maxUnackedPkts_ > 0) {
       ackedPsn_ = std::max(ackedPsn_, pkt->psn);
+    }
+    if (errorRecovery_ && !isQpFailed()) {
+      completeCumulatively(errorRecovery_->onCoalescedAck(pkt->psn));
+      cancelTimersIfComplete();
+    }
+    if (maxUnackedPkts_ > 0 || errorRecovery_) {
       transport()->socketReady(this);
     }
     return;
@@ -1143,8 +1161,8 @@ bool RoceSocketBase::isPsnOk(
         if (ackRequested) {
           // Re-ACKs the duplicate's own PSN. A strategy that wants the
           // cumulative watermark instead overrides ErrorRecovery::adjustAckPsn,
-          // which createAndSendPkt() applies to every outgoing ACK; Go-Back-N
-          // deliberately keeps per-packet PSNs.
+          // which createAndSendPkt() applies to every outgoing ACK but a
+          // coalesced one; Go-Back-N deliberately keeps per-packet PSNs.
           emitAckPacket(seqNum, psn, getRecvCredit(packetTakesRecv), sender);
         }
         return false;
@@ -1193,9 +1211,9 @@ void RoceSocketBase::trackCoalescedAckRequest(
   if (!pkt.coalescesAcks) {
     return;
   }
-  XCHECK(!errorRecovery_ && !creditFlowControl_)
-      << "A sender's NicConfig.ackCoalescingFactor needs the receiver's "
-         "creditFlowControl off and no loss recovery";
+  const bool canCoalesce = !creditFlowControl_ &&
+      (!errorRecovery_ || errorRecovery_->supportsAckCoalescing());
+  XCHECK(canCoalesce) << kReceiverCoalescingNeeds;
   if (pkt.psn == rxInOrderPsn_) {
     ++rxInOrderPsn_;
     while (rxEarlyPsns_.erase(rxInOrderPsn_) == 1) {
@@ -1538,6 +1556,13 @@ void RoceSocketBase::completeAckedMessages(
   }
 }
 
+void RoceSocketBase::completeCumulatively(const AckResult& result) {
+  if (!result.isStale && result.nextIncompleteSeqNum.has_value() &&
+      *result.nextIncompleteSeqNum > nextSendCqeSequenceNum_) {
+    completeAckedMessages(/*seqNum=*/0, result);
+  }
+}
+
 void RoceSocketBase::ackRcvd(
     const uint32_t seqNum,
     const uint32_t psn,
@@ -1552,12 +1577,15 @@ void RoceSocketBase::ackRcvd(
 
   const AckResult result =
       errorRecovery_ ? errorRecovery_->onAck(psn) : AckResult{};
-  const bool completionAlreadyApplied = result.nextIncompleteSeqNum.has_value()
-      ? *result.nextIncompleteSeqNum <= nextSendCqeSequenceNum_
-      : seqNum < nextSendCqeSequenceNum_ || completedSendMsgs_.contains(seqNum);
-  const bool mayComplete =
-      result.nextIncompleteSeqNum.has_value() || ackMayCompleteMessage(seqNum);
-  if (!result.isStale && !completionAlreadyApplied && mayComplete) {
+  // Before the completions, as in completeAckedMessages().
+  if (maxUnackedPkts_ > 0 && result.ackedBelowPsn.has_value()) {
+    ackedPsn_ = std::max(ackedPsn_, *result.ackedBelowPsn);
+  }
+  if (result.nextIncompleteSeqNum.has_value()) {
+    completeCumulatively(result);
+  } else if (
+      !result.isStale && seqNum >= nextSendCqeSequenceNum_ &&
+      !completedSendMsgs_.contains(seqNum) && ackMayCompleteMessage(seqNum)) {
     completeAckedMessages(seqNum, result);
   }
   countAckRcvd();

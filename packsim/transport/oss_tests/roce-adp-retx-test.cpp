@@ -5,12 +5,17 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <set>
+#include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "packsim/if/gen-cpp2/nic_config_types.h"
 #include "packsim/kernel/duration.h"
 #include "packsim/kernel/time.h"
 #include "packsim/packet/pfc.h"
@@ -19,6 +24,7 @@
 #include "packsim/transport/adp-retx-timeout-schedule.h"
 #include "packsim/transport/oss_tests/roce-transport-sim-fixture.h"
 #include "packsim/transport/roce-base.h"
+#include "packsim/transport/roce-constants.h"
 #include "packsim/transport/transport.h"
 
 using ::testing::AnyOf;
@@ -31,6 +37,7 @@ class RoceAdpRetxTest : public RoceTransportSimTest {
  protected:
   void SetUp() override {
     RoceTransportSimTest::SetUp();
+    dstNicCfg_ = nicCfg_;
     roceCfg_.errorRecovery = RoceTransportConfig::ErrorRecovery::ADP_RETX;
     roceCfg_.adpRetxProfile = AdpRetxTimeoutProfile{
         .timeBase = Duration::fromUs(4),
@@ -45,43 +52,63 @@ class RoceAdpRetxTest : public RoceTransportSimTest {
   }
 
   /**
-   * Send one SEND of @p sizeBytes and run the loopback, dropping the first
-   * copy of each data packet whose PSN is in droppedPsns_.
+   * Send a SEND of each of @p sizesBytes, in order, and run the loopback. The
+   * wire drops the first copy of each data packet whose PSN is in
+   * droppedPsns_ and of each ACK in droppedAcks_.
    *
-   * @param sizeBytes  The SEND's size in bytes.
+   * @param sizesBytes  Each SEND's size in bytes.
    *
-   * @return           When the sender saw the SEND acknowledged, in ns; 0 if
-   *                   it never was.
+   * @return            When the sender saw each SEND acknowledged, in ns; 0
+   *                    for one it never saw acknowledged.
    */
-  uint64_t send(const uint32_t sizeBytes) {
+  std::vector<uint64_t> send(const std::vector<uint32_t>& sizesBytes) {
+    // The receiver sends no data, so it needs no window.
+    RoceTransportConfig dstRoceCfg = roceCfg_;
+    dstRoceCfg.maxUnackedPktsPerQp = 0;
     RoceTransportBase src(&simCtx_, srcId_, &nicCfg_, roceCfg_);
-    RoceTransportBase dst(&simCtx_, dstId_, &nicCfg_, roceCfg_);
-    std::set<uint32_t> sentPsns;
+    RoceTransportBase dst(&simCtx_, dstId_, &dstNicCfg_, dstRoceCfg);
+    std::set<uint32_t> droppedOnce;
     src.setSendPacketFn([&, this](const PacketPtr& pkt) {
       const uint32_t psn = pkt.as<RocePacket>()->psn;
-      if (droppedPsns_.contains(psn) && sentPsns.insert(psn).second) {
+      if (droppedPsns_.contains(psn) && droppedOnce.insert(psn).second) {
         src.onPacketSent(pkt, nullptr);
         return true;
       }
       return deliver(src, dst, pkt);
     });
-    dst.setSendPacketFn(wire(dst, src));
+    std::set<std::pair<uint32_t, bool>> ackDroppedOnce;
+    dst.setSendPacketFn([&, this](const PacketPtr& pkt) {
+      const RocePacket& roce = *pkt.as<RocePacket>();
+      const std::pair<uint32_t, bool> ack{roce.psn, roce.isCoalescedAck};
+      if (droppedAcks_.contains(ack) && ackDroppedOnce.insert(ack).second) {
+        dst.onPacketSent(pkt, nullptr);
+        return true;
+      }
+      return deliver(dst, src, pkt);
+    });
     src.setOnPfcStateChangedCallback([](uint8_t, PfcState) {});
     dst.setOnPfcStateChangedCallback([](uint8_t, PfcState) {});
-    uint64_t ackedNs = 0;
-    src.setOnMessageAckedCallback(
-        [&, this](Message*) { ackedNs = simCtx_.nowNs(); });
+    std::vector<Message> sends(sizesBytes.size());
+    for (size_t i = 0; i < sends.size(); ++i) {
+      sends[i].sizeBytes = sizesBytes[i];
+      sends[i].srcIdx = srcId_;
+      sends[i].dstIdx = dstId_;
+    }
+    std::vector<Message> recvs = sends;
+    std::vector<uint64_t> ackedNs(sends.size(), 0);
+    src.setOnMessageAckedCallback([&, this](Message* msg) {
+      ackedNs[static_cast<size_t>(msg - sends.data())] = simCtx_.nowNs();
+    });
     dst.setOnMessageReceivedCallback([](Message*) {});
-    Message sendMsg;
-    sendMsg.sizeBytes = sizeBytes;
-    sendMsg.srcIdx = srcId_;
-    sendMsg.dstIdx = dstId_;
-    Message recvMsg = sendMsg;
     Socket* const srcSocket = src.connect(dstId_, 1234, 0, 0);
     Socket* const dstSocket = dst.connect(srcId_, 2345, 0, 0);
     simCtx_.scheduleNow([&] {
-      dstSocket->recv(&recvMsg);
-      srcSocket->send(&sendMsg);
+      for (Message& recv : recvs) {
+        dstSocket->recv(&recv);
+      }
+      for (Message& sendMsg : sends) {
+        srcSocket->send(&sendMsg);
+      }
     });
     scheduler_.run(Time::fromMs(1));
     retxPkts_ = *src.getNicStatsSummaryResults()
@@ -92,29 +119,42 @@ class RoceAdpRetxTest : public RoceTransportSimTest {
     return ackedNs;
   }
 
+  // Coalesce ACKs every `factor` packets under a window of `window` packets.
+  void coalesceAcks(const int32_t factor, const uint32_t window) {
+    nicCfg_.ackCoalescingFactor() = factor;
+    roceCfg_.maxUnackedPktsPerQp = window;
+  }
+
+  // The receiver's NIC config: no coalescing of its own.
+  packsim::thrift::NicConfig dstNicCfg_;
   RoceTransportConfig roceCfg_;
   // Data packets whose first copy the wire drops, by PSN.
   std::set<uint32_t> droppedPsns_;
+  // ACKs whose first copy the wire drops: the PSN and whether coalesced.
+  std::set<std::pair<uint32_t, bool>> droppedAcks_;
   // Packets the sender retransmitted.
   uint64_t retxPkts_{0};
 };
 
-TEST_F(RoceAdpRetxTest, ALosslessSendCompletesWithoutRetransmission) {
-  const uint64_t ackedNs = send(/*sizeBytes=*/16384);
+// A SEND of 4 packets of kMaxRdmaPayload bytes each.
+constexpr auto kFourPacketsBytes = static_cast<uint32_t>(4 * kMaxRdmaPayload);
 
-  EXPECT_GT(ackedNs, 0u);
-  EXPECT_LT(ackedNs, 32'000u);
+TEST_F(RoceAdpRetxTest, ALosslessSendCompletesWithoutRetransmission) {
+  const std::vector<uint64_t> ackedNs = send({kFourPacketsBytes});
+
+  EXPECT_GT(ackedNs[0], 0u);
+  EXPECT_LT(ackedNs[0], 32'000u);
   EXPECT_EQ(retxPkts_, 0u);
 }
 
 TEST_F(RoceAdpRetxTest, ALostPacketIsResentAfterTheFirstTimeout) {
   droppedPsns_ = {2};
 
-  const uint64_t ackedNs = send(/*sizeBytes=*/16384);
+  const std::vector<uint64_t> ackedNs = send({kFourPacketsBytes});
 
   // Nothing is acknowledged until the timeout resends the whole message.
-  EXPECT_GT(ackedNs, 32'000u);
-  EXPECT_LT(ackedNs, 33'000u);
+  EXPECT_GT(ackedNs[0], 32'000u);
+  EXPECT_LT(ackedNs[0], 33'000u);
   EXPECT_EQ(retxPkts_, 4u);
 }
 
@@ -124,9 +164,62 @@ TEST_F(RoceAdpRetxTest, TheFirstTimeoutComesFromTheInitialWindow) {
   roceCfg_.adpRetxProfile.initRangeSize = 3;
   droppedPsns_ = {2};
 
-  const uint64_t ackedNs = send(/*sizeBytes=*/16384);
+  const uint64_t ackedNs = send({kFourPacketsBytes})[0];
 
   EXPECT_THAT(ackedNs / 1'000, AnyOf(32u, 64u, 128u)) << ackedNs;
+}
+
+TEST_F(RoceAdpRetxTest, CoalescedAcksCarryAWindowedSend) {
+  coalesceAcks(/*factor=*/4, /*window=*/8);
+
+  const std::vector<uint64_t> ackedNs = send({8 * kFourPacketsBytes});
+
+  EXPECT_GT(ackedNs[0], 0u);
+  EXPECT_LT(ackedNs[0], 32'000u);
+  EXPECT_EQ(retxPkts_, 0u);
+}
+
+// PSNs 1-8 fill the window and PSN 8 asks for the coalesced ACK that reads 9,
+// every PSN below 9. Read as one less, it would leave PSN 16, the last, behind
+// a full window with no ACK to come until a timeout.
+TEST_F(RoceAdpRetxTest, ACoalescedAckOpensTheWholeWindow) {
+  coalesceAcks(/*factor=*/8, /*window=*/8);
+
+  const std::vector<uint64_t> ackedNs = send({4 * kFourPacketsBytes});
+
+  EXPECT_GT(ackedNs[0], 0u);
+  EXPECT_LT(ackedNs[0], 32'000u);
+}
+
+// With the window as large as the factor, PSNs 1-8 fill it and only the
+// coalesced ACK of PSN 8 can open it. When that ACK is lost, the timeout
+// resends PSNs 1-8; the receiver answers the duplicate request of PSN 8 with a
+// plain ACK, which opens the window too.
+TEST_F(RoceAdpRetxTest, APlainAckOpensTheWindowAfterALostCoalescedAck) {
+  coalesceAcks(/*factor=*/8, /*window=*/8);
+  droppedAcks_ = {{9, /*isCoalescedAck=*/true}};
+
+  const std::vector<uint64_t> ackedNs = send({8 * kFourPacketsBytes});
+
+  EXPECT_GT(ackedNs[0], 32'000u);
+  EXPECT_GT(retxPkts_, 0u);
+}
+
+// The coalesced ACK of PSN 4 reads 5: it covers PSNs 1-4, which completes the
+// first SEND (PSNs 1-3) whose own ACK is lost, and not the second (PSNs 4-5),
+// whose last packet is lost until the timeout resends it.
+TEST_F(RoceAdpRetxTest, ACoalescedAckCompletesEveryMessageBelowItsPsn) {
+  coalesceAcks(/*factor=*/4, /*window=*/0);
+  droppedPsns_ = {5};
+  droppedAcks_ = {{3, /*isCoalescedAck=*/false}};
+
+  const std::vector<uint64_t> ackedNs = send(
+      {static_cast<uint32_t>(3 * kMaxRdmaPayload),
+       static_cast<uint32_t>(2 * kMaxRdmaPayload)});
+
+  EXPECT_GT(ackedNs[0], 0u);
+  EXPECT_LT(ackedNs[0], 32'000u);
+  EXPECT_GT(ackedNs[1], 32'000u);
 }
 
 } // namespace packsim

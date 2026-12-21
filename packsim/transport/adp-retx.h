@@ -73,6 +73,16 @@ class AdpRetx final : public ErrorRecovery {
 
   void onPacketScheduled(const RoceSendInfo& info) override;
   AckResult onAck(uint32_t psn) override;
+
+  // The same as onAck() of every PSN below `nextPsn`.
+  AckResult onCoalescedAck(const uint32_t nextPsn) override {
+    return onAck(nextPsn - 1);
+  }
+
+  bool supportsAckCoalescing() const noexcept override {
+    return true;
+  }
+
   // The peer never sends a NACK.
   void onNack(uint32_t, std::optional<uint8_t>) override {}
 

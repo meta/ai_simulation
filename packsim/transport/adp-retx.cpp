@@ -79,10 +79,10 @@ AckResult AdpRetx::onAck(const uint32_t psn) {
   if (isProgress && !reTxQ_.empty()) {
     restartDeadline();
   }
-  if (!completionWatermark_.has_value()) {
-    return AckResult{.isStale = true};
-  }
-  return AckResult{.nextIncompleteSeqNum = completionWatermark_};
+  return AckResult{
+      .nextIncompleteSeqNum = completionWatermark_,
+      .isStale = !completionWatermark_.has_value(),
+      .ackedBelowPsn = lastAckedPsn_ + 1};
 }
 
 RetransmitBatch AdpRetx::getRetransmitBatch(const uint64_t quota) {

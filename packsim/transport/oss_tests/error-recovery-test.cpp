@@ -111,6 +111,14 @@ class GoBackNRecoveryTest : public testing::Test {
   TestErrorRecoverySocket socket_;
 };
 
+TEST_F(GoBackNRecoveryTest, RunsWithoutAckCoalescing) {
+  GoBackNRecovery recovery(
+      /*rnrTimeIdx=*/0, socket_, simCtx_, selectiveGapRepairOptions());
+
+  EXPECT_FALSE(recovery.supportsAckCoalescing());
+  EXPECT_TRUE(recovery.onCoalescedAck(/*nextPsn=*/5).isStale);
+}
+
 TEST_F(GoBackNRecoveryTest, OooSupportBuffersAndReportsPsnGap) {
   GoBackNRecovery recovery(
       /*rnrTimeIdx=*/0, socket_, simCtx_, selectiveGapRepairOptions());

@@ -258,8 +258,10 @@ struct NicConfig {
   170: NicSize nicSize = NicSize.FULL;
   // RoCEv2: a data packet whose PSN is a multiple of this also asks for an
   // ACK, sent once every packet up to it has arrived, as one cumulative ACK
-  // that completes no message. At least 1, e.g. 4; 2147483647, the default,
-  // turns it off. Rejected with creditFlowControl or Go-Back-N at either end.
+  // that completes no message, except under adaptive retransmission, which
+  // completes every message below it. At least 1, e.g. 4; 2147483647, the
+  // default, turns it off. Rejected with creditFlowControl or Go-Back-N at
+  // either end.
   9: i32 ackCoalescingFactor = 2147483647;
   // select between various queue schedulers
   10: switch_config.SchedulingAlgorithmType queueScheduleCfg;

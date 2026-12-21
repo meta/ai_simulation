@@ -345,7 +345,8 @@ struct RoceV2TransportConfig {
   // Most data packets a queue pair keeps unacknowledged. Once this many have
   // left since the last PSN an ACK covers, the queue pair sends no new data
   // until a coalesced ACK (NicConfig.ackCoalescingFactor) or the ACK of its
-  // last message sent whole arrives. 0, the default, sets no limit. A limit
+  // last message sent whole arrives, or, under adaptive retransmission, any
+  // ACK that covers new PSNs. 0, the default, sets no limit. A limit
   // needs NicConfig.ackCoalescingFactor set and no larger, e.g. 64 with 4, so
   // that every window holds a packet that asks for an ACK. With
   // NicConfig.outofOrderPktSupport, an ACK can arrive before earlier packets

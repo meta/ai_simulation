@@ -562,6 +562,9 @@ class RoceSocketBase : public Socket,
 
   Message* removeSentMessage(uint32_t seqNum);
   void completeAckedMessages(uint32_t seqNum, const AckResult& result);
+  // Complete the messages below a cumulative result's watermark, unless the
+  // result is stale or an earlier ACK completed them.
+  void completeCumulatively(const AckResult& result);
   // Count a received ACK or coalesced ACK.
   void countAckRcvd();
   // Count, and drop, an ACK or coalesced ACK that names another connection.
