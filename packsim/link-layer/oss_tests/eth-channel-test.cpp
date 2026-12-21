@@ -19,7 +19,6 @@
 #include <gtest/gtest.h>
 
 #include "packsim/kernel/oss_tests/PinPdesThreads.h"
-#include "packsim/kernel/pdes/RunningContext.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
@@ -249,7 +248,10 @@ TEST_F(EthChannelTest, SendPacketDeliversToExplicitDestination) {
 
 /**
  * A receiving port on a context of its own, which the engine may run on another
- * worker, recording the context each of its receives runs on.
+ * worker, recording that context's clock at each of its receives. During a
+ * frame, only a context's own events move its clock, and this context runs
+ * nothing but the receive, so its clock reads the receive time only if it runs
+ * the receive.
  */
 class EthChannelTwoContextsTest : public EthChannelTest {
  protected:
@@ -257,7 +259,7 @@ class EthChannelTwoContextsTest : public EthChannelTest {
     EthChannelTest::SetUp();
     farObserver_.setOnPacketRcvdCallback(
         [this](EthernetPort&, const PacketPtr&) {
-          receiveContexts_.emplace_back(pdes::RunningContext::get());
+          farClockAtReceives_.emplace_back(farCtx_.now());
         });
     farObserver_.setOnPacketSentCallback(
         [](EthernetPort&, const PacketPtr&) {});
@@ -265,18 +267,21 @@ class EthChannelTwoContextsTest : public EthChannelTest {
     farPort_->setObserver(&farObserver_);
   }
 
-  // Send one frame from port1_ over `channel` and run the engine.
+  // Send one frame from port1_ over `channel`, received kReceiveDelayNs
+  // later, and run the engine.
   void sendFromPort1(EthernetChannel& channel) {
     const auto pkt = createPacket<PacketType::UDP>(kPayloadBytes);
     simCtx_.scheduleNow([this, &channel, pkt]() {
       channel.scheduleRemoteReceive(
-          {.pkt = pkt}, port1_.get(), Time::fromNs(500));
+          {.pkt = pkt}, port1_.get(), Time::fromNs(kReceiveDelayNs));
     });
     scheduler_.run();
   }
 
+  static constexpr uint64_t kReceiveDelayNs = 500;
+
   SimContext farCtx_{&scheduler_, /*seed=*/1};
-  std::vector<const pdes::SimulationContext*> receiveContexts_;
+  std::vector<Time> farClockAtReceives_;
   LambdaPortObserver farObserver_;
   std::unique_ptr<EthernetPort> farPort_;
 };
@@ -291,8 +296,8 @@ TEST_F(
 
   sendFromPort1(channel);
 
-  const std::vector<const pdes::SimulationContext*> expected{&farCtx_};
-  EXPECT_EQ(receiveContexts_, expected);
+  const std::vector<Time> expected{Time::fromNs(kReceiveDelayNs)};
+  EXPECT_EQ(farClockAtReceives_, expected);
 }
 
 TEST_F(EthChannelTwoContextsTest, ReceiveRunsOnTheContextOfAPeerAttachedFirst) {
@@ -303,8 +308,8 @@ TEST_F(EthChannelTwoContextsTest, ReceiveRunsOnTheContextOfAPeerAttachedFirst) {
 
   sendFromPort1(channel);
 
-  const std::vector<const pdes::SimulationContext*> expected{&farCtx_};
-  EXPECT_EQ(receiveContexts_, expected);
+  const std::vector<Time> expected{Time::fromNs(kReceiveDelayNs)};
+  EXPECT_EQ(farClockAtReceives_, expected);
 }
 
 TEST_F(EthChannelTest, AttachWithFlapDelayBringsChannelDownAfterDelay) {

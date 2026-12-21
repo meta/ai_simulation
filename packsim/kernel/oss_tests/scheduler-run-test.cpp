@@ -40,6 +40,11 @@ class SchedulerRunTest : public ::testing::Test {
     });
   }
 
+  // Where the last run stopped.
+  Time stopTime() const {
+    return Time(sched_.getLastEventTimeFs());
+  }
+
   // Scheduler under test.
   Scheduler sched_;
   // Context the recorded events run on.
@@ -60,12 +65,12 @@ TEST_F(SchedulerRunTest, ScheduleAfterUsesTheStopTimeForANewContext) {
   sched_.run();
 
   EXPECT_TRUE(ran);
-  EXPECT_EQ(sched_.timeNow(), Time(13));
+  EXPECT_EQ(stopTime(), Time(13));
 }
 
 TEST_F(SchedulerRunTest, EventsDueAtAFrameBoundaryRunInSourceOrder) {
   // ctx_ was created first, so its event sorts before the receiver's own
-  // event, and both sort before the one scheduled between runs.
+  // events, which run in the order they were scheduled.
   Scheduler::SimulationContext receiver;
   sched_.registerContext(&receiver);
   std::vector<std::string> order;
@@ -80,8 +85,8 @@ TEST_F(SchedulerRunTest, EventsDueAtAFrameBoundaryRunInSourceOrder) {
 
   sched_.run();
 
-  EXPECT_THAT(order, ::testing::ElementsAre("remote", "local", "between runs"));
-  EXPECT_EQ(sched_.timeNow(), Time(10));
+  EXPECT_THAT(order, ::testing::ElementsAre("remote", "between runs", "local"));
+  EXPECT_EQ(stopTime(), Time(10));
 }
 
 TEST_F(SchedulerRunTest, ScheduleAfterRejectsWrappedLocalTime) {
@@ -146,7 +151,7 @@ TEST_F(SchedulerRunTest, RunUntilStopsAtAnAbsoluteTime) {
   sched_.runUntil(Time(15));
 
   EXPECT_EQ(executedDelaysFs_, (std::vector<uint64_t>{5, 12}));
-  EXPECT_EQ(sched_.timeNow(), Time(15));
+  EXPECT_EQ(stopTime(), Time(15));
 }
 
 TEST_F(SchedulerRunTest, RunUntilLeavesTheEventAtTheEndPending) {
@@ -155,21 +160,21 @@ TEST_F(SchedulerRunTest, RunUntilLeavesTheEventAtTheEndPending) {
 
   sched_.runUntil(Time(10));
   EXPECT_EQ(executedDelaysFs_, (std::vector<uint64_t>{5}));
-  EXPECT_EQ(sched_.timeNow(), Time(10));
+  EXPECT_EQ(stopTime(), Time(10));
 
   sched_.runUntil(Time(11));
   EXPECT_EQ(executedDelaysFs_, (std::vector<uint64_t>{5, 10}));
-  EXPECT_EQ(sched_.timeNow(), Time(11));
+  EXPECT_EQ(stopTime(), Time(11));
 }
 
 TEST_F(SchedulerRunTest, RunUntilNowRunsNothing) {
   // A hand-rolled run(end - now) is run(Time(0)) here, which runs the event.
   recordAfter(5);
 
-  sched_.runUntil(sched_.timeNow());
+  sched_.runUntil(stopTime());
 
   EXPECT_TRUE(executedDelaysFs_.empty());
-  EXPECT_EQ(sched_.timeNow(), Time(0));
+  EXPECT_EQ(stopTime(), Time(0));
 }
 
 TEST_F(SchedulerRunTest, RunUntilPastTimeThrows) {
@@ -179,17 +184,19 @@ TEST_F(SchedulerRunTest, RunUntilPastTimeThrows) {
       [this] { sched_.runUntil(Time(5)); },
       ThrowsMessage<std::invalid_argument>(
           HasSubstr("before the current time")));
-  EXPECT_EQ(sched_.timeNow(), Time(10));
+  EXPECT_EQ(stopTime(), Time(10));
 }
 
 TEST_F(SchedulerRunTest, RunUntilFromAnEventHasNoEffect) {
-  // Without the running check, runUntil() would read timeNow(), which throws
-  // during a run.
+  // Without the running check, runUntil() in the event at 25 fs would read the
+  // engine's time, 5 fs, the latest event time of the earlier frames, and the
+  // past end would throw out of run().
+  recordAfter(5);
   sched_.scheduleAfter(
-      &ctx_, Duration(5), [this]() { sched_.runUntil(Time(0)); });
+      &ctx_, Duration(25), [this]() { sched_.runUntil(Time(1)); });
 
   EXPECT_NO_THROW(sched_.run());
-  EXPECT_EQ(sched_.timeNow(), Time(5));
+  EXPECT_EQ(stopTime(), Time(25));
 }
 
 } // namespace packsim

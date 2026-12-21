@@ -37,7 +37,6 @@
 #include <gflags/gflags.h>
 
 #include "packsim/kernel/pdes/EventPool.h"
-#include "packsim/kernel/pdes/RunningContext.h"
 #include "packsim/kernel/stack-trace.h"
 
 DEFINE_double(
@@ -70,14 +69,6 @@ DEFINE_bool(
 namespace packsim::pdes {
 
 namespace {
-// The engine and pool worker the calling thread belongs to. A pool thread sets
-// it once, when it starts; on every other thread it stays empty.
-struct CurrentWorker {
-  const PdesEngine* engine{nullptr};
-  detail::WorkerThread* worker{nullptr};
-};
-thread_local CurrentWorker tlsCurrentWorker;
-
 // Source of PdesEngine::engineId_; 0 is reserved for "no engine".
 std::atomic_uint64_t nextEngineId{1};
 
@@ -343,50 +334,37 @@ bool PdesEngine::stop() {
   return false;
 }
 
-uint64_t PdesEngine::nowFs(SimulationContext* context) const {
-  return context->currentTimeFs;
-}
-
-uint64_t PdesEngine::nowFs() const {
-  if (UNLIKELY(isRunning_)) {
-    throw std::logic_error(
-        "PdesEngine::nowFs() was called during a run; read the time from a "
-        "context instead");
-  }
-  return lastEventTimeFs_;
-}
-
 uint64_t PdesEngine::getLookaheadTimeFs() const {
   return lookaheadTimeFs_;
 }
 
-void PdesEngine::throwNotTheRunningContext(
-    const SimulationContext* const source,
-    const SimulationContext& context) {
+void PdesEngine::throwNotAWorker() {
+  throw std::runtime_error(
+      "This thread is not part of the PDES thread pool. During a run, only "
+      "an event on this engine may schedule events.");
+}
+
+void PdesEngine::throwNotTheRunningContext(const SimulationContext& context) {
   throw std::invalid_argument(
       fmt::format(
-          "Context {} scheduled an event on context {} with a local "
-          "scheduling call (scheduleAfter, schedule or scheduleNow), which "
-          "during a run schedules only on the running context; use "
-          "scheduleRemote to schedule on another context",
-          source != nullptr ? source->nameWithPtr() : std::string("(none)"),
+          "A local scheduling call (scheduleAfter, schedule or scheduleNow) "
+          "named context {}, which the calling worker is not running; during a "
+          "run it schedules only on the running context, so use scheduleRemote "
+          "to schedule on another context",
           context.nameWithPtr()));
 }
 
-void PdesEngine::throwNotTheSender(
-    const SimulationContext* const source,
-    const SimulationContext* const sender) {
-  if (sender == nullptr) {
-    throw std::invalid_argument(
-        "scheduleRemote needs a sender: the context whose event sends the "
-        "event, or between runs any context");
-  }
-  throw std::invalid_argument(
+void PdesEngine::throwDueBeforeTheFrameEnd(
+    const SimulationContext& context,
+    const uint64_t timeFs) const {
+  throw std::runtime_error(
       fmt::format(
-          "scheduleRemote named context {} as the sender while context {} was "
-          "running; during a run, the sender is the running context",
-          sender->nameWithPtr(),
-          source != nullptr ? source->nameWithPtr() : std::string("(none)")));
+          "Cannot schedule a remote event before the end of the current "
+          "frame: the event for context {} is due at {} fs, and the frame ends "
+          "at {} fs",
+          context.nameWithPtr(),
+          timeFs,
+          nextFrameTimeFs_));
 }
 
 void PdesEngine::setLookaheadTimeFs(const uint64_t lookaheadTimeFs) {
@@ -428,19 +406,16 @@ void PdesEngine::registerContext(SimulationContext* context) {
   XCHECK_EQ(context->engineId.load(std::memory_order_relaxed), 0u)
       << fmt::format("Context {} is already registered", context->name);
   const size_t threadId = nextContextId_++ % threadPool_.size();
+  // Workers run each frame from snapshots of these lists, taken between
+  // frames. A context that an event registers runs from the next frame on,
+  // after the end barrier has published the writes below.
   threadPool_.at(threadId)->contexts.wlock()->emplace_back(context);
-  context->threadIdx.store(threadId, std::memory_order_relaxed);
-  // Publish the assignment before another worker can schedule on this context.
-  context->engineId.store(engineId_, std::memory_order_release);
-}
-
-detail::WorkerThread* PdesEngine::getCurrentThread() const {
-  if (UNLIKELY(tlsCurrentWorker.engine != this)) {
-    throw std::runtime_error(
-        "This thread is not part of the PDES thread pool. During a run, only "
-        "an event on this engine may schedule events.");
-  }
-  return tlsCurrentWorker.worker;
+  context->assignedThreadIdx = threadId;
+  // A local event counts its delay from its context's clock. The engine sets
+  // every registered context's clock after each frame and when a run stops,
+  // so a context registered later starts from the engine's time too.
+  context->currentTimeFs.store(lastEventTimeFs_, std::memory_order_relaxed);
+  context->engineId.store(engineId_, std::memory_order_relaxed);
 }
 
 void PdesEngine::runFrame(uint64_t const durationFs) {
@@ -660,12 +635,13 @@ void PdesEngine::runContextFrame(
               contextToThreadNum(context),
               ownerThreadId));
     }
-    // Execute all events that fall within time range.
-    RunningContext::set(context);
+    context->runningThreadIdx_.store(
+        worker.threadId, std::memory_order_relaxed);
     if (UNLIKELY(eventQ.shouldCompact())) {
       eventQ.compact(
           [](RawEvent* cancelled) { EventPool::get().push(cancelled); });
     }
+    // Execute all events that fall within time range.
     for (;;) {
       // If no events, we end this frame.
       if (eventQ.empty() || (eventQ.frontTimeFs() >= nextFrameTimeFs_)) {
@@ -720,7 +696,10 @@ void PdesEngine::runContextFrame(
   } catch (...) {
     queueWorkerException(worker, event);
   }
-  RunningContext::set(nullptr);
+  // After queueWorkerException(), which destroys the callback of the event
+  // that threw: a destructor it runs may still cancel this context's events.
+  context->runningThreadIdx_.store(
+      SimulationContext::kNoThread, std::memory_order_relaxed);
 }
 
 void PdesEngine::runOwnContexts(detail::WorkerThread& worker) noexcept {
@@ -758,9 +737,10 @@ void PdesEngine::createThreadPool() {
   threadPool_.reserve(numThreads_);
   for (size_t i = 0; i < numThreads_; ++i) {
     auto worker = std::make_unique<detail::WorkerThread>();
+    worker->threadId = threadPool_.size();
     worker->threadPtr =
         std::make_unique<std::jthread>([workerPtr = worker.get(), this]() {
-          tlsCurrentWorker = {.engine = this, .worker = workerPtr};
+          CurrentWorker::set(engineId_, workerPtr->threadId);
           for (;;) {
             // Wait for the main thread to signal run.
             startSyncPointPtr_->arrive_and_wait();
@@ -797,7 +777,6 @@ void PdesEngine::createThreadPool() {
             fillQueuesForNextFrame(*workerPtr);
           }
         });
-    worker->threadId = threadPool_.size();
     threadPool_.emplace_back(std::move(worker));
   }
 }
@@ -847,7 +826,7 @@ void PdesEngine::rebalanceContexts() {
     auto [threadNs, threadIdx] = newThreadTimes.top();
     newThreadTimes.pop();
 
-    ctx->threadIdx.store(threadIdx, std::memory_order_relaxed);
+    ctx->assignedThreadIdx = threadIdx;
 
     // Move event queue into new thread
     auto newThread = threadPool_.at(threadIdx).get();

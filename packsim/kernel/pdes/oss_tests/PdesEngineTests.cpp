@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -39,7 +40,6 @@
 #include "packsim/kernel/pdes/EventPool.h"
 #include "packsim/kernel/pdes/PdesEngine.h"
 #include "packsim/kernel/pdes/RawEvent.h"
-#include "packsim/kernel/pdes/RunningContext.h"
 #include "packsim/kernel/pdes/SimulationContext.h"
 
 using ::testing::AllOf;
@@ -100,7 +100,7 @@ class RingNode : public SimulationContext {
 
   virtual void receiveMessage(size_t message) {
     if (message == id_) {
-      finishTimeFs_ = enginePtr_->nowFs(nodePtrs_.at(id_));
+      finishTimeFs_ = nodePtrs_.at(id_)->nowFs();
       return;
     }
     // Forward the message to the next node when you get it.
@@ -136,7 +136,7 @@ class RingNodeWithProcessingDelay : public RingNode {
 
   void receiveMessage(size_t message) override {
     if (message == id_) {
-      finishTimeFs_ = enginePtr_->nowFs(this);
+      finishTimeFs_ = nowFs();
       return;
     }
     // Forward the message to the next node when you get it.
@@ -206,7 +206,7 @@ std::vector<TokenLog> runTokenModel(
 
   std::function<void(size_t, uint64_t)> receive = [&](const size_t index,
                                                       const uint64_t token) {
-    const uint64_t nowFs = pdes.nowFs(&contexts[index]);
+    const uint64_t nowFs = contexts[index].nowFs();
     logs[index].emplace_back(nowFs, token);
     if (nowFs >= kEndFs) {
       return;
@@ -297,8 +297,8 @@ void runWithWrongWorkerIndex(const bool workSharing) {
   auto pdes = PdesEngine(/* lookaheadTimeFs= */ 100, /* numThreads= */ 2);
   pdes.registerContext(&context);
   pdes.scheduleAfter(&context, /* delayFs= */ 1, [] { ADD_FAILURE(); });
-  ASSERT_EQ(context.threadIdx.load(), 0);
-  context.threadIdx.store(1);
+  ASSERT_EQ(context.assignedThreadIdx, 0);
+  context.assignedThreadIdx = 1;
   pdes.run();
 }
 
@@ -323,7 +323,7 @@ size_t countContextsReassignedByRun(const bool workSharing) {
   workersBefore.reserve(kNumContexts);
   for (auto& context : contexts) {
     pdes.registerContext(&context);
-    workersBefore.emplace_back(context.threadIdx.load());
+    workersBefore.emplace_back(context.assignedThreadIdx);
   }
   // Contexts go to workers round-robin in registration order, so the
   // even-numbered ones are worker 0's.
@@ -335,7 +335,7 @@ size_t countContextsReassignedByRun(const bool workSharing) {
   size_t numMoved = 0;
   for (size_t index = 0; index < kNumContexts; ++index) {
     numMoved +=
-        contexts[index].threadIdx.load() != workersBefore[index] ? 1 : 0;
+        contexts[index].assignedThreadIdx != workersBefore[index] ? 1 : 0;
   }
   return numMoved;
 }
@@ -349,6 +349,23 @@ struct OutboxTestSetup {
   // Value of `--pdes_work_sharing` for the engine.
   bool workSharing = false;
 };
+
+/**
+ * Find the engine worker whose thread is the calling thread.
+ *
+ * @param threadPool  The engine's workers.
+ *
+ * @return  The worker's index, or `threadPool.size()` if the calling thread is
+ *          not one of them.
+ */
+size_t findCallingWorker(
+    const std::vector<std::unique_ptr<detail::WorkerThread>>& threadPool) {
+  const std::thread::id self = std::this_thread::get_id();
+  const auto worker = std::ranges::find_if(threadPool, [self](const auto& w) {
+    return w->threadPtr->get_id() == self;
+  });
+  return static_cast<size_t>(worker - threadPool.begin());
+}
 
 class PdesEngineOutboxTest : public ::testing::TestWithParam<OutboxTestSetup> {
  protected:
@@ -473,7 +490,8 @@ TEST(PdesEngine, PdesEngineRingTransmissionModelRunLessThanLookahead) {
   pdes.run(/* durationFs= */ 20);
 
   for (auto& initialEvent : initialEvents) {
-    EXPECT_EQ(initialEvent.getEventTimeFs() - pdes.nowFs(), 50 - 20);
+    EXPECT_EQ(
+        initialEvent.getEventTimeFs() - pdes.getLastEventTimeFs(), 50 - 20);
   }
 
   // The first run stopped at 20 fs. Stop at 80, 180 and 1000 fs.
@@ -495,7 +513,7 @@ TEST(PdesEngine, PdesEngineRingTransmissionModelRunLessThanLookahead) {
   EXPECT_TRUE(thirdStopEvent.isActive());
 
   for (auto& node : nodes) {
-    EXPECT_EQ(pdes.nowFs(node.get()), 80);
+    EXPECT_EQ(node->nowFs(), 80);
   }
 
   secondStopEvent.cancel();
@@ -511,7 +529,7 @@ TEST(PdesEngine, PdesEngineRingTransmissionModelRunLessThanLookahead) {
   // frame, which is at 1030fs (80 + 950). The final event in that time occurs
   // at 1025fs.
   for (auto& node : nodes) {
-    EXPECT_EQ(pdes.nowFs(node.get()), 1025);
+    EXPECT_EQ(node->nowFs(), 1025);
   }
 
   pdes.run();
@@ -688,63 +706,6 @@ TEST(PdesEngine, AnEventFunctionMovedInIsStoredWithoutAnAllocation) {
   EXPECT_EQ(sum, 30U);
 }
 
-TEST(PdesEngine, StoppedEngineRejectsAnUnregisteredDestination) {
-  PdesEngine engine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
-  SimulationContext destination;
-  engine.run(/* durationFs= */ 10);
-  folly::Function<void()> callback = [] {};
-
-  EXPECT_THAT(
-      [&] {
-        engine.scheduleAfter(
-            &destination, /* delayFs= */ 0, std::move(callback));
-      },
-      ThrowsMessage<std::invalid_argument>(HasSubstr("not registered")));
-  // The call failed before the engine took the callback.
-  EXPECT_TRUE(callback);
-  // A rejected send must not register the destination.
-  EXPECT_EQ(destination.engineId.load(), 0u);
-  EXPECT_EQ(destination.pendingEventCount(), 0u);
-}
-
-TEST(PdesEngine, RunningEngineRejectsAnUnregisteredDestination) {
-  PdesEngine engine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
-  SimulationContext sender;
-  SimulationContext destination;
-  engine.registerContext(&sender);
-  folly::Function<void()> callback = [] {};
-  engine.scheduleAfter(&sender, /* delayFs= */ 0, [&] {
-    // A full lookahead makes the timing valid. Only registration is missing.
-    engine.scheduleRemote(
-        &sender, &destination, /* delayFs= */ 10, std::move(callback));
-  });
-
-  EXPECT_THAT(
-      [&] { engine.run(); },
-      ThrowsMessage<std::invalid_argument>(HasSubstr("not registered")));
-  // The call failed before the engine took the callback.
-  EXPECT_TRUE(callback);
-  // A rejected send must not register the destination.
-  EXPECT_EQ(destination.engineId.load(), 0u);
-  EXPECT_EQ(destination.pendingEventCount(), 0u);
-}
-
-TEST(PdesEngine, ScheduleAfterRejectsAContextRegisteredWithAnotherEngine) {
-  SimulationContext context;
-  PdesEngine first(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
-  PdesEngine second(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
-  bool ran = false;
-  first.registerContext(&context);
-  first.scheduleAfter(&context, /* delayFs= */ 5, [&] { ran = true; });
-
-  EXPECT_THAT(
-      [&] { second.scheduleAfter(&context, /* delayFs= */ 0, [] {}); },
-      ThrowsMessage<std::invalid_argument>(HasSubstr("not registered")));
-  EXPECT_EQ(first.getEventCount(), 1);
-  first.run();
-  EXPECT_TRUE(ran);
-}
-
 TEST(PdesEngine, ScheduleRemoteRejectsOverflow) {
   auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
   SimulationContext sender;
@@ -782,7 +743,7 @@ TEST(PdesEngine, ScheduleAfterRejectsOverflowBetweenRuns) {
   SimulationContext context;
   pdes.registerContext(&context);
   pdes.run(/* durationFs= */ 20);
-  ASSERT_EQ(pdes.nowFs(), 20);
+  ASSERT_EQ(pdes.getLastEventTimeFs(), 20);
 
   EXPECT_THAT(
       [&]() {
@@ -791,6 +752,48 @@ TEST(PdesEngine, ScheduleAfterRejectsOverflowBetweenRuns) {
       },
       ThrowsMessage<std::runtime_error>(HasSubstr("Time overflow")));
   EXPECT_EQ(pdes.getEventCount(), 0);
+}
+
+TEST(PdesEngine, AContextRegisteredBetweenRunsSchedulesFromTheEnginesTime) {
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
+  pdes.run(/* durationFs= */ 20);
+  ASSERT_EQ(pdes.getLastEventTimeFs(), 20);
+  // A local event counts its delay from its context's clock, so this context
+  // must start at the engine's time, not at 0.
+  SimulationContext late;
+  pdes.registerContext(&late);
+  std::vector<uint64_t> ranFs;
+  pdes.scheduleAfter(
+      &late, /* delayFs= */ 5, [&]() { ranFs.emplace_back(late.nowFs()); });
+
+  pdes.run();
+
+  EXPECT_THAT(ranFs, ElementsAre(25));
+}
+
+TEST(PdesEngine, AContextRegisteredDuringARunStartsAtTheEnginesTime) {
+  // Four workers with work sharing, so under TSan the registering worker and
+  // the worker that later runs the new context may differ.
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 4);
+  SimulationContext registrar("registrar");
+  pdes.registerContext(&registrar);
+  SimulationContext late("late");
+  std::optional<uint64_t> lateClockAtRegistrationFs;
+  std::optional<uint64_t> deliveredFs;
+  pdes.scheduleAfter(&registrar, /* delayFs= */ 5, [] {});
+  pdes.scheduleAfter(&registrar, /* delayFs= */ 25, [&]() {
+    pdes.registerContext(&late);
+    lateClockAtRegistrationFs = late.nowFs();
+    pdes.scheduleRemote(&registrar, &late, /* delayFs= */ 10, [&]() {
+      deliveredFs = late.nowFs();
+    });
+  });
+
+  pdes.run();
+
+  // The latest event that earlier frames ran is at 5.
+  EXPECT_EQ(lateClockAtRegistrationFs, 5u);
+  EXPECT_EQ(deliveredFs, 35u);
 }
 
 TEST(PdesEngine, ScheduleRemoteBeforeTheFrameEndThrows) {
@@ -845,64 +848,58 @@ TEST(PdesEngine, ScheduleAfterThrowsForAnotherContextDuringARun) {
 
   EXPECT_THAT(
       [&pdes]() { pdes.run(); },
-      ThrowsMessage<std::invalid_argument>(AllOf(
-          HasSubstr("sender"),
-          HasSubstr("receiver"),
-          HasSubstr("scheduleRemote"))));
+      ThrowsMessage<std::invalid_argument>(
+          AllOf(HasSubstr("receiver"), HasSubstr("scheduleRemote"))));
   // The call failed before the engine took the callback.
   EXPECT_TRUE(callback);
   EXPECT_EQ(receiver.pendingEventCount(), 0u);
 }
 
-TEST(PdesEngine, ScheduleRemoteRejectsASenderOtherThanTheRunningContext) {
-  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
-  SimulationContext runner("runner");
-  SimulationContext bystander("bystander");
-  SimulationContext receiver("receiver");
-  pdes.registerContext(&runner);
-  pdes.registerContext(&bystander);
-  pdes.registerContext(&receiver);
+TEST(PdesEngine, ScheduleAfterThrowsForAContextItsWorkerRanEarlierInTheFrame) {
+  // One worker runs both contexts in every frame, `first` before `second`.
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
+  SimulationContext first("first");
+  SimulationContext second("second");
+  pdes.registerContext(&first);
+  pdes.registerContext(&second);
   folly::Function<void()> callback = [] {};
-  pdes.scheduleAfter(&runner, /* delayFs= */ 5, [&]() {
-    // A full lookahead makes the timing valid. Only the sender is wrong.
-    pdes.scheduleRemote(
-        &bystander, &receiver, /* delayFs= */ 10, std::move(callback));
+  pdes.scheduleAfter(&first, /* delayFs= */ 1, [] {});
+  pdes.scheduleAfter(&second, /* delayFs= */ 2, [&]() {
+    // Same worker and same frame, but `first` is no longer running.
+    pdes.scheduleAfter(&first, /* delayFs= */ 1, std::move(callback));
   });
 
   EXPECT_THAT(
       [&pdes]() { pdes.run(); },
-      ThrowsMessage<std::invalid_argument>(AllOf(
-          HasSubstr("bystander"),
-          HasSubstr("runner"),
-          HasSubstr("the sender is the running context"))));
-  // The call failed before the engine took the callback.
+      ThrowsMessage<std::invalid_argument>(
+          AllOf(HasSubstr("first"), HasSubstr("scheduleRemote"))));
   EXPECT_TRUE(callback);
-  EXPECT_EQ(receiver.pendingEventCount(), 0u);
+  EXPECT_EQ(first.pendingEventCount(), 0u);
 }
 
-TEST(PdesEngine, ScheduleRemoteRejectsANullSender) {
-  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
+TEST(PdesEngine, ScheduleRemoteFromAThreadOutsideThePoolDuringARunThrows) {
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
+  SimulationContext sender;
   SimulationContext receiver;
+  pdes.registerContext(&sender);
   pdes.registerContext(&receiver);
+  bool checkedOutsidePool = false;
+  pdes.scheduleAfter(&sender, /* delayFs= */ 5, [&] {
+    std::jthread outsidePool([&] {
+      EXPECT_THAT(
+          [&] {
+            pdes.scheduleRemote(&sender, &receiver, /* delayFs= */ 10, [] {});
+          },
+          ThrowsMessage<std::runtime_error>(
+              HasSubstr("not part of the PDES thread pool")));
+      checkedOutsidePool = true;
+    });
+  });
 
-  EXPECT_THAT(
-      [&]() {
-        pdes.scheduleRemote(nullptr, &receiver, /* delayFs= */ 0, [] {});
-      },
-      ThrowsMessage<std::invalid_argument>(HasSubstr("needs a sender")));
-  EXPECT_EQ(receiver.pendingEventCount(), 0u);
-}
+  pdes.run();
 
-TEST(PdesEngine, NowFsThrowsDuringARun) {
-  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 2);
-  SimulationContext context;
-  pdes.registerContext(&context);
-  pdes.scheduleAfter(&context, /* delayFs= */ 5, [&pdes]() { pdes.nowFs(); });
-
-  EXPECT_THAT(
-      [&pdes]() { pdes.run(); },
-      ThrowsMessage<std::logic_error>(
-          HasSubstr("read the time from a context")));
+  EXPECT_TRUE(checkedOutsidePool);
+  EXPECT_EQ(pdes.getEventCount(), 0);
 }
 
 TEST(PdesEngine, ScheduleRemoteBetweenRunsQueuesTheEventAtOnce) {
@@ -978,8 +975,8 @@ TEST(PdesEngine, PdesEngineFuncThrows) {
       ThrowsMessage<std::runtime_error>(
           HasSubstr("Test func throws in context1.")));
 
-  EXPECT_EQ(pdes.nowFs(&context1), 15);
-  EXPECT_EQ(pdes.nowFs(&context2), 15);
+  EXPECT_EQ(context1.nowFs(), 15);
+  EXPECT_EQ(context2.nowFs(), 15);
 }
 
 TEST(PdesEngine, PdesEngineRethrowsEarliestOfSeveralFrameExceptions) {
@@ -1027,7 +1024,7 @@ TEST(PdesEngine, PdesEngineDoesNotRethrowAnEarlierFramesException) {
       ThrowsMessage<std::runtime_error>(HasSubstr("context2 throws at 5")));
 
   bool ranLaterEvent = false;
-  ASSERT_EQ(pdes.nowFs(), 7);
+  ASSERT_EQ(pdes.getLastEventTimeFs(), 7);
   pdes.scheduleAfter(&context1, /* delayFs= */ 13, [&ranLaterEvent]() {
     ranLaterEvent = true;
   });
@@ -1127,28 +1124,32 @@ TEST(PdesEngine, PdesEngineFuncExecutionOrder) {
 }
 
 TEST(PdesEngine, SameTimeEventsRunInSortIdOrderRatherThanQueueOrder) {
-  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 100, /* numThreads= */ 1);
-  SimulationContext context;
-  pdes.registerContext(&context);
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
+  // Constructed first, so its index, which leads the sort ids of the events it
+  // schedules, is the lower one.
+  SimulationContext receiver;
+  SimulationContext sender;
+  pdes.registerContext(&receiver);
+  pdes.registerContext(&sender);
   std::vector<std::string> ranEvents;
-  // Injections sort after all events scheduled by a context at the same time.
-  pdes.scheduleAfter(&context, /* delayFs= */ 10, [&ranEvents]() {
-    ranEvents.emplace_back("scheduled between runs");
+  // Reaches the receiver's queue when the first frame ends, at 10.
+  pdes.scheduleAfter(&sender, /* delayFs= */ 5, [&]() {
+    pdes.scheduleRemote(&sender, &receiver, /* delayFs= */ 10, [&ranEvents]() {
+      ranEvents.emplace_back("sent by the other context");
+    });
   });
-  pdes.scheduleAfter(
-      &context, /* delayFs= */ 5, [&pdes, &context, &ranEvents]() {
-        // Queued after the event above and at the same time, under the
-        // context's own, lower sort id.
-        pdes.scheduleAfter(&context, /* delayFs= */ 5, [&ranEvents]() {
-          ranEvents.emplace_back("scheduled by the context");
-        });
-      });
+  // Queued in the second frame, after the event above, for the same time.
+  pdes.scheduleAfter(&receiver, /* delayFs= */ 12, [&]() {
+    pdes.scheduleAfter(&receiver, /* delayFs= */ 3, [&ranEvents]() {
+      ranEvents.emplace_back("scheduled by the context");
+    });
+  });
 
   pdes.run();
 
   EXPECT_THAT(
       ranEvents,
-      ElementsAre("scheduled by the context", "scheduled between runs"));
+      ElementsAre("scheduled by the context", "sent by the other context"));
 }
 
 TEST(PdesEngine, CancelFromTheSameContextSkipsTheEventAndEndsItsHandle) {
@@ -1228,7 +1229,7 @@ TEST(PdesEngine, CancelBeforeTheFirstRunReleasesTheCallbackImmediately) {
   EXPECT_EQ(context.pendingEventCount(), 0u);
   EXPECT_EQ(pdes.getEventCount(), 0);
   pdes.run();
-  EXPECT_EQ(pdes.nowFs(), 0);
+  EXPECT_EQ(pdes.getLastEventTimeFs(), 0);
 }
 
 TEST(PdesEngine, InjectionAtTheStopTimeFollowsEventsAlreadyQueuedForThatTime) {
@@ -1250,9 +1251,11 @@ TEST(PdesEngine, InjectionAtTheStopTimeFollowsEventsAlreadyQueuedForThatTime) {
   EXPECT_TRUE(order.empty());
   pdes.run();
 
+  // A context's local events due at the same time run in the order they were
+  // scheduled, whether before, during or between runs.
   EXPECT_THAT(
-      order, ElementsAre("local", "first injection", "second injection"));
-  EXPECT_EQ(pdes.nowFs(), 10);
+      order, ElementsAre("first injection", "local", "second injection"));
+  EXPECT_EQ(pdes.getLastEventTimeFs(), 10);
   EXPECT_EQ(pdes.getEventCount(), 0);
 }
 
@@ -1318,16 +1321,16 @@ TEST(PdesEngine, PdesEngineCheckTimeAdvancementDurationZero) {
   pdes.registerContext(&context);
   pdes.scheduleAfter(&context, /* delayFs= */ 10, []() { /* do nothing */ });
 
-  EXPECT_EQ(pdes.nowFs(&context), 0);
+  EXPECT_EQ(context.nowFs(), 0);
 
   // Duration is not provided, this means simulation must stop at 100 fs since
   // that's the frame time for last event.
   pdes.run();
 
-  EXPECT_EQ(pdes.nowFs(&context), 10);
+  EXPECT_EQ(context.nowFs(), 10);
 
   // Time should be universally correct outside run call
-  EXPECT_EQ(pdes.nowFs(), 10);
+  EXPECT_EQ(pdes.getLastEventTimeFs(), 10);
 }
 
 TEST(PdesEngine, PdesEngineCheckTimeAdvancementDurationGreaterThanZero) {
@@ -1342,7 +1345,7 @@ TEST(PdesEngine, PdesEngineCheckTimeAdvancementDurationGreaterThanZero) {
   auto eventPtr3 = pdes.scheduleAfter(
       &context, /* delayFs= */ 90, []() { /* do nothing */ });
 
-  EXPECT_EQ(pdes.nowFs(&context), 0);
+  EXPECT_EQ(context.nowFs(), 0);
 
   EXPECT_TRUE(eventPtr1.isActive());
   EXPECT_TRUE(eventPtr2.isActive());
@@ -1352,7 +1355,7 @@ TEST(PdesEngine, PdesEngineCheckTimeAdvancementDurationGreaterThanZero) {
   // duration exactly.
   pdes.run(/* durationFs= */ 80);
 
-  EXPECT_EQ(pdes.nowFs(&context), 80);
+  EXPECT_EQ(context.nowFs(), 80);
 
   EXPECT_FALSE(eventPtr1.isActive());
   EXPECT_FALSE(eventPtr2.isActive());
@@ -1365,28 +1368,24 @@ TEST(PdesEngine, EachCallbackRunsOnItsDestination) {
   SimulationContext context2;
   pdes.registerContext(&context1);
   pdes.registerContext(&context2);
+  // During a frame, only a context's own events move its clock. Neither
+  // destination has another event in the frame in which it receives, so its
+  // clock reads the receive time only if it runs the callback.
   std::vector<uint64_t> receivedTimes;
   // Only an event of context2 writes it.
   std::optional<uint64_t> context2ReceivedFs;
-  const auto receive = [&] {
-    EXPECT_EQ(RunningContext::get(), &context1);
-    receivedTimes.emplace_back(context1.nowFs());
-  };
+  const auto receive = [&] { receivedTimes.emplace_back(context1.nowFs()); };
   pdes.scheduleAfter(&context1, /* delayFs= */ 10, [&] {
-    EXPECT_EQ(RunningContext::get(), &context1);
     pdes.scheduleRemote(&context1, &context2, /* delayFs= */ 5, [&] {
-      EXPECT_EQ(RunningContext::get(), &context2);
       context2ReceivedFs = context2.nowFs();
     });
   });
   pdes.scheduleAfter(&context2, /* delayFs= */ 10, [&] {
     // Two local events at different times send back to context1 at 50 fs.
     pdes.scheduleAfter(&context2, /* delayFs= */ 0, [&] {
-      EXPECT_EQ(RunningContext::get(), &context2);
       pdes.scheduleRemote(&context2, &context1, /* delayFs= */ 40, receive);
     });
     pdes.scheduleAfter(&context2, /* delayFs= */ 30, [&] {
-      EXPECT_EQ(RunningContext::get(), &context2);
       pdes.scheduleRemote(&context2, &context1, /* delayFs= */ 10, receive);
     });
   });
@@ -1395,49 +1394,6 @@ TEST(PdesEngine, EachCallbackRunsOnItsDestination) {
 
   EXPECT_THAT(receivedTimes, ElementsAre(50, 50));
   EXPECT_EQ(context2ReceivedFs, 15);
-}
-
-TEST(PdesEngine, RunningContextFollowsTheContextWhoseEventsRun) {
-  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
-  SimulationContext context1;
-  SimulationContext context2;
-  pdes.registerContext(&context1);
-  pdes.registerContext(&context2);
-  std::vector<const SimulationContext*> seenContexts;
-  // One worker runs both contexts, in different frames.
-  pdes.scheduleAfter(&context1, /* delayFs= */ 1, [&] {
-    seenContexts.emplace_back(RunningContext::get());
-  });
-  pdes.scheduleAfter(&context2, /* delayFs= */ 15, [&] {
-    seenContexts.emplace_back(RunningContext::get());
-  });
-  const SimulationContext* const beforeTheRun = RunningContext::get();
-
-  pdes.run();
-
-  const std::vector<const SimulationContext*> expected{&context1, &context2};
-  EXPECT_EQ(seenContexts, expected);
-  EXPECT_EQ(beforeTheRun, nullptr);
-  EXPECT_EQ(RunningContext::get(), nullptr);
-}
-
-TEST(PdesEngine, RunningContextIsNullOnAThreadOutsideThePoolDuringAnEvent) {
-  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
-  SimulationContext context;
-  pdes.registerContext(&context);
-  const SimulationContext* onTheEventsThread = nullptr;
-  const SimulationContext* onAnotherThread = &context;
-  pdes.scheduleAfter(&context, /* delayFs= */ 1, [&] {
-    onTheEventsThread = RunningContext::get();
-    std::thread([&onAnotherThread] {
-      onAnotherThread = RunningContext::get();
-    }).join();
-  });
-
-  pdes.run();
-
-  EXPECT_EQ(onTheEventsThread, &context);
-  EXPECT_EQ(onAnotherThread, nullptr);
 }
 
 TEST(PdesEngine, RebalanceEvents) {
@@ -1501,10 +1457,10 @@ TEST(PdesEngine, RebalanceEvents) {
 
   EXPECT_TRUE(pdes.shouldRebalance());
 
-  std::vector<size_t> threadIdxBefore;
-  threadIdxBefore.reserve(contexts.size());
+  std::vector<size_t> assignedThreadIdxBefore;
+  assignedThreadIdxBefore.reserve(contexts.size());
   for (const auto& context : contexts) {
-    threadIdxBefore.emplace_back(context.threadIdx.load());
+    assignedThreadIdxBefore.emplace_back(context.assignedThreadIdx);
   }
 
   // Set FLAGS_pdes_integrate_balance to true so we don't set the per-context
@@ -1532,17 +1488,18 @@ TEST(PdesEngine, RebalanceEvents) {
   // workers check before running it.
   size_t numMoved = 0;
   for (size_t ctx = 0; ctx < kNumContexts; ctx++) {
-    numMoved += contexts[ctx].threadIdx.load() != threadIdxBefore[ctx] ? 1 : 0;
+    numMoved +=
+        contexts[ctx].assignedThreadIdx != assignedThreadIdxBefore[ctx] ? 1 : 0;
   }
   EXPECT_GT(numMoved, 0);
   for (size_t thread = 0; thread < pdes.threadPool_.size(); thread++) {
     const auto lockedContexts = pdes.threadPool_[thread]->contexts.rlock();
     for (const auto* const context : *lockedContexts) {
-      EXPECT_EQ(context->threadIdx.load(), thread) << context->nameWithPtr();
+      EXPECT_EQ(context->assignedThreadIdx, thread) << context->nameWithPtr();
     }
   }
   constexpr uint64_t kSecondRunStartFs = 1'000'000;
-  const uint64_t delayFs = kSecondRunStartFs - pdes.nowFs();
+  const uint64_t delayFs = kSecondRunStartFs - pdes.getLastEventTimeFs();
   for (size_t ctx = 0; ctx < kNumContexts; ctx++) {
     pdes.scheduleAfter(
         /*context=*/&contexts[ctx], delayFs + ctx, []() {
@@ -1986,7 +1943,7 @@ TEST_P(PdesEngineOutboxTest, RemoteEventsWaitInTheProducersOutbox) {
     // this outbox. Do not inspect the receiver's queue while its worker could
     // be running.
     const auto index = engine.outboxIndex(
-        engine.getCurrentThread()->threadId,
+        findCallingWorker(engine.threadPool_),
         engine.contextToThreadNum(&receiver));
     const std::vector<RawEvent*>& outbox = engine.outboxes_.at(index).events;
     ASSERT_EQ(outbox.size(), 1u);
@@ -2016,7 +1973,7 @@ TEST_P(PdesEngineOutboxTest, RemoteEventsForTheRunningContextWaitThereToo) {
     });
     EXPECT_EQ(context.pendingEventCount(), 0u);
     const auto index = engine.outboxIndex(
-        engine.getCurrentThread()->threadId,
+        findCallingWorker(engine.threadPool_),
         engine.contextToThreadNum(&context));
     const std::vector<RawEvent*>& outbox = engine.outboxes_.at(index).events;
     ASSERT_EQ(outbox.size(), 1u);
@@ -2029,6 +1986,42 @@ TEST_P(PdesEngineOutboxTest, RemoteEventsForTheRunningContextWaitThereToo) {
   EXPECT_EQ(context.pendingEventCount(), 1u);
   engine.run();
   EXPECT_THAT(deliveries, ElementsAre(10));
+}
+
+TEST_P(
+    PdesEngineOutboxTest,
+    ASenderThatIsNotRunningSendsThroughTheCallersOutbox) {
+  FLAGS_pdes_work_sharing = GetParam().workSharing;
+  PdesEngine engine(/* lookaheadTimeFs= */ 10, GetParam().numThreads);
+  SimulationContext caller;
+  // Registered second, so with two workers it is assigned to the other one.
+  // No event runs before 15 fs, so at the call every clock, this one's
+  // included, still reads 0.
+  SimulationContext idleSender;
+  SimulationContext receiver;
+  engine.registerContext(&caller);
+  engine.registerContext(&idleSender);
+  engine.registerContext(&receiver);
+  std::vector<uint64_t> deliveries;
+  // In the second frame, after a worker has run the sender's first frame.
+  engine.scheduleAfter(&caller, /* delayFs= */ 15, [&] {
+    engine.scheduleRemote(&idleSender, &receiver, /* delayFs= */ 20, [&] {
+      deliveries.emplace_back(receiver.nowFs());
+    });
+    // The outbox belongs to the worker that made the call, whichever worker
+    // the sender is assigned to or was run by.
+    const auto index = engine.outboxIndex(
+        findCallingWorker(engine.threadPool_),
+        engine.contextToThreadNum(&receiver));
+    const std::vector<RawEvent*>& outbox = engine.outboxes_.at(index).events;
+    ASSERT_EQ(outbox.size(), 1u);
+    EXPECT_EQ(outbox.front()->context, &receiver);
+  });
+
+  engine.run();
+
+  // The sender's clock, still 0, times the event.
+  EXPECT_THAT(deliveries, ElementsAre(20));
 }
 
 INSTANTIATE_TEST_SUITE_P(

@@ -11,11 +11,12 @@
 #include <cstdint>
 
 #include <folly/CPortability.h>
+#include <folly/Likely.h>
 #include <folly/logging/xlog.h>
 
+#include "packsim/kernel/pdes/CurrentWorker.h"
 #include "packsim/kernel/pdes/EventQueue.h"
 #include "packsim/kernel/pdes/RawEvent.h"
-#include "packsim/kernel/pdes/RunningContext.h"
 #include "packsim/kernel/pdes/SimulationContext.h"
 
 namespace packsim::pdes {
@@ -37,13 +38,12 @@ namespace packsim::pdes {
  *      timeout.cancel(); // no-op once onTimeout has started
  *
  * NOTE: Use a handle only from its event's own context, or between runs.
- * cancel() checks this in every build. The one case it cannot check is a
- * cancel made during a run from a thread outside the worker pool, which is
- * just as unsafe.
+ * cancel() checks this on every worker thread, in every build. The one case it
+ * cannot check is a cancel made during a run from a thread outside the worker
+ * pool, which is just as unsafe.
  *
  * NOTE: cancel() destroys what the callback holds, possibly outside any
- * context. Those destructors must not schedule events or read the engine's
- * clock (PdesEngine::nowFs()).
+ * context. Those destructors must not schedule events.
  *
  * The accessors use relaxed atomics (see RawEvent::endHandles()). That is
  * enough because only scheduleAfter() returns a handle, and during a run it
@@ -71,27 +71,29 @@ struct Event {
    *
    * Does nothing on an empty handle or a stale one (its event has started
    * running or was cancelled), so callers need not check isActive() first. On
-   * an active handle, aborts when called during a run from a context other
-   * than the event's own.
+   * an active handle, aborts when called on a worker thread that is not
+   * running the event's context.
    */
   FOLLY_ALWAYS_INLINE void cancel() const noexcept {
     if (!isActive()) {
       return;
     }
-    // From another context, marking the event would change a queue that
-    // another worker may be using (see the NOTE on Event).
-    const SimulationContext* const runningContext = RunningContext::get();
-    if (runningContext == nullptr || runningContext == rawEvent->context) {
-      // An active handle names an event that still waits in its context's
-      // queue (see EventQueue). Marking the event cancelled ends its handles
-      // before the callback is destroyed. So if a destructor of something the
-      // callback holds cancels this event again, that second cancel does
-      // nothing.
-      rawEvent->context->eventQ_.markCancelled(rawEvent);
-      rawEvent->func = nullptr;
-    } else {
-      abortNotTheRunningContext(*runningContext, *rawEvent->context);
+    SimulationContext& context = *rawEvent->context;
+    // A worker may cancel only events of the context it is running: another
+    // worker would change a queue that the running worker may be using (see
+    // the NOTE on Event). A thread outside every pool, such as the main thread
+    // in setup, tests and teardown, cancels between runs and is not checked.
+    if (UNLIKELY(
+            CurrentWorker::isWorkerThread() &&
+            !isRunByCallingWorker(context))) {
+      abortNotTheRunningContext(context);
     }
+    // An active handle names an event that still waits in its context's queue
+    // (see EventQueue). Marking the event cancelled ends its handles before
+    // the callback is destroyed. So if a destructor of something the callback
+    // holds cancels this event again, that second cancel does nothing.
+    context.eventQ_.markCancelled(rawEvent);
+    rawEvent->func = nullptr;
   }
 
   // True from scheduling until the event is cancelled or starts running.
@@ -113,23 +115,36 @@ struct Event {
 
  private:
   /**
-   * Abort the program for a cancel made during a run from a context other
-   * than the event's own. cancel() calls this instead of using XCHECK: an
-   * XCHECK tests the FATAL log level, which calls into folly, on every cancel
-   * of an active handle, and the code that formats the message would be
-   * copied into every inlined cancel().
+   * Whether the calling thread is the worker that is running `context`'s
+   * events. Call it only on a worker thread.
    *
-   * @param runningContext  The context whose event called cancel().
-   * @param context         The context of the event it tried to cancel.
+   * @param context  The context to check.
+   *
+   * @return True if that worker is the calling thread.
+   */
+  static FOLLY_ALWAYS_INLINE bool isRunByCallingWorker(
+      const SimulationContext& context) noexcept {
+    return context.engineId.load(std::memory_order_relaxed) ==
+        CurrentWorker::engineId() &&
+        context.runningThreadIdx_.load(std::memory_order_relaxed) ==
+        CurrentWorker::threadIdx();
+  }
+
+  /**
+   * Abort the program for a cancel made on a worker thread that is not
+   * running the event's context. cancel() calls this instead of using
+   * XCHECK: an XCHECK tests the FATAL log level, which calls into folly, on
+   * every cancel of an active handle, and the code that formats the message
+   * would be copied into every inlined cancel().
+   *
+   * @param context  The context of the event it tried to cancel.
    */
   [[noreturn]] FOLLY_NOINLINE static void abortNotTheRunningContext(
-      const SimulationContext& runningContext,
       const SimulationContext& context) noexcept {
     XLOGF(
         FATAL,
-        "Context {} cancelled an event of context {}; cancel it from its own "
-        "context",
-        runningContext.nameWithPtr(),
+        "A worker thread cancelled an event of context {}, which it is not "
+        "running; cancel an event only from its own context, or between runs",
         context.nameWithPtr());
   }
 };

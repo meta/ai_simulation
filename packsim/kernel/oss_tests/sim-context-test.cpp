@@ -16,7 +16,6 @@
 #include <gtest/gtest.h>
 
 #include "packsim/kernel/duration.h"
-#include "packsim/kernel/pdes/RunningContext.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
@@ -278,14 +277,14 @@ TEST_F(SimContextTest, ScheduleNextFrameReachesTheRunningContextToo) {
 
 TEST_F(SimContextTest, ScheduleRemoteRunsOnTheDestinationAfterTheDelay) {
   // Arrange: the sending context schedules on another context, once with a
-  // Duration delay and once with a Time delay.
+  // Duration delay and once with a Time delay. During a frame, only a
+  // context's own events move its clock. The receiver has no other event, so
+  // its clock reads each delivery time only if it runs that delivery.
   SimContext sender(&scheduler_, "sender");
   SimContext receiver(&scheduler_, "receiver");
   std::vector<uint64_t> receivedFs;
-  std::vector<const pdes::SimulationContext*> ranOn;
   const auto record = [&]() {
     receivedFs.emplace_back(receiver.now().getFs());
-    ranOn.emplace_back(pdes::RunningContext::get());
   };
 
   sender.schedule(Time::fromNs(5), [&]() {
@@ -298,8 +297,6 @@ TEST_F(SimContextTest, ScheduleRemoteRunsOnTheDestinationAfterTheDelay) {
 
   // Assert.
   EXPECT_EQ(receivedFs, (std::vector<uint64_t>{30'000'000, 35'000'000}));
-  const pdes::SimulationContext* const receiverCtx = &receiver;
-  EXPECT_THAT(ranOn, ::testing::Each(receiverCtx));
 }
 
 TEST_F(SimContextTest, ScheduleRemoteBeforeTheFrameEndThrows) {
@@ -319,27 +316,6 @@ TEST_F(SimContextTest, ScheduleRemoteBeforeTheFrameEndThrows) {
       [this] { scheduler_.run(); },
       ThrowsMessage<std::runtime_error>(
           HasSubstr("before the end of the current frame")));
-  EXPECT_FALSE(received);
-}
-
-TEST_F(SimContextTest, ScheduleRemoteOnAContextThatIsNotRunningThrows) {
-  // Arrange: an event of `sender` sends as `bystander`. The delay is a full
-  // lookahead, so only the sender is wrong.
-  SimContext sender(&scheduler_, "sender");
-  SimContext bystander(&scheduler_, "bystander");
-  SimContext receiver(&scheduler_, "receiver");
-  bool received = false;
-
-  sender.schedule(Time::fromNs(5), [&]() {
-    bystander.scheduleRemote(
-        receiver, Duration(kLookaheadFs), [&]() { received = true; });
-  });
-
-  // Act and assert.
-  EXPECT_THAT(
-      [this] { scheduler_.run(); },
-      ThrowsMessage<std::invalid_argument>(
-          HasSubstr("the sender is the running context")));
   EXPECT_FALSE(received);
 }
 

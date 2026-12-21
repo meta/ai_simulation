@@ -55,9 +55,6 @@ class CollectiveBarrier {
    *
    * @param callback The function to be called once all ranks arrive at the
    * barrier
-   *
-   * @throw std::invalid_argument If, during a run, this rank's context is not
-   *        the running context.
    */
   void arrive(std::function<void()> callback);
 

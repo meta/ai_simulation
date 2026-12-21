@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -84,6 +85,11 @@ const std::vector<RpState> kExpectedGd2{
     {629750, 152034747957.43622, 0.04739545563607628},
 };
 
+// kExpectedGd2's samples just before and just after the cut at 25.5 us, the
+// instant of kPlan's tied CNP.
+constexpr size_t kBeforeTiedCutSample = 5;
+constexpr size_t kAfterTiedCutSample = 6;
+
 } // namespace
 
 // rpCutAtPeriodEnd with dcqcnEnable, a 4 us monitor period, a 1 Mbps minimum
@@ -113,25 +119,43 @@ class DcqcnCutAtPeriodEndTest : public ::testing::Test {
     });
   }
 
+  // The tied CNP records the rate it sees, so a test can tell whether it ran
+  // after the cut of its instant.
+  void receiveTiedCnp() {
+    tiedCnpRateBps_ = static_cast<double>(cc_->currentRate().getBps());
+    cc_->onCongestionSignal();
+  }
+
+  void sendTiedCnpAt(const uint64_t atNs) {
+    simCtx_.schedule(
+        Time::fromNs(atNs) - simCtx_.now(), [this] { receiveTiedCnp(); });
+  }
+
   // Same-instant events of one context run in the order they were scheduled,
-  // and those scheduled before the run come after them all.
+  // and a window's end schedules its cut when it runs.
   void sendCnps(const CnpPlan& plan, const TiedCnpOrder order) {
     simCtx_.scheduleNow([this, plan, order] {
       for (const uint64_t atNs : plan.cnpAtNs) {
         sendCnpAt(atNs);
       }
       if (order == TiedCnpOrder::BEFORE_WINDOW_END) {
-        sendCnpAt(plan.tiedCnpAtNs);
-      } else if (order == TiedCnpOrder::BETWEEN_WINDOW_END_AND_CUT) {
-        // Runs after the window's end is scheduled, and before its cut is.
-        simCtx_.schedule(Time::fromNs(plan.betweenFromNs), [this, plan] {
-          sendCnpAt(plan.tiedCnpAtNs);
-        });
+        sendTiedCnpAt(plan.tiedCnpAtNs);
+        return;
       }
+      // Runs after the window's end is scheduled, and before its cut is.
+      simCtx_.schedule(Time::fromNs(plan.betweenFromNs), [this, plan, order] {
+        if (order == TiedCnpOrder::BETWEEN_WINDOW_END_AND_CUT) {
+          sendTiedCnpAt(plan.tiedCnpAtNs);
+          return;
+        }
+        // The event scheduled here runs between the window's end and its cut,
+        // so the CNP that it schedules for the same instant runs after the
+        // cut.
+        simCtx_.schedule(
+            Time::fromNs(plan.tiedCnpAtNs) - simCtx_.now(),
+            [this] { simCtx_.scheduleNow([this] { receiveTiedCnp(); }); });
+      });
     });
-    if (order == TiedCnpOrder::AFTER_CUT) {
-      sendCnpAt(plan.tiedCnpAtNs);
-    }
   }
 
   // Record the controller's state at `atNs` into `states_`; the target rate
@@ -160,6 +184,14 @@ class DcqcnCutAtPeriodEndTest : public ::testing::Test {
       EXPECT_DOUBLE_EQ(states_[i].alpha, expected[i].alpha)
           << "at " << expected[i].atNs << " ns";
     }
+    // The cut at the tied instant lowers the rate, so the tied CNP sees the
+    // lower rate only if it runs after the cut.
+    ASSERT_TRUE(tiedCnpRateBps_.has_value());
+    const size_t seenSample = order == TiedCnpOrder::AFTER_CUT
+        ? kAfterTiedCutSample
+        : kBeforeTiedCutSample;
+    EXPECT_NEAR(
+        *tiedCnpRateBps_, expected[seenSample].rateBps, kRateToleranceBps);
   }
 
   // Send kEmptyWindowPlan: no cut as the empty window ends at 8.5 us, one cut
@@ -181,6 +213,7 @@ class DcqcnCutAtPeriodEndTest : public ::testing::Test {
   NoopCongestionControlSocket socket_;
   std::unique_ptr<DcqcnCongestionControl> cc_;
   std::vector<RpState> states_;
+  std::optional<double> tiedCnpRateBps_;
 };
 
 TEST_F(DcqcnCutAtPeriodEndTest, MatchesReferenceModelWithGd2) {

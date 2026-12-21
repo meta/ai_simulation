@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 #include <fmt/format.h>
@@ -80,18 +81,38 @@ struct SimulationContext {
   const uint64_t ctxIdx;
 
   // Zero until registration, then the ID of this context's only engine.
-  // Rebalancing changes threadIdx, never engineId.
+  // Rebalancing changes assignedThreadIdx, never engineId.
   std::atomic_uint64_t engineId{0};
 
   // Index of the worker thread of engine `engineId` that this context is
-  // assigned to. That worker receives the remote events sent to this context,
-  // and runs all of its events, unless work sharing lets another worker run
-  // some of its frames.
-  std::atomic_size_t threadIdx{0};
+  // assigned to. That worker's list holds the context, and after each frame
+  // only that worker moves the remote events sent to this context into its
+  // queue. Senders on other workers read it during a frame, so it must not
+  // change then: rebalancing changes it only between frames. An event may
+  // register a context during a frame, because another context learns of the
+  // new one only through a remote event, which arrives after the frame. The
+  // worker also runs the context's events, unless work sharing lets another
+  // worker run some of its frames (see runningThreadIdx_).
+  size_t assignedThreadIdx{0};
 
  private:
   friend class PdesEngine;
   friend struct Event;
+
+  // Value of runningThreadIdx_ while no worker runs this context's events.
+  static constexpr size_t kNoThread = std::numeric_limits<size_t>::max();
+
+  // Index of the worker thread that is running this context's events, or
+  // kNoThread. During a run, a local scheduling call on this context, or a
+  // cancel of one of its events, must come from that worker.
+  // PdesEngine::runContextFrame() sets it before the context's first event of
+  // a frame and resets it after the last. With work sharing, the worker can
+  // differ from assignedThreadIdx and change from one frame to the next. It is
+  // atomic because a misplaced call reads it on another worker, possibly while
+  // the running worker writes it. Relaxed order is enough: a worker finds its
+  // own index here only while it runs the context, because it resets the
+  // field after its own last event.
+  std::atomic_size_t runningThreadIdx_{kNoThread};
 
   // During a frame, only this context's own events add to it directly. The
   // engine moves remote events in from the outboxes after the end barrier.

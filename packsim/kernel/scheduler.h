@@ -52,9 +52,8 @@ class Scheduler {
    *
    * @return  Handle that can cancel the event until it starts running.
    *
-   * @throw std::invalid_argument if `ctx` is not registered here, or if
-   *        called while the engine runs for a context other than the running
-   *        one.
+   * @throw std::invalid_argument if called while the engine runs for a
+   *        context other than the running one.
    * @throw std::runtime_error if the event time overflows, or if called
    *        during a run from outside the PDES pool.
    */
@@ -100,16 +99,19 @@ class Scheduler {
    * Schedule `std::invoke(func, std::move(args)...)` from `sender` on `ctx`,
    * which may be any registered context, `delay` after the running event's
    * time while the engine runs, or otherwise after the time where the last
-   * `run()` stopped. While the engine runs, the event waits in an outbox until
-   * the frame ends, even when `ctx` is the running context. So it must be due
-   * in a later frame; a delay of at least the lookahead always is.
+   * `run()` stopped. While the engine runs, the event waits in the calling
+   * worker's outbox until the frame ends, even when `ctx` is the running
+   * context. So it must be due in a later frame; a delay of at least the
+   * lookahead always is.
    *
    * It returns no handle, so the event cannot be cancelled. A handle may only
    * be used on its event's own context, and the caller usually runs on another
    * one.
    *
-   * @param sender  Context that sends the event: while the engine runs, the
-   *                running context; between runs, any context.
+   * @param sender  Context whose clock times the event and whose counter
+   *                orders it among events due at the same time: while the
+   *                engine runs, the running context (not checked); between
+   *                runs, any registered context.
    * @param ctx     Context that runs the event.
    * @param delay   Offset from the running event's time, or between runs from
    *                the stop time.
@@ -117,9 +119,6 @@ class Scheduler {
    * @param args    Arguments stored in the event and passed to `func` as
    *                rvalues (see `scheduleAfter`).
    *
-   * @throw std::invalid_argument if `sender` is null or, while the engine
-   *        runs, is not the running context, or if `ctx` is not registered
-   *        here.
    * @throw std::runtime_error if the event time overflows, if while the
    *        engine runs the event would be due before the end of the current
    *        frame, or if called during a run from outside the PDES pool.
@@ -148,7 +147,7 @@ class Scheduler {
    * @param func    Callable, function pointer or member-function pointer.
    * @param args    Arguments stored in the event and passed to `func`.
    *
-   * @throw std::invalid_argument or std::runtime_error as for `Duration`.
+   * @throw std::runtime_error as for `Duration`.
    */
   template <typename TFunc, typename... TArgs>
   void scheduleRemote(
@@ -167,22 +166,13 @@ class Scheduler {
 
   uint64_t getTotalEvents();
 
-  /**
-   * Return the time where the last `run()` stopped: 0 before the first run.
-   * While the engine runs, read the time from a context (`SimContext::now()`).
-   *
-   * @return  The stop time.
-   *
-   * @throw std::logic_error if called while the engine runs.
-   */
-  Time timeNow();
-
   void run();
 
   /**
-   * Run for `time`, a span from `timeNow()` held in a `Time`, not up to `time`
-   * as a point. Zero runs until no events are left, like `run()`. To stop at
-   * a point, use `runUntil`.
+   * Run for `time`, a span from where the last run stopped
+   * (`getLastEventTimeFs()`) held in a `Time`, not up to `time` as a point.
+   * Zero runs until no events are left, like `run()`. To stop at a point, use
+   * `runUntil`.
    *
    * @param time  Span to run for.
    *
@@ -192,18 +182,18 @@ class Scheduler {
   void run(const Time time);
 
   /**
-   * Run every event timed before `end`, then leave `timeNow()` at `end`
-   * whether or not events remain. An event timed exactly at `end` stays
-   * pending for the next run, and `end == timeNow()` runs nothing, unlike
-   * `run(Time(0))`.
+   * Run every event timed before `end`, then stop at `end`
+   * (`getLastEventTimeFs()` returns it) whether or not events remain. An event
+   * timed exactly at `end` stays pending for the next run, and an `end` equal
+   * to where the last run stopped runs nothing, unlike `run(Time(0))`.
    *
    * NOTE: A pause request, a breakpoint or `stop()` ends the run early and can
-   * leave `timeNow()` short of `end`. Has no effect while the engine is
-   * running.
+   * stop it short of `end`. Has no effect while the engine is running.
    *
    * @param end  Absolute simulated time to stop at.
    *
-   * @throw std::invalid_argument if `end` is before `timeNow()`.
+   * @throw std::invalid_argument if `end` is before where the last run
+   *        stopped.
    * @throw std::runtime_error if `end` reaches 2^64 - 1 fs, or the first
    *        exception an event threw.
    */
@@ -249,10 +239,11 @@ class Scheduler {
   // Whether the engine is currently not running.
   bool isNotRunning() const;
 
-  // Time of the last executed event in femtoseconds. Reads the engine's
-  // lastEventTimeFs_ under startStopMutex_ (shared), so it is safe to call from
-  // any thread (including a controller thread outside the engine) without
-  // racing run().
+  // The time the engine has reached, in femtoseconds: between runs, where the
+  // last run stopped (0 before the first run); during a run, the latest event
+  // time of the frames already finished. Safe to call from any thread
+  // (including a controller thread outside the engine) without racing run().
+  // An event reads its own time from its context (`SimContext::now()`).
   uint64_t getLastEventTimeFs() const;
 
   // Prints each PDES worker thread's CPU time across its contexts to stdout

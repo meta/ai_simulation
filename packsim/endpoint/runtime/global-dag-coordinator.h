@@ -75,8 +75,6 @@ class GlobalDagCoordinator {
    *                   of the DAG has arrived, unless no DAG needs another
    *                   iteration.
    *
-   * @throw std::invalid_argument If, during a run, `context` is not the
-   *        running context.
    * @throw std::runtime_error If `dagId` is not a DAG of this coordinator.
    *        When the arrival is processed, on the coordinator's context, if
    *        `context` is not a node of the DAG, already arrived in this

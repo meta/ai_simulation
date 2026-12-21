@@ -74,11 +74,11 @@ struct SimScheduleOn {
   /**
    * Suspend the coroutine and schedule its resumption on `targetCtx` via
    * `currentCtx->scheduleNextFrame` (adds engine lookahead delay to avoid
-   * causality paradoxes). A scheduler error (bad_alloc, or a `currentCtx`
-   * that is not the running context) escapes this `noexcept` boundary and
-   * terminates the process (see SimTask.h, "Error model"). The lookahead is
-   * always positive: `PdesEngine` rejects 0 when it is constructed or set
-   * (see `PdesEngine.SetLookaheadTimeRejectsZero`).
+   * causality paradoxes). Scheduler OOM (bad_alloc from `scheduleNextFrame`)
+   * escapes this `noexcept` boundary and terminates the process (see
+   * SimTask.h, "Error model"). The lookahead is always positive: `PdesEngine`
+   * rejects 0 when it is constructed or set (see
+   * `PdesEngine.SetLookaheadTimeRejectsZero`).
    *
    * @param h        Handle to the suspended coroutine frame.
    */

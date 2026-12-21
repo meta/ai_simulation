@@ -136,7 +136,8 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
    * Frames are one lookahead long, so during a run the event runs in the frame
    * after the caller's. That is the earliest frame in which a context may
    * receive an event from another context. Until the current frame ends, the
-   * event waits in the caller's outbox (see `Scheduler::scheduleRemote`).
+   * event waits in the calling worker's outbox (see
+   * `Scheduler::scheduleRemote`).
    *
    * This coordinates events across all ranks of a collective without causality
    * paradoxes: one rank (rank 0, for example) acts as leader and the others
@@ -156,8 +157,7 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
    *                     never by non-const reference (see
    *                     `Scheduler::scheduleAfter`).
    *
-   * @throw std::invalid_argument or std::runtime_error as `scheduleRemote`
-   *        does.
+   * @throw std::runtime_error as `scheduleRemote` does.
    */
   template <typename TFunc, typename... TArgs>
   void
@@ -178,10 +178,10 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
    * this context only. Every context shares the same scheduler, and another
    * worker may be writing the cache lines of `destination`.
    *
-   * While the engine runs, the event waits in an outbox until the frame ends,
-   * even when `destination` is this context. So it must be due in a later
-   * frame; a delay of at least one lookahead always is. Between runs, it goes
-   * straight into `destination`'s queue.
+   * While the engine runs, the event waits in the calling worker's outbox
+   * until the frame ends, even when `destination` is this context. So it must
+   * be due in a later frame; a delay of at least one lookahead always is.
+   * Between runs, it goes straight into `destination`'s queue.
    *
    * It returns no handle, so the event cannot be cancelled.
    *
@@ -192,9 +192,6 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
    * @param args         Arguments stored in the event and passed to `func` as
    *                     rvalues (see `Scheduler::scheduleAfter`).
    *
-   * @throw std::invalid_argument if, while the engine runs, this context is
-   *        not the running one, or if `destination` is not registered with
-   *        this context's scheduler.
    * @throw std::runtime_error if the event time overflows, if while the
    *        engine runs the event would be due before the end of the current
    *        frame, or if called during a run from outside the PDES pool.
@@ -221,8 +218,7 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
    * @param func         Callable, function pointer or member-function pointer.
    * @param args         Arguments stored in the event and passed to `func`.
    *
-   * @throw std::invalid_argument or std::runtime_error as the `Duration`
-   *        overload does.
+   * @throw std::runtime_error as the `Duration` overload does.
    */
   template <typename TFunc, typename... TArgs>
   void scheduleRemote(

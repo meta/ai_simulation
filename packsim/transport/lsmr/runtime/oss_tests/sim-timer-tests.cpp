@@ -119,7 +119,7 @@ TEST_F(SimTimerTest, TimeoutsDueTogetherFireInTheOrderArmed) {
       << "PackSim orders events due together by when they were scheduled";
 }
 
-TEST_F(SimTimerTest, ATimeoutArmedBeforeTheRunFiresAfterOneArmedDuringIt) {
+TEST_F(SimTimerTest, TimeoutsDueTogetherFireInArmOrderAcrossRunStart) {
   Callback armedBefore = recorder("armedBefore");
   Callback armedDuring = recorder("armedDuring");
   // Both are due at 5 us: one armed now, while the engine is stopped, and one
@@ -129,9 +129,8 @@ TEST_F(SimTimerTest, ATimeoutArmedBeforeTheRunFiresAfterOneArmedDuringIt) {
       Time::fromUs(1), [&] { timers_.scheduleTimeout(4us, &armedDuring); });
   scheduler_.run();
   EXPECT_EQ(
-      firedNames(), (std::vector<std::string>{"armedDuring", "armedBefore"}))
-      << "a timeout armed while the engine is stopped fires after every "
-         "timeout due at the same instant that was armed while it runs";
+      firedNames(), (std::vector<std::string>{"armedBefore", "armedDuring"}))
+      << "timeouts armed on the same context keep their arming order";
 }
 
 TEST_F(SimTimerTest, ACallbackThatRearmsItselfFiresAgainLater) {

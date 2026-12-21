@@ -156,8 +156,7 @@ TEST_F(DcqcnIdleTimersTest, TimersStopOnceBackAtLineRate) {
   const uint32_t numTicks = cc_->numRateIncreaseEvents();
   EXPECT_EQ(cc_->currentRate(), expectedRateAfterTicks(numTicks));
   EXPECT_EQ(cc_->currentRate().getBps(), lineRate_.getBps() - 1);
-  EXPECT_EQ(
-      scheduler_.timeNow(), Time::fromUs(kRateIncreasePeriodUs * numTicks));
+  EXPECT_EQ(simCtx_.now(), Time::fromUs(kRateIncreasePeriodUs * numTicks));
 }
 
 TEST_F(DcqcnIdleTimersTest, TimersAlsoStopAtAnOddLineRate) {
@@ -220,7 +219,7 @@ TEST_F(DcqcnIdleTimersTest, CnpAfterTheStopStartsTheTimersAgain) {
   makeController(/*timersRunWhileLimited=*/true);
   cutThenGoIdle();
   scheduler_.run();
-  const Time stoppedAt = scheduler_.timeNow();
+  const Time stoppedAt = simCtx_.now();
   const DataRate rateAtStop = cc_->currentRate();
   const double alphaAtStop = cc_->alpha();
 

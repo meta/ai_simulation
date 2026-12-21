@@ -195,8 +195,7 @@ class SimBarrier : public std::enable_shared_from_this<SimBarrier> {
      * capture (SBO usually covers a single coroutine_handle, but is
      * implementation-defined) and (2) scheduleNextFrame's internal
      * allocation. DMPSCQueue is pre-allocated at construction and
-     * does not allocate per-enqueue. A dispatcher whose `participantCtx` is
-     * not the running context also terminates: scheduleNextFrame throws.
+     * does not allocate per-enqueue.
      *
      * @param h  Handle to the suspended coroutine frame.
      */

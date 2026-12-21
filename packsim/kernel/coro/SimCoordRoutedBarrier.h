@@ -223,9 +223,8 @@ class SimCoordRoutedBarrier {
     }
 
     /**
-     * Suspend and post arrival to coord. Terminates on a scheduler error
-     * (bad_alloc, or a `participantCtx` that is not the running context; see
-     * SimTask.h, "Error model"); `noexcept` means `std::terminate` runs at
+     * Suspend and post arrival to coord. Terminates on scheduler OOM
+     * (see SimTask.h, "Error model"); `noexcept` means `std::terminate` runs at
      * the failing site before any destructor would observe a partial
      * state (`inFlight_` incremented but no postArrival queued).
      *

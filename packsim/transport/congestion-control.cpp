@@ -404,9 +404,6 @@ void DcqcnCongestionControl::openCutWindow() {
 
 // [M] An alpha update due at the window's end runs before the cut: its tick
 // was scheduled before this event ran, so it runs before a cut scheduled now.
-// Not so for a first tick armed before the run, as events scheduled then sort
-// after same-instant ones; it cannot tie with a window end unless the window
-// is shorter than rpDceTcpRtt.
 void DcqcnCongestionControl::endCutWindow() {
   cutWindowEvent_ =
       simCtx_->scheduleNow(&DcqcnCongestionControl::finishCutWindow, this);

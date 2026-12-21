@@ -28,10 +28,10 @@ TEST(SchedulerTest, ReadsWorkerCountOnceAtConstruction) {
   SimContext otherSecond(&other, 0u);
 
   // Registration is round-robin. Neither engine has run or rebalanced yet.
-  EXPECT_EQ(first.threadIdx.load(), 0u);
-  EXPECT_EQ(second.threadIdx.load(), 1u);
-  EXPECT_EQ(otherFirst.threadIdx.load(), 0u);
-  EXPECT_EQ(otherSecond.threadIdx.load(), 0u);
+  EXPECT_EQ(first.assignedThreadIdx, 0u);
+  EXPECT_EQ(second.assignedThreadIdx, 1u);
+  EXPECT_EQ(otherFirst.assignedThreadIdx, 0u);
+  EXPECT_EQ(otherSecond.assignedThreadIdx, 0u);
 }
 
 // Exercises the Scheduler pause/breakpoint pass-throughs, which delegate to

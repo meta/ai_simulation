@@ -35,7 +35,8 @@ struct RawEvent {
   // 8 bytes
   uint64_t timeFs = 0;
 
-  // Index of context that scheduled this event, for consistent sorting
+  // Orders events due at the same time: the index of the context whose counter
+  // numbered this event, then that counter's value (see setSortId()).
   // 8 bytes
   uint64_t sortId = 0;
 

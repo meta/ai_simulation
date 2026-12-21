@@ -67,11 +67,6 @@ uint64_t Scheduler::getTotalEvents() {
   return engine_.getEventsExecuted();
 }
 
-Time Scheduler::timeNow() {
-  const auto timeFs = engine_.nowFs();
-  return Time(timeFs);
-}
-
 void Scheduler::run() {
   engine_.run();
 }
@@ -81,12 +76,12 @@ void Scheduler::run(const Time time) {
 }
 
 void Scheduler::runUntil(const Time end) {
-  // While the engine runs, run() does nothing and timeNow() throws, so return
-  // before reading it.
+  // While the engine runs, run() does nothing, and the engine's time is not
+  // the calling event's time, so return before reading it.
   if (!isNotRunning()) {
     return;
   }
-  const Time now = timeNow();
+  const Time now(getLastEventTimeFs());
   if (end < now) {
     throw std::invalid_argument(
         fmt::format(

@@ -238,8 +238,8 @@ on `main` has the detail.
   no handle: `PdesEngine::scheduleRemote(sender, context, delayFs, ...)`,
   `Scheduler::scheduleRemote(sender, ctx, delay, ...)`, and
   `SimContext::scheduleRemote(destination, delay, ...)`, which is called on the
-  sending context. During a run, the sender must be the running context; the
-  engine throws `std::invalid_argument` otherwise.
+  sending context. The sender's clock times the event; during a run, name the
+  running context.
 - `packsim/examples/make_example_config.py`, the Python script that writes
   `packsim/examples/incast-2host.json`, using nothing beyond the standard
   library.
@@ -432,8 +432,10 @@ on `main` has the detail.
   sequence number and WRITE fields, and whether the bytes start the message;
   an override must change with it.
 - Register a bare `SimulationContext` with `registerContext()` before scheduling
-  on it. `scheduleAfter()` throws `std::invalid_argument` for an unregistered
-  destination. `SimContext` already registers itself at construction.
+  on it. In debug builds, `scheduleAfter()` and `scheduleRemote()` abort when
+  the context that runs the event is not registered with the engine.
+  `SimContext` already registers itself at construction. Registration sets the
+  context's clock to the time the engine has reached.
 - `PdesEngine::registerContext()` and `Scheduler::registerContext()` abort on a
   second registration of a context, even with the same engine. A second
   registration with the same engine used to do nothing, and one with another
@@ -449,8 +451,8 @@ on `main` has the detail.
   64 and outnumber the rest, when the engine drops them all at the start of a
   frame. This bounds the dead events that a timer leaves behind when it is
   restarted by cancelling and rescheduling its event. Results do not change.
-  In every build, `cancel()` aborts when a context cancels another context's
-  event during a run.
+  In every build, `cancel()` aborts when a worker thread cancels an event of a
+  context it is not running.
 - A `Scheduler::EventHandle` now ends when its event starts running: inside the
   event's own callback, `isActive()` returns false, `getEventTimeFs()` returns
   0 and `cancel()` does nothing.
@@ -460,10 +462,10 @@ on `main` has the detail.
   on the running context, and throw `std::invalid_argument` for any other, so
   every handle they return is active. To schedule on another context, use
   `scheduleRemote()`. It returns no handle, so the event cannot be cancelled.
-  During a run, a remote event waits in the caller's outbox until the frame
-  ends, even when its context is the running one, so it must be due in a later
-  frame; a delay of one lookahead always is. Between runs, both calls reach any
-  context. `EthernetChannel::scheduleRemoteReceive()` and
+  During a run, a remote event waits in the calling worker's outbox until the
+  frame ends, even when its context is the running one, so it must be due in a
+  later frame; a delay of one lookahead always is. Between runs, both calls
+  reach any context. `EthernetChannel::scheduleRemoteReceive()` and
   `EthernetChannel::sendPacket()` return nothing. When a channel's ports run on
   different contexts, `sendPacket()` accepts only the other port as `dst`.
 - `SimContext::scheduleRemote(func, args...)` is now
@@ -478,10 +480,13 @@ on `main` has the detail.
   given, and `CollectiveBarrier::arrive()` from an event of its rank's
   context. That context now sends the arrival, except in `SimBarrier`, where
   it sends every participant's resume if its participant arrives last.
-- `Scheduler::timeNow()` and `PdesEngine::nowFs()` without a context return the
-  time where the last run stopped, and throw `std::logic_error` during a run;
-  read the time from a context instead (`SimContext::now()`).
-  `PackSimSimulation::workloadRankComplete()` takes the node's completion time.
+- `PackSimSimulation::workloadRankComplete()` takes the node's completion time.
+- Events that a context schedules on itself, and events put into it before or
+  between runs, run in the order they were scheduled when they are due at the
+  same time. A remote event sent during a run still sorts by its sender. An
+  event scheduled before or between runs used to run after every event its
+  context scheduled during a run for the same time.
+- `SimulationContext::threadIdx` is now `assignedThreadIdx`, a plain `size_t`.
 - `SimpleNicDatapath` can no longer be copied or moved, since it may hold the
   event that ends a busy period; hold it by pointer.
 - `RoceSocketBase::ackRcvd` takes the receive credit the ACK carries, and
@@ -495,13 +500,12 @@ on `main` has the detail.
   moves contexts between worker threads, and `--pdes_rebalance_seconds`,
   `--pdes_rebalance_ratio` and `--pdes_integrate_balance` have no effect; the
   three flags apply only with work sharing off. Results do not change.
-- Scheduling an event on a context other than the running one, or on any
-  context between runs, no longer reads that context's clock. It throws when
-  the event is before the start of the next frame, which between runs is the
-  time the engine has reached (`getLastEventTimeFs()`); it used to throw only
-  when the event was before that context's clock, which another worker may be
-  advancing. An event at least the lookahead time after the event that
-  schedules it is always accepted.
+- Scheduling an event on another context no longer reads that context's
+  clock, which another worker may be advancing: a remote event counts its delay
+  from its sender's clock. It throws when the event is before the end of the
+  current frame, and no longer when it is before that context's clock. An
+  event at least the lookahead time after the event that schedules it is
+  always accepted.
 - A congestion control may set its own TSO floor
   (`TcpCongestionOps::getMinTsoSegs`), used in place of
   `net.ipv4.tcp_min_tso_segs`. GLIDE sets it to one segment more than fits
@@ -541,6 +545,12 @@ on `main` has the detail.
 
 ### Removed
 
+- `RunningContext`. Code that needs the running context takes it as an
+  argument and reads the time from it (`SimContext::now()`).
+- `Scheduler::timeNow()`, and `PdesEngine::nowFs()` with or without a context.
+  Between runs, `Scheduler::getLastEventTimeFs()` returns where the last run
+  stopped; an event reads its own time from its context (`SimContext::now()` or
+  `SimulationContext::nowFs()`).
 - `Scheduler::EventHandle::isValid()` (`Event::isValid()` in
   `packsim/kernel/pdes/Event.h`). Call `isActive()`, which returns the same
   value.

@@ -50,7 +50,7 @@ TEST(EventDeathTest, CancelFromAnotherContextAborts) {
       {
         auto pdes = PdesEngine(/* lookaheadTimeFs= */ 100, /* numThreads= */ 1);
         SimulationContext canceller;
-        SimulationContext target;
+        SimulationContext target("target");
         pdes.registerContext(&canceller);
         pdes.registerContext(&target);
         const Event event =
@@ -59,7 +59,38 @@ TEST(EventDeathTest, CancelFromAnotherContextAborts) {
             &canceller, /* delayFs= */ 10, [&event]() { event.cancel(); });
         pdes.run();
       },
-      "cancelled an event of context");
+      "cancelled an event of context target.*which it is not running");
+}
+
+// The registration checks exist only in debug builds. In other builds
+// EXPECT_DEBUG_DEATH runs the statement in the test process, where the event
+// waits in the context's queue until the context is destroyed.
+TEST(
+    EventDeathTest,
+    ScheduleAfterOnAContextOfAnotherEngineAbortsInDebugBuilds) {
+  // NOLINTNEXTLINE(facebook-gtest-expect-death)
+  EXPECT_DEBUG_DEATH(
+      {
+        SimulationContext context("foreign");
+        PdesEngine owner(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
+        PdesEngine other(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
+        owner.registerContext(&context);
+        other.scheduleAfter(&context, /* delayFs= */ 0, []() {});
+      },
+      "Context foreign is not registered with this engine");
+}
+
+TEST(EventDeathTest, ScheduleRemoteToAnUnregisteredContextAbortsInDebugBuilds) {
+  // NOLINTNEXTLINE(facebook-gtest-expect-death)
+  EXPECT_DEBUG_DEATH(
+      {
+        SimulationContext sender("sender");
+        SimulationContext stranger("stranger");
+        PdesEngine pdes(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
+        pdes.registerContext(&sender);
+        pdes.scheduleRemote(&sender, &stranger, /* delayFs= */ 10, []() {});
+      },
+      "Context stranger is not registered with this engine");
 }
 
 } // namespace packsim::pdes

@@ -359,14 +359,10 @@ TEST_F(SimDelayTest, CancellableZeroDelayCancelScheduledBeforeTaskIsNoOp) {
 // (cancel at t=50 vs resume at t=100); this test covers the same-tick
 // variant where PDES insertion-order tie-break is in play.
 //
-// Why a wrapper event: pre-run scheduleNow uses kDefaultCtxIdx for sortId
-// (largest possible value), but in-running ctx-shortcut scheduling uses
-// ctx->ctxIdx (small). Mixing them means in-running events always tie-break
-// before pre-run events. To exercise "cancel runs before same-tick resume",
-// both must be scheduled from the same in-running context so they share
-// the in-context ctxIdx and tie-break by nextEventId. The wrapper schedules
-// cancel first (sortId N), then runs task() which schedules resume via
-// await_suspend's in-context shortcut (sortId N+1) — cancel pops first.
+// The wrapper event schedules the cancel first and then starts task(), whose
+// await_suspend schedules the resume. Events of one context due at the same
+// time run in the order they were scheduled, so the cancel runs first, while
+// the resume is still queued.
 TEST_F(SimDelayTest, CancellableZeroDelayCancelAfterTaskArmsIt) {
   Scheduler scheduler;
   SimContext ctx(&scheduler, "zero-cancel-after", 0, nullptr);

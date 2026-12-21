@@ -23,8 +23,7 @@ namespace packsim::lsmr {
  * Runs one host's lsmr timeouts as events on the host's context. A timeout
  * fires once its delay has passed in simulated time, never inside the call
  * that armed it. Timeouts due at the same instant fire in the order they were
- * armed, except that one armed while the engine is stopped fires after every
- * one armed while it runs.
+ * armed, whether before or during a run.
  *
  * Limitation: lsmr's Timer interface passes each delay in whole microseconds,
  * and lsmr rounds its pacing waits and retransmission timeouts up to a whole
