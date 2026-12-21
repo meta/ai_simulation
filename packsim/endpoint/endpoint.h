@@ -68,24 +68,6 @@ class Endpoint : public FlexNode, public IPortObserver {
       uint8_t queue,
       packsim::switches::thrift::PacketDropReason reason) override;
 
-  /**
-   * Handle packet drops on the receive path (BER, channel down).
-   *
-   * Packets dropped on receive shouldn't trigger retransmission logic on this
-   * endpoint - the sender should handle it. These drops are ignored at the
-   * endpoint level.
-   *
-   * @param ethPort  The port where the drop occurred.
-   * @param pkt      The packet that was dropped.
-   * @param queue    The queue where the drop occurred.
-   * @param reason   The reason the drop occurred.
-   */
-  void onPacketDroppedOnReceive(
-      EthernetPort& ethPort,
-      const PacketPtr& pkt,
-      uint8_t queue,
-      packsim::switches::thrift::PacketDropReason reason) override;
-
   void onPacketRcvd(EthernetPort& ethPort, const PacketPtr& pkt) override;
 
   void addPort(

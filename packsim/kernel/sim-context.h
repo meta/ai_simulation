@@ -235,11 +235,6 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
     return scheduler_->getLookaheadTime();
   }
 
-  // The shared scheduler driving this context (one per simulation).
-  Scheduler* getScheduler() const {
-    return scheduler_;
-  }
-
   Random random;
   std::atomic_uint_fast64_t dataRcvd{0};
   std::atomic_uint_fast64_t dataRcvdExpected{0};

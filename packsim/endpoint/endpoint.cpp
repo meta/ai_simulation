@@ -645,36 +645,11 @@ bool Endpoint::isEgressPortLive(const uint16_t egressPort) const {
 }
 
 void Endpoint::onPacketDroppedOnSend(
-    EthernetPort& ethPort,
+    EthernetPort& /* ethPort */,
     const PacketPtr& pkt,
     uint8_t /* queue */,
-    packsim::switches::thrift::PacketDropReason reason) {
+    packsim::switches::thrift::PacketDropReason /* reason */) {
   transport_->onPacketDropped(pkt);
-  simCtx_->getScheduler()->onPacketDropped(
-      DropEvent{
-          getName(),
-          getFlexId(),
-          ethPort.getPortNum(),
-          reason,
-          &pkt,
-          ethPort.getTotalQueueLength(),
-          simCtx_->nowFs()});
-}
-
-void Endpoint::onPacketDroppedOnReceive(
-    EthernetPort& ethPort,
-    const PacketPtr& pkt,
-    uint8_t /* queue */,
-    packsim::switches::thrift::PacketDropReason reason) {
-  simCtx_->getScheduler()->onPacketDropped(
-      DropEvent{
-          getName(),
-          getFlexId(),
-          ethPort.getPortNum(),
-          reason,
-          &pkt,
-          ethPort.getTotalQueueLength(),
-          simCtx_->nowFs()});
 }
 
 namespace {

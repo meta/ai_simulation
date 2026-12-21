@@ -526,6 +526,12 @@ on `main` has the detail.
 
 ### Removed
 
+- `SimContext::getScheduler()` in `packsim/kernel/sim-context.h`. Code that
+  runs on a context schedules through `SimContext`, and whatever owns the
+  simulation keeps its `Scheduler`.
+- `DropEvent`, `Scheduler::setOnPacketDroppedCallback()` and
+  `Scheduler::onPacketDropped()` in `packsim/kernel/scheduler.h`. Nothing
+  outside tests subscribed.
 - `LsmrProtocolConfig.rfc6298FirstRttSample` in
   `packsim/transport/lsmr/if/lsmr_config.thrift`. The lsmr transport always
   seeds a flow's RTT estimates from its first sample, as the field's default

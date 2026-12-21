@@ -27,7 +27,6 @@
 
 // @oss-disable
 #include "packsim/kernel/device-id.h"
-#include "packsim/kernel/scheduler.h"
 #include "packsim/link-layer/cbfc/cbfc.h"
 #include "packsim/link-layer/eth-port.h"
 #include "packsim/packet/base.h"
@@ -474,16 +473,6 @@ void FbSwitch::onPacketDroppedOnSend(
       outPort,
       outQueue,
       pktBytes);
-
-  simCtx_->getScheduler()->onPacketDropped(
-      DropEvent{
-          name_,
-          flexId_,
-          outPort,
-          reason,
-          &pkt,
-          ethPort.getTotalQueueLength(),
-          simCtx_->nowFs()});
 }
 
 void FbSwitch::onPacketDroppedOnReceive(
@@ -513,16 +502,6 @@ void FbSwitch::onPacketDroppedOnReceive(
       name_,
       port,
       pktBytes);
-
-  simCtx_->getScheduler()->onPacketDropped(
-      DropEvent{
-          name_,
-          flexId_,
-          port,
-          reason,
-          &pkt,
-          ethPort.getTotalQueueLength(),
-          simCtx_->nowFs()});
 }
 
 void FbSwitch::packetMarked(

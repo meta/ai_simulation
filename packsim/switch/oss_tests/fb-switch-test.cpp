@@ -7,7 +7,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -710,108 +709,6 @@ TEST_F(FbSwitchTest, TestEnableFatalOnDropIncludesBufStateDiagnostics) {
           HasSubstr(fmt::format("inPort={}", f.kInPort)),
           HasSubstr(fmt::format("outPort={}", f.kOutPort)))))
       << "Fatal-on-drop must include buffer state diagnostics";
-}
-
-TEST_F(FbSwitchTest, ReceiveDropNotifiesSchedulerObserver) {
-  auto const lpmTable = FbSwitchTestHelpers::createMinimalLpmTable();
-  auto const topology = FbSwitchTestHelpers::createMinimalTopology();
-  packsim::FlexNodeParams const params{
-      simContext_.get(), switchName_, flexDeviceId_, &lpmTable, &topology};
-  auto testSwitch = std::make_unique<TestFbSwitch>(params, &switchConfig_);
-
-  std::unique_ptr<packsim::EthernetPort> mockPort =
-      std::make_unique<MockEthernetPort>(simContext_.get());
-  auto* mockPortPtr = mockPort.get();
-  packsim::FlexDeviceId const partnerDeviceId({7, 8, 9});
-  testSwitch->addPort(mockPort.get(), partnerDeviceId, 0, 0);
-  testSwitch->adoptPort(mockPort);
-
-  // deviceName/pkt are valid only during the callback; copy the fields out.
-  std::optional<std::string> gotDevice;
-  std::optional<packsim::FlexDeviceId> gotDeviceId;
-  std::optional<uint32_t> gotPort;
-  std::optional<packsim::switches::thrift::PacketDropReason> gotReason;
-  std::optional<uint32_t> gotQueueDepth;
-  scheduler_->setOnPacketDroppedCallback([&](const packsim::DropEvent& e) {
-    gotDevice = std::string(e.deviceName);
-    gotDeviceId = e.deviceId;
-    gotPort = e.port;
-    gotReason = e.reason;
-    gotQueueDepth = e.queueDepthBytes;
-  });
-
-  // Receive-path drops skip buffer accounting (no wredDrop).
-  auto pkt = packsim::createPacket<packsim::PacketType::IPV6>(1000);
-  testSwitch->onPacketDroppedOnReceive(
-      *mockPortPtr,
-      pkt,
-      /*queue=*/0,
-      packsim::switches::thrift::PacketDropReason::LINK_ERROR);
-
-  ASSERT_TRUE(gotDevice.has_value());
-  EXPECT_EQ(*gotDevice, switchName_);
-  EXPECT_EQ(*gotDeviceId, flexDeviceId_);
-  EXPECT_EQ(*gotPort, mockPortPtr->getPortNum());
-  EXPECT_EQ(
-      *gotReason, packsim::switches::thrift::PacketDropReason::LINK_ERROR);
-  EXPECT_EQ(*gotQueueDepth, mockPortPtr->getTotalQueueLength());
-}
-
-TEST_F(FbSwitchTest, SendDropNotifiesSchedulerObserver) {
-  auto const lpmTable = FbSwitchTestHelpers::createMinimalLpmTable();
-  packsim::FlexNodeParams const params{
-      simContext_.get(), switchName_, flexDeviceId_, &lpmTable, nullptr};
-  auto testSwitch = std::make_unique<TestFbSwitch>(params, &switchConfig_);
-
-  std::unique_ptr<packsim::EthernetPort> mockPort =
-      std::make_unique<MockEthernetPort>(simContext_.get());
-  auto* mockPortPtr = mockPort.get();
-  mockPortPtr->setPortNum(0);
-
-  // Send-path drops run through wredDrop, which removes buffer cells, so the
-  // packet must first be admitted into the ingress buffer with matching keys.
-  packsim::FlexDeviceId const sourceId({1, 2, 3});
-  packsim::FlexDeviceId const destinationId({4, 5, 6});
-  packsim::IPConnection const connection{sourceId, destinationId};
-  auto packet = FbSwitchTestHelpers::createTestPacketWithConnection(
-      connection, /*portNum=*/1);
-  packet->tag.pg = 2;
-
-  constexpr uint8_t queue = 2;
-  uint16_t const inPort = packet->tag.port;
-  uint8_t const inQueue = packet->tag.pg;
-  uint32_t const expectedBytes = packet->getSize();
-  auto const bufIdx = testSwitch->getBuff(inPort, mockPortPtr->getPortNum());
-  testSwitch->ingressBufs_.at(bufIdx).admitPacket(
-      inPort, inQueue, expectedBytes);
-
-  // deviceName/pkt are valid only during the callback; copy the fields out.
-  std::optional<std::string> gotDevice;
-  std::optional<packsim::FlexDeviceId> gotDeviceId;
-  std::optional<uint32_t> gotPort;
-  std::optional<packsim::switches::thrift::PacketDropReason> gotReason;
-  std::optional<uint32_t> gotQueueDepth;
-  scheduler_->setOnPacketDroppedCallback([&](const packsim::DropEvent& e) {
-    gotDevice = std::string(e.deviceName);
-    gotDeviceId = e.deviceId;
-    gotPort = e.port;
-    gotReason = e.reason;
-    gotQueueDepth = e.queueDepthBytes;
-  });
-
-  testSwitch->onPacketDroppedOnSend(
-      *mockPortPtr,
-      packet,
-      queue,
-      packsim::switches::thrift::PacketDropReason::BUFFER_FULL);
-
-  ASSERT_TRUE(gotDevice.has_value());
-  EXPECT_EQ(*gotDevice, switchName_);
-  EXPECT_EQ(*gotDeviceId, flexDeviceId_);
-  EXPECT_EQ(*gotPort, mockPortPtr->getPortNum());
-  EXPECT_EQ(
-      *gotReason, packsim::switches::thrift::PacketDropReason::BUFFER_FULL);
-  EXPECT_EQ(*gotQueueDepth, mockPortPtr->getTotalQueueLength());
 }
 
 // The credited receive buffer is per port, not per switch:

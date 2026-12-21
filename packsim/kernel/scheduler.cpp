@@ -12,7 +12,6 @@
 #include <stdexcept>
 
 #include <fmt/format.h>
-#include <folly/logging/xlog.h>
 #include <folly/system/HardwareConcurrency.h>
 #include <gflags/gflags.h>
 
@@ -158,24 +157,6 @@ uint64_t Scheduler::getLastEventTimeFs() const {
 
 void Scheduler::printExitStats() const {
   engine_.printExitStats();
-}
-
-void Scheduler::setOnPacketDroppedCallback(const OnPacketDroppedCallback& cb) {
-  // The subscriber is read by onPacketDropped() during run(); replacing it is
-  // only safe while the engine is stopped. Enforce that documented contract so
-  // a concurrent set during a run fails fast instead of racing.
-  XCHECK(isNotRunning()) << "setOnPacketDroppedCallback must only be called "
-                            "while the engine is stopped";
-  onPacketDropped_ = cb;
-}
-
-void Scheduler::onPacketDropped(const DropEvent& event) {
-  // No subscriber is the normal configuration: nothing in the simulator
-  // subscribes (tests do, as a debugger's drop breakpoint would), so each drop
-  // is otherwise just counted at its site.
-  if (onPacketDropped_) {
-    onPacketDropped_(event);
-  }
 }
 
 } // namespace packsim

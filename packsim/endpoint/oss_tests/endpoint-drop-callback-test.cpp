@@ -6,8 +6,6 @@
  */
 
 #include <memory>
-#include <optional>
-#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -123,34 +121,12 @@ class EndpointPacketDropTest : public ::testing::Test {
     ethPort_ = std::make_unique<EthernetPort>(&simCtx_, "100Gbps");
   }
 
-  // Fields captured from the most recent onPacketDropped. deviceName is copied
-  // out because DropEvent's view is valid only during the callback.
-  struct CapturedDrop {
-    std::optional<std::string> device;
-    std::optional<FlexDeviceId> deviceId;
-    std::optional<uint32_t> port;
-    std::optional<packsim::switches::thrift::PacketDropReason> reason;
-    std::optional<uint32_t> queueDepth;
-  };
-
-  // Record the next scheduler-notified drop into drop_.
-  void captureDrops() {
-    scheduler_.setOnPacketDroppedCallback([this](const DropEvent& e) {
-      drop_.device = std::string(e.deviceName);
-      drop_.deviceId = e.deviceId;
-      drop_.port = e.port;
-      drop_.reason = e.reason;
-      drop_.queueDepth = e.queueDepthBytes;
-    });
-  }
-
   Scheduler scheduler_;
   SimContext simCtx_{&scheduler_, 0};
   std::unique_ptr<packsim::thrift::NicConfig> nicConfig_;
   std::unique_ptr<packsim::thrift::FlexTopology> topology_;
   std::unique_ptr<TestableEndpoint> endpoint_;
   std::unique_ptr<EthernetPort> ethPort_;
-  CapturedDrop drop_;
 };
 TEST_F(EndpointPacketDropTest, MultipleConsecutiveSendDrops) {
   auto mockTransport = static_cast<MockTransport*>(endpoint_->transport_.get());
@@ -224,42 +200,6 @@ TEST_F(EndpointPacketDropTest, SendDropAcceptsDifferentQueueIds) {
       packsim::switches::thrift::PacketDropReason::BUFFER_FULL);
 
   EXPECT_EQ(mockTransport->getPacketDroppedCallCount(), 3);
-}
-
-TEST_F(EndpointPacketDropTest, SendDropNotifiesSchedulerObserver) {
-  captureDrops();
-  auto pkt = createPacket<PacketType::IPV6>(1000);
-  endpoint_->onPacketDroppedOnSend(
-      *ethPort_,
-      pkt,
-      /*queue=*/0,
-      packsim::switches::thrift::PacketDropReason::BUFFER_FULL);
-
-  ASSERT_TRUE(drop_.device.has_value());
-  EXPECT_EQ(*drop_.device, endpoint_->getName());
-  EXPECT_EQ(*drop_.deviceId, endpoint_->getFlexId());
-  EXPECT_EQ(*drop_.port, ethPort_->getPortNum());
-  EXPECT_EQ(
-      *drop_.reason, packsim::switches::thrift::PacketDropReason::BUFFER_FULL);
-  EXPECT_EQ(*drop_.queueDepth, ethPort_->getTotalQueueLength());
-}
-
-TEST_F(EndpointPacketDropTest, ReceiveDropNotifiesSchedulerObserver) {
-  captureDrops();
-  auto pkt = createPacket<PacketType::IPV6>(1000);
-  endpoint_->onPacketDroppedOnReceive(
-      *ethPort_,
-      pkt,
-      /*queue=*/0,
-      packsim::switches::thrift::PacketDropReason::LINK_ERROR);
-
-  ASSERT_TRUE(drop_.device.has_value());
-  EXPECT_EQ(*drop_.device, endpoint_->getName());
-  EXPECT_EQ(*drop_.deviceId, endpoint_->getFlexId());
-  EXPECT_EQ(*drop_.port, ethPort_->getPortNum());
-  EXPECT_EQ(
-      *drop_.reason, packsim::switches::thrift::PacketDropReason::LINK_ERROR);
-  EXPECT_EQ(*drop_.queueDepth, ethPort_->getTotalQueueLength());
 }
 
 // The endpoint observes its ports for its transport: a port's channel state

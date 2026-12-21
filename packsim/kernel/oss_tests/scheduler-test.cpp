@@ -6,18 +6,14 @@
  */
 
 #include <set>
-#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
 
-#include "packsim/if/gen-cpp2/switches_types.h"
-#include "packsim/kernel/device-id.h"
 #include "packsim/kernel/oss_tests/PinPdesThreads.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
-#include "packsim/packet/ptr/PacketPtr.h"
 
 namespace packsim {
 
@@ -126,60 +122,6 @@ TEST(SchedulerTest, PauseRequestNotCarriedAcrossRuns) {
 
   sched.run();
   EXPECT_EQ(executed, (std::vector<uint64_t>{5, 15}));
-}
-
-TEST(SchedulerTest, OnPacketDroppedCallbackInvoked) {
-  Scheduler sched;
-  bool called = false;
-  std::string seenDevice;
-  sched.setOnPacketDroppedCallback([&](const DropEvent& event) {
-    called = true;
-    seenDevice = event.deviceName;
-  });
-
-  const PacketPtr pkt{};
-  const FlexDeviceId deviceId({0, 0, 0, 0, 0, 0, 0, 1});
-  // Named so the string deviceName binds to plainly outlives onPacketDropped().
-  const std::string deviceName = "RTSW_z0_r0";
-  sched.onPacketDropped(
-      DropEvent{
-          deviceName,
-          deviceId,
-          /*port=*/5,
-          switches::thrift::PacketDropReason::WRED,
-          &pkt,
-          /*queueDepthBytes=*/4096,
-          /*simTimeFs=*/1'000'000'000});
-
-  EXPECT_TRUE(called);
-  EXPECT_EQ(seenDevice, "RTSW_z0_r0");
-}
-
-TEST(SchedulerTest, OnPacketDroppedWithNoSubscriberIsNoOp) {
-  Scheduler sched;
-  // No subscriber registered: onPacketDropped must be a safe no-op, not a
-  // crash.
-  const PacketPtr pkt{};
-  const FlexDeviceId deviceId({0, 0, 0, 0, 0, 0, 0, 1});
-  const std::string deviceName = "RTSW_z0_r0";
-  sched.onPacketDropped(
-      DropEvent{
-          deviceName,
-          deviceId,
-          /*port=*/0,
-          switches::thrift::PacketDropReason::WRED,
-          &pkt,
-          /*queueDepthBytes=*/0,
-          /*simTimeFs=*/0});
-}
-
-TEST(SchedulerTest, SimContextReportsRegisteredScheduler) {
-  // A SimContext registers with the Scheduler it is constructed with and hands
-  // it back via getScheduler() — the bridge the endpoint uses to reach the
-  // sim-wide scheduler (getSimCtx()->getScheduler()) during a run.
-  Scheduler sched;
-  SimContext ctx(&sched, "ping-ctx");
-  EXPECT_EQ(ctx.getScheduler(), &sched);
 }
 
 } // namespace packsim
