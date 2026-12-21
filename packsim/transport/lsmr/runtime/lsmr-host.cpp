@@ -335,8 +335,10 @@ void LsmrHost::putOnWire(LsmrFrame frame) noexcept {
   }
 }
 
-void LsmrHost::setActivePortSet(uint16_t activePortSet) noexcept {
-  verbs_->setActivePortSet(activePortSet);
+void LsmrHost::setActivePortSet(uint16_t activePortSet) {
+  runLsmr([activePortSet](libsoftmetaroce::MetaRoceVerbs& verbs) {
+    verbs.setActivePortSet(activePortSet);
+  });
 }
 
 void LsmrHost::rethrowSendError() {

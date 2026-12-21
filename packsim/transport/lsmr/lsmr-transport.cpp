@@ -715,8 +715,6 @@ void LsmrTransport::updateActivePortSet() {
       activePortSet |= static_cast<uint16_t>(1u << index);
     }
   }
-  // Zero leaves selection unrestricted; down links still drop transmission
-  // attempts.
   host_->setActivePortSet(activePortSet);
 }
 

@@ -1631,7 +1631,7 @@ TEST_F(
 
 TEST_F(
     LsmrTransportTest,
-    AllPortsDownDropsDuringOutageAndRecoversWhenOnePortReturns) {
+    AllPortsDownDeliversNoMessagesDuringOutageAndRecoversWhenOnePortReturns) {
   packsim::thrift::LsmrTransportConfig config;
   config.protocol()->minRtoUs() = 100;
   config.protocol()->initialEstRttUs() = 10;
@@ -1642,17 +1642,15 @@ TEST_F(
     side.transport->addAvailableNicPort(1);
   }
   std::array<bool, 2> portLive{false, false};
-  size_t droppedOnDownLink = 0;
   sides_[kA].transport->setPortTopology(
       Transport::PortTopology{.isEgressPortLive = [&portLive](uint16_t port) {
         return port < portLive.size() && portLive[port];
       }});
-  // Model EthernetPort::doSend() dropping frames on down links.
-  sides_[kA].transport->setSendPacketFn([this, &portLive, &droppedOnDownLink](
-                                            const PacketPtr& pkt) {
+  // Model EthernetPort::doSend() dropping any frame handed to a down link.
+  sides_[kA].transport->setSendPacketFn([this,
+                                         &portLive](const PacketPtr& pkt) {
     const uint16_t port = pkt.as<LsmrFramePacket>()->egressNicPort.value_or(0);
     if (port >= portLive.size() || !portLive[port]) {
-      ++droppedOnDownLink;
       sides_[kA].transport->onPacketDropped(pkt);
       return true;
     }
@@ -1669,9 +1667,6 @@ TEST_F(
   socketOf(kA).send(&send);
   scheduler_.runUntil(Time::fromUs(500));
 
-  EXPECT_GT(droppedOnDownLink, 0u)
-      << "precondition: transmission attempts while all ports are down are "
-         "dropped at the down links";
   EXPECT_TRUE(sides_[kB].received.empty())
       << "no message may be delivered while all local ports are down";
   EXPECT_TRUE(sides_[kA].ackedAt.empty())

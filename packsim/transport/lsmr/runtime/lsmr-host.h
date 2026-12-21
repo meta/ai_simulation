@@ -269,8 +269,16 @@ class LsmrHost {
   [[nodiscard]] ibv_mr&
   registerMemory(void* FOLLY_NONNULL address, size_t length, int access);
 
-  // Update lsmr's local active-port bitmask (bit i is GID index i).
-  void setActivePortSet(uint16_t activePortSet) noexcept;
+  /**
+   * Updates lsmr's local active-port bitmask and runs any lsmr work the update
+   * schedules.
+   *
+   * @param activePortSet    The bitmask, where bit i is GID index i; e.g.
+   *                         0x1 marks only the first address's port live.
+   *
+   * @throw                  What runLsmr() throws.
+   */
+  void setActivePortSet(uint16_t activePortSet);
 
  private:
   // Tracks NIC-wide occupancy and pacing for one traffic class.
