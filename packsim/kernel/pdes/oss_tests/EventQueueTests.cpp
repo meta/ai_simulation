@@ -124,8 +124,8 @@ TEST(EventQueue, PopFrontEndsTheHandlesOfAnEventItHandsBackToRun) {
 
   queue.popFront();
 
-  EXPECT_FALSE(frontHandle.isValid());
-  EXPECT_TRUE(nextHandle.isValid());
+  EXPECT_FALSE(frontHandle.isActive());
+  EXPECT_TRUE(nextHandle.isActive());
 }
 
 TEST(EventQueue, MarkCancelledEndsTheHandlesOfTheEvent) {
@@ -137,8 +137,8 @@ TEST(EventQueue, MarkCancelledEndsTheHandlesOfTheEvent) {
 
   queue.markCancelled(events[1].get());
 
-  EXPECT_FALSE(cancelledHandle.isValid());
-  EXPECT_TRUE(pendingHandle.isValid());
+  EXPECT_FALSE(cancelledHandle.isActive());
+  EXPECT_TRUE(pendingHandle.isActive());
 }
 
 TEST(EventQueue, EmptyWhenOnlyCancelledEventsRemain) {

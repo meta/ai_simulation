@@ -20,12 +20,10 @@
 namespace packsim::pdes {
 
 void Event::cancel() const noexcept {
-  // cancel()'s noexcept guarantee depends on isValid() being noexcept; pin
-  // that at compile time so a future logging/dispatch addition to isValid()
-  // that introduces a throwing path fails to build here rather than silently
-  // terminating from inside a noexcept call.
-  static_assert(noexcept(std::declval<const Event&>().isValid()));
-  if (!isValid()) {
+  // cancel() is noexcept, so an isActive() that could throw would end the
+  // program here; this fails the build instead.
+  static_assert(noexcept(std::declval<const Event&>().isActive()));
+  if (!isActive()) {
     return;
   }
   // From another context, marking the event would change a queue that another
@@ -37,7 +35,7 @@ void Event::cancel() const noexcept {
              "its own context",
              runningContext->nameWithPtr(),
              rawEvent->context->nameWithPtr());
-  // A valid handle names an event that still waits in its context's queue
+  // An active handle names an event that still waits in its context's queue
   // (see EventQueue). Marking the event cancelled ends its handles before the
   // callback is destroyed. So if a destructor of something the callback holds
   // cancels this event again, that second cancel does nothing.

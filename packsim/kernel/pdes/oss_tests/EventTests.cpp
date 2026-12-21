@@ -14,9 +14,8 @@
 
 namespace packsim::pdes {
 
-TEST(Event, DefaultConstructedIsInvalidAndInactive) {
+TEST(Event, DefaultConstructedIsInactive) {
   Event event;
-  EXPECT_FALSE(event.isValid());
   EXPECT_FALSE(event.isActive());
   EXPECT_EQ(event.getEventTimeFs(), 0u);
 }
@@ -29,26 +28,24 @@ TEST(Event, CancelThroughADefaultConstructedHandleDoesNothing) {
   EXPECT_FALSE(event.isActive());
 }
 
-TEST(Event, ValidHandleReflectsRawEventState) {
+TEST(Event, ActiveHandleReflectsRawEventState) {
   RawEvent raw;
   raw.timeFs = 42;
   Event event(&raw);
 
-  EXPECT_TRUE(event.isValid());
   EXPECT_TRUE(event.isActive());
   EXPECT_EQ(event.getEventTimeFs(), 42u);
 }
 
-TEST(Event, StaleHandleAfterResetIsInvalidAndCancelIsNoOp) {
+TEST(Event, StaleHandleAfterResetIsInactiveAndCancelIsNoOp) {
   RawEvent raw;
   raw.timeFs = 99;
   Event event(&raw);
-  ASSERT_TRUE(event.isValid());
+  ASSERT_TRUE(event.isActive());
 
   // reset() bumps the version, so the previously-cached handle is now stale.
   raw.reset();
 
-  EXPECT_FALSE(event.isValid());
   EXPECT_EQ(event.getEventTimeFs(), 0u);
   EXPECT_FALSE(event.isActive());
 

@@ -298,7 +298,7 @@ class SimEvent {
       // schedules without detaching — the queued lambda would fire on a
       // freed Awaitable after this synchronous resume returns and
       // unlinked it.
-      XDCHECK(!aw->scheduledResume.isValid())
+      XDCHECK(!aw->scheduledResume.isActive())
           << "broadcastInline: head_-linked Awaitable has a pending "
              "scheduledResume; broadcast() must detach head_ before "
              "scheduling deferred resumes (see invariant above)";

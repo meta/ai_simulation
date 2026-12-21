@@ -1103,7 +1103,7 @@ TEST(PdesEngine, CancelFromTheSameContextSkipsTheEventAndEndsItsHandle) {
   pdes.scheduleAfter(&context, /* delayFs= */ 10, [&]() {
     ranEvents.emplace_back("canceller");
     cancelled.cancel();
-    staleAfterCancel = !cancelled.isValid();
+    staleAfterCancel = !cancelled.isActive();
   });
   cancelled = pdes.scheduleAfter(&context, /* delayFs= */ 20, [&ranEvents]() {
     ranEvents.emplace_back("cancelled");
@@ -1148,7 +1148,7 @@ TEST(PdesEngine, CancelBetweenRunsUncountsTheEventAndEndsItsHandle) {
   event.cancel();
 
   EXPECT_EQ(pdes.getEventCount(), 0);
-  EXPECT_FALSE(event.isValid());
+  EXPECT_FALSE(event.isActive());
 }
 
 TEST(PdesEngine, CancelBeforeTheFirstRunReleasesTheCallbackImmediately) {
@@ -1166,7 +1166,7 @@ TEST(PdesEngine, CancelBeforeTheFirstRunReleasesTheCallbackImmediately) {
   event.cancel();
 
   EXPECT_TRUE(heldByEvent.expired());
-  EXPECT_FALSE(event.isValid());
+  EXPECT_FALSE(event.isActive());
   EXPECT_EQ(context.pendingEventCount(), 0u);
   EXPECT_EQ(pdes.getEventCount(), 0);
   pdes.run();

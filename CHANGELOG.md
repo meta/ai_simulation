@@ -438,7 +438,7 @@ on `main` has the detail.
   engine moved the context to it.
 - Events scheduled before or between runs go directly into the destination
   context's queue. Cancelling one immediately releases its callback,
-  invalidates its handle and removes it from `PdesEngine::getEventCount()`
+  ends its handle and removes it from `PdesEngine::getEventCount()`
   without waiting for the next `run()`.
 - `Scheduler::EventHandle::cancel()` of an event in its context's queue now
   destroys the event's callback and ends its handles at once, so
@@ -456,7 +456,7 @@ on `main` has the detail.
   `SimContext::schedule()`, `SimContext::scheduleNow()`,
   `Scheduler::scheduleAfter()` and `PdesEngine::scheduleAfter()` schedule only
   on the running context, and throw `std::invalid_argument` for any other, so
-  every handle they return is valid. To schedule on another context, use
+  every handle they return is active. To schedule on another context, use
   `scheduleRemote()`. It returns no handle, so the event cannot be cancelled.
   During a run, a remote event waits in the caller's outbox until the frame
   ends, even when its context is the running one, so it must be due in a later
@@ -526,6 +526,9 @@ on `main` has the detail.
 
 ### Removed
 
+- `Scheduler::EventHandle::isValid()` (`Event::isValid()` in
+  `packsim/kernel/pdes/Event.h`). Call `isActive()`, which returns the same
+  value.
 - `SimContext::getScheduler()` in `packsim/kernel/sim-context.h`. Code that
   runs on a context schedules through `SimContext`, and whatever owns the
   simulation keeps its `Scheduler`.

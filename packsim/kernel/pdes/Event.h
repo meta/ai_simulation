@@ -19,7 +19,7 @@ namespace packsim::pdes {
  * cancel the event before it runs, or to ask whether it is still pending.
  *
  * The handle holds the event's pointer and version, so it may outlive the
- * event. It is valid only while the event waits in its context's queue. Once
+ * event. It is active only while the event waits in its context's queue. Once
  * the event starts running or is cancelled, the handle is stale: cancel() does
  * nothing and isActive() returns false. This holds inside the event's own
  * callback too.
@@ -65,26 +65,22 @@ struct Event {
    *
    * Does nothing on an empty handle or a stale one (its event has started
    * running or was cancelled), so callers need not check isActive() first. On
-   * a valid handle, aborts when called during a run from a context other than
-   * the event's own.
+   * an active handle, aborts when called during a run from a context other
+   * than the event's own.
    */
   void cancel() const noexcept;
 
   // True from scheduling until the event is cancelled or starts running.
   bool isActive() const noexcept {
-    return isValid();
+    return rawEvent != nullptr &&
+        rawEvent->version.load(std::memory_order_relaxed) == rawEventVersion;
   }
 
   uint64_t getEventTimeFs() const noexcept {
-    if (isValid()) {
+    if (isActive()) {
       return rawEvent->timeFs;
     }
     return 0;
-  }
-
-  bool isValid() const noexcept {
-    return rawEvent != nullptr &&
-        rawEvent->version.load(std::memory_order_relaxed) == rawEventVersion;
   }
 
   RawEvent* rawEvent{nullptr};

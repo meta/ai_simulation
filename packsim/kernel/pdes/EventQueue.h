@@ -32,8 +32,8 @@ namespace packsim::pdes {
  * checks at the start of each frame of the context (see shouldCompact).
  *
  * The queue ends an event's handles when it marks the event cancelled, and
- * when it hands the event back to run. So a valid handle (Event) always names
- * an event that still waits in its context's queue.
+ * when it hands the event back to run. So an active handle (Event) always
+ * names an event that still waits in its context's queue.
  *
  * Example usage:
  *
