@@ -9,6 +9,7 @@
 
 #include <utility>
 
+#include <folly/CPortability.h>
 #include <folly/Utility.h>
 #include <folly/logging/xlog.h>
 #include <folly/portability/GFlags.h>
@@ -104,6 +105,34 @@ Time computeTxCompleteTime(const PacketPtr& pkt, const DataRate& linkRate) {
   }
   return t;
 }
+
+// The driver's trace lines are formatted in these functions, out of line: an
+// XLOGF written inside a coroutine keeps its temporaries in the coroutine
+// frame, which every port keeps allocated for the whole run.
+FOLLY_NOINLINE void traceDriver(
+    const SimContext& ctx,
+    const char* const event) {
+  XLOGF(INFO, "TRACE-DRV T={:014} ev={}", ctx.nowFs(), event);
+}
+
+FOLLY_NOINLINE void traceDriverPollHitKind(
+    const SimContext& ctx,
+    const int kind) {
+  XLOGF(INFO, "TRACE-DRV T={:014} ev=POLL-HIT kind={}", ctx.nowFs(), kind);
+}
+
+FOLLY_NOINLINE void traceDriverTxStart(
+    const SimContext& ctx,
+    const char* const event,
+    const Time txCompleteTime) {
+  XLOGF(
+      INFO,
+      "TRACE-DRV T={:014} ev={} txComplete={}",
+      ctx.nowFs(),
+      event,
+      txCompleteTime.getNs());
+}
+
 } // namespace
 
 coro::SimScopedTask LinkLayerScheduler::txDriver() {
@@ -136,7 +165,7 @@ coro::SimScopedTask LinkLayerScheduler::txDriver() {
                                     : std::optional<TxArbiter::OutboundFrame>{};
     if (ctlos.has_value()) {
       if (FLAGS_packsim_trace_wire_events) {
-        XLOGF(INFO, "TRACE-DRV T={:014} ev=POLL-HIT src=CTLOS", ctx_->nowFs());
+        traceDriver(*ctx_, "POLL-HIT src=CTLOS");
       }
       co_await sendCtlosFrame(ctlos->frame);
       arbiter_->onFrameTransmitted(*ctlos);
@@ -146,11 +175,7 @@ coro::SimScopedTask LinkLayerScheduler::txDriver() {
     const auto frame = arbiter_->nextOutboundFrame();
     if (frame.has_value()) {
       if (FLAGS_packsim_trace_wire_events) {
-        XLOGF(
-            INFO,
-            "TRACE-DRV T={:014} ev=POLL-HIT kind={}",
-            ctx_->nowFs(),
-            folly::to_underlying(frame->kind));
+        traceDriverPollHitKind(*ctx_, folly::to_underlying(frame->kind));
       }
       if (hasCtlosSource) {
         co_await sendDataFrame(frame->frame);
@@ -162,7 +187,7 @@ coro::SimScopedTask LinkLayerScheduler::txDriver() {
     }
 
     if (FLAGS_packsim_trace_wire_events) {
-      XLOGF(INFO, "TRACE-DRV T={:014} ev=POLL-EMPTY", ctx_->nowFs());
+      traceDriver(*ctx_, "POLL-EMPTY");
     }
     // Idle wait. Park until a producer pulses `dataAvailable_` or
     // `ctlosAvailable_`. If the owner reset()s this task while parked here, the
@@ -193,7 +218,7 @@ coro::SimScopedTask LinkLayerScheduler::txDriver() {
       ctlosGate_.stop();
     }
     if (FLAGS_packsim_trace_wire_events) {
-      XLOGF(INFO, "TRACE-DRV T={:014} ev=IDLE-WAKE", ctx_->nowFs());
+      traceDriver(*ctx_, "IDLE-WAKE");
     }
   }
 }
@@ -206,11 +231,7 @@ coro::SimResultTask<void> LinkLayerScheduler::sendCtlosFrame(
   // for local serialization, then schedule the remote-receive event.
   const Time txCompleteTime = computeTxCompleteTime(frame.pkt, linkRate_);
   if (FLAGS_packsim_trace_wire_events) {
-    XLOGF(
-        INFO,
-        "TRACE-DRV T={:014} ev=TX-START-NONPRE txComplete={}",
-        ctx_->nowFs(),
-        txCompleteTime.getNs());
+    traceDriverTxStart(*ctx_, "TX-START-NONPRE", txCompleteTime);
   }
   const Time propDelay = channel_->startSerialize(frame, port_);
   co_await coro::simScopedDelay(ctx_, txCompleteTime);
@@ -219,7 +240,7 @@ coro::SimResultTask<void> LinkLayerScheduler::sendCtlosFrame(
   // one leaves the wire.
   ctlosReadyAt_ = ctx_->now() + minCtlosSpacing_;
   if (FLAGS_packsim_trace_wire_events) {
-    XLOGF(INFO, "TRACE-DRV T={:014} ev=TX-DONE-NONPRE", ctx_->nowFs());
+    traceDriver(*ctx_, "TX-DONE-NONPRE");
   }
 }
 
@@ -230,17 +251,13 @@ coro::SimResultTask<void> LinkLayerScheduler::sendDataFrameWithoutSplice(
   // events.
   const Time txCompleteTime = computeTxCompleteTime(frame.pkt, linkRate_);
   if (FLAGS_packsim_trace_wire_events) {
-    XLOGF(
-        INFO,
-        "TRACE-DRV T={:014} ev=TX-START-PRE txComplete={}",
-        ctx_->nowFs(),
-        txCompleteTime.getNs());
+    traceDriverTxStart(*ctx_, "TX-START-PRE", txCompleteTime);
   }
   const Time propDelay = channel_->startSerialize(frame, port_);
   co_await coro::simScopedDelay(ctx_, txCompleteTime);
   channel_->scheduleRemoteReceive(frame, port_, propDelay);
   if (FLAGS_packsim_trace_wire_events) {
-    XLOGF(INFO, "TRACE-DRV T={:014} ev=TX-DONE-PRE", ctx_->nowFs());
+    traceDriver(*ctx_, "TX-DONE-PRE");
   }
 }
 
@@ -260,11 +277,7 @@ coro::SimResultTask<void> LinkLayerScheduler::sendDataFrame(
   // thrown away if the wire-time expired on the same PDES timestamp.
   const Time txCompleteTime = computeTxCompleteTime(frame.pkt, linkRate_);
   if (FLAGS_packsim_trace_wire_events) {
-    XLOGF(
-        INFO,
-        "TRACE-DRV T={:014} ev=TX-START-PRE txComplete={}",
-        ctx_->nowFs(),
-        txCompleteTime.getNs());
+    traceDriverTxStart(*ctx_, "TX-START-PRE", txCompleteTime);
   }
   // Sample propDelay up front — held across splices and passed to
   // scheduleRemoteReceive once the wire-time budget is fully consumed.
@@ -303,7 +316,7 @@ coro::SimResultTask<void> LinkLayerScheduler::sendDataFrame(
       // the remote-receive event for the data frame.
       channel_->scheduleRemoteReceive(frame, port_, propDelay);
       if (FLAGS_packsim_trace_wire_events) {
-        XLOGF(INFO, "TRACE-DRV T={:014} ev=TX-DONE-PRE", ctx_->nowFs());
+        traceDriver(*ctx_, "TX-DONE-PRE");
       }
       co_return;
     }
@@ -324,7 +337,7 @@ coro::SimResultTask<void> LinkLayerScheduler::sendDataFrame(
     // `ctlosGate_`.
     if (ctx_->now() < noPreemptUntil || !ctlosSpacingElapsed()) {
       if (FLAGS_packsim_trace_wire_events) {
-        XLOGF(INFO, "TRACE-DRV T={:014} ev=SPLICE-DEFER", ctx_->nowFs());
+        traceDriver(*ctx_, "SPLICE-DEFER");
       }
       wireTimer.resume();
       continue;
@@ -333,7 +346,7 @@ coro::SimResultTask<void> LinkLayerScheduler::sendDataFrame(
       // One SPLICE-WAKE per wake event (NOT per spliced frame) — a
       // single ctlosAvailable_ pulse may coalesce multiple posts
       // into one wake that drains several frames below.
-      XLOGF(INFO, "TRACE-DRV T={:014} ev=SPLICE-WAKE", ctx_->nowFs());
+      traceDriver(*ctx_, "SPLICE-WAKE");
     }
 
     // §5.2.11.2's spacing is between ANY two CtlOS, so it also bounds this
