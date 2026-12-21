@@ -7,12 +7,34 @@
 
 #include "packsim/transport/adp-retx.h"
 
+#include <compare>
+#include <limits>
+
+#include "packsim/kernel/duration.h"
+
 namespace packsim {
+
+namespace {
+
+// `now + span`, held at the latest representable time instead of wrapping.
+Time addSaturating(const Time now, const Duration span) noexcept {
+  constexpr uint64_t kMaxFs = std::numeric_limits<uint64_t>::max();
+  const uint64_t spanFs = span.getFs();
+  return Time(spanFs > kMaxFs - now.getFs() ? kMaxFs : now.getFs() + spanFs);
+}
+
+} // namespace
 
 AdpRetx::AdpRetx(
     const AdpRetxTimeoutProfile& profile,
+    ErrorRecoverySocket& socket,
+    SimContext& simCtx,
     const uint8_t initExponent)
-    : schedule_(profile, initExponent) {}
+    : socket_(&socket), simCtx_(&simCtx), schedule_(profile, initExponent) {}
+
+AdpRetx::~AdpRetx() {
+  timerEvent_.cancel();
+}
 
 PsnAction AdpRetx::checkPsn(
     uint32_t& expectedPsn,
@@ -29,13 +51,19 @@ PsnAction AdpRetx::checkPsn(
 }
 
 void AdpRetx::onPacketScheduled(const RoceSendInfo& info) {
-  if (!info.isRetransmit) {
-    reTxQ_.push(info);
+  if (info.isRetransmit) {
+    return;
+  }
+  const bool wasIdle = reTxQ_.empty();
+  reTxQ_.push(info);
+  if (wasIdle) {
+    restartDeadline();
   }
 }
 
 AckResult AdpRetx::onAck(const uint32_t psn) {
-  if (psn > lastAckedPsn_) {
+  const bool isProgress = psn > lastAckedPsn_;
+  if (isProgress) {
     schedule_.onForwardProgress();
   }
   while (lastAckedPsn_ < psn) {
@@ -44,10 +72,52 @@ AckResult AdpRetx::onAck(const uint32_t psn) {
       completionWatermark_ = RetransmitQueue::seqNumAfter(info);
     }
   }
+  if (isProgress && !reTxQ_.empty()) {
+    restartDeadline();
+  }
   if (!completionWatermark_.has_value()) {
     return AckResult{.isStale = true};
   }
   return AckResult{.nextIncompleteSeqNum = completionWatermark_};
+}
+
+RetransmitBatch AdpRetx::getRetransmitBatch(const uint64_t quota) {
+  RetransmitBatch batch = reTxQ_.takeBatch(quota);
+  retransmitStats_.retxPkts += batch.packets.size();
+  retransmitStats_.retxBytes += batch.totalBytes;
+  retransmitStats_.retxByTimer += batch.packets.size();
+  return batch;
+}
+
+void AdpRetx::restartDeadline() {
+  deadline_ = addSaturating(simCtx_->now(), schedule_.currentTimeout());
+  if (!timerEvent_.isActive() || deadline_ < timerFireTime_) {
+    timerEvent_.cancel();
+    scheduleTimer();
+  }
+}
+
+void AdpRetx::scheduleTimer() {
+  timerFireTime_ = deadline_;
+  timerEvent_ = simCtx_->schedule(
+      Duration(deadline_.getFs() - simCtx_->now().getFs()),
+      &AdpRetx::onTimer,
+      this);
+}
+
+void AdpRetx::onTimer() {
+  if (reTxQ_.empty()) {
+    return;
+  }
+  if (simCtx_->now() >= deadline_) {
+    ++timeouts_;
+    schedule_.onTimeout();
+    reTxQ_.rewind(
+        /*index=*/0, /*packetLimit=*/std::numeric_limits<uint32_t>::max());
+    socket_->wakeupForSend();
+    deadline_ = addSaturating(simCtx_->now(), schedule_.currentTimeout());
+  }
+  scheduleTimer();
 }
 
 } // namespace packsim

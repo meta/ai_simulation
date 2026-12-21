@@ -8,14 +8,19 @@
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "packsim/kernel/duration.h"
+#include "packsim/kernel/scheduler.h"
+#include "packsim/kernel/sim-context.h"
+#include "packsim/kernel/time.h"
 #include "packsim/transport/adp-retx-timeout-schedule.h"
 #include "packsim/transport/adp-retx.h"
 #include "packsim/transport/error-recovery.h"
+#include "packsim/transport/retransmit-queue.h"
 #include "packsim/transport/roce-send-info.h"
 
 using ::testing::HasSubstr;
@@ -24,6 +29,23 @@ using ::testing::ThrowsMessage;
 namespace packsim {
 
 namespace {
+
+// Records when the recovery asks the socket to send.
+class WakeupRecordingSocket final : public ErrorRecoverySocket {
+ public:
+  explicit WakeupRecordingSocket(SimContext& simCtx) : simCtx_(&simCtx) {}
+
+  void emitNackPacket(uint32_t, uint32_t, std::optional<uint8_t>) override {}
+
+  void wakeupForSend() override {
+    wakeupTimes.emplace_back(simCtx_->now());
+  }
+
+  std::vector<Time> wakeupTimes;
+
+ private:
+  SimContext* simCtx_;
+};
 
 RoceSendInfo makeSendInfo(
     const uint32_t psn,
@@ -38,7 +60,7 @@ RoceSendInfo makeSendInfo(
 }
 
 // A 4 us base, a first exponent of 0, and one range of exponents 0..2 with one
-// try each.
+// try each: the first exponent once, then 4, 8 and 16 us, then 16 us again.
 AdpRetxTimeoutProfile makeProfile() {
   return AdpRetxTimeoutProfile{
       .timeBase = Duration::fromUs(4),
@@ -64,8 +86,11 @@ class AdpRetxTest : public ::testing::Test {
     recovery_.onPacketScheduled(makeSendInfo(3, 11, /*isLastPkt=*/true));
   }
 
+  Scheduler scheduler_;
+  SimContext simCtx_{&scheduler_, 0};
+  WakeupRecordingSocket socket_{simCtx_};
   const AdpRetxTimeoutProfile profile_{makeProfile()};
-  AdpRetx recovery_{profile_, /*initExponent=*/0};
+  AdpRetx recovery_{profile_, socket_, simCtx_, /*initExponent=*/0};
 };
 
 TEST_F(AdpRetxTest, AckBeforeAnyMessageEndsIsStale) {
@@ -158,6 +183,84 @@ TEST_F(AdpRetxTest, NackIsIgnored) {
   recovery_.onNack(/*expectedPsn=*/1, /*rnrBackoffIdx=*/std::nullopt);
 
   EXPECT_FALSE(recovery_.hasRetransmitPending());
+}
+
+TEST_F(AdpRetxTest, TimeoutResendsEveryUnackedPacketFromTheOldest) {
+  scheduler_.runUntil(Time::fromUs(5));
+
+  EXPECT_EQ(socket_.wakeupTimes, std::vector<Time>{Time::fromUs(4)});
+  const RetransmitBatch batch = recovery_.getRetransmitBatch(/*quota=*/1000);
+  std::vector<uint32_t> psns;
+  psns.reserve(batch.packets.size());
+  for (const auto& info : batch.packets) {
+    psns.emplace_back(info.psn);
+  }
+  EXPECT_EQ(psns, (std::vector<uint32_t>{1, 2, 3}));
+  const ErrorRecovery::RetransmitStats stats = recovery_.getRetransmitStats();
+  EXPECT_EQ(stats.retxPkts, 3u);
+  EXPECT_EQ(stats.retxBytes, 300u);
+  EXPECT_EQ(stats.retxByTimer, 3u);
+  EXPECT_EQ(recovery_.timeouts(), 1u);
+}
+
+TEST_F(AdpRetxTest, RepeatedTimeoutsEscalateTheTimeout) {
+  scheduler_.runUntil(Time::fromUs(49));
+
+  const std::vector<Time> expected{
+      Time::fromUs(4),
+      Time::fromUs(8),
+      Time::fromUs(16),
+      Time::fromUs(32),
+      Time::fromUs(48)};
+  EXPECT_EQ(socket_.wakeupTimes, expected);
+}
+
+TEST_F(AdpRetxTest, AckOfEveryPacketStopsRetransmission) {
+  simCtx_.schedule(Time::fromUs(2), [this] { recovery_.onAck(/*psn=*/3); });
+
+  scheduler_.runUntil(Time::fromUs(100));
+
+  EXPECT_TRUE(socket_.wakeupTimes.empty());
+  EXPECT_EQ(recovery_.timeouts(), 0u);
+}
+
+TEST_F(AdpRetxTest, ProgressPushingTheDeadlineBackOnlyReArms) {
+  simCtx_.schedule(Time::fromUs(1), [this] { recovery_.onAck(/*psn=*/1); });
+  simCtx_.schedule(Time::fromUs(2), [this] { recovery_.onAck(/*psn=*/2); });
+
+  scheduler_.runUntil(Time::fromUs(7));
+
+  // The deadline moved from 4 to 2 + 4 = 6 us. Besides the two ACKs, the timer
+  // ran twice: at 4 us it re-armed, at 6 us it timed out.
+  EXPECT_EQ(socket_.wakeupTimes, std::vector<Time>{Time::fromUs(6)});
+  EXPECT_EQ(scheduler_.getTotalEvents(), 4u);
+}
+
+TEST_F(AdpRetxTest, ProgressAfterTimeoutsFiresAtTheLoweredTimeout) {
+  // Timeouts at 4, 8 and 16 us leave 16 us pending until 32 us; progress at
+  // 17 us lowers the timeout to 4 us, due at 21 us.
+  simCtx_.schedule(Time::fromUs(17), [this] { recovery_.onAck(/*psn=*/1); });
+
+  scheduler_.runUntil(Time::fromUs(22));
+
+  const std::vector<Time> expected{
+      Time::fromUs(4), Time::fromUs(8), Time::fromUs(16), Time::fromUs(21)};
+  EXPECT_EQ(socket_.wakeupTimes, expected);
+}
+
+TEST_F(AdpRetxTest, RestartAfterIdleTimesTheCurrentTimeout) {
+  // Everything is acknowledged at 17 us, lowering the timeout to 4 us while
+  // the event for 32 us is pending; a send at 18 us is due at 22 us.
+  simCtx_.schedule(Time::fromUs(17), [this] { recovery_.onAck(/*psn=*/3); });
+  simCtx_.schedule(Time::fromUs(18), [this] {
+    recovery_.onPacketScheduled(makeSendInfo(4, 12, /*isLastPkt=*/true));
+  });
+
+  scheduler_.runUntil(Time::fromUs(23));
+
+  const std::vector<Time> expected{
+      Time::fromUs(4), Time::fromUs(8), Time::fromUs(16), Time::fromUs(22)};
+  EXPECT_EQ(socket_.wakeupTimes, expected);
 }
 
 } // namespace packsim
