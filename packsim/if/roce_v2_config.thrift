@@ -93,6 +93,79 @@ struct GoBackNLrConfig {
   2: bool selectiveGapRepair = false;
 }
 
+// How an adaptive-retransmission timeout range lowers the timeout once an
+// acknowledgement makes forward progress. The values follow the NIC's own
+// encoding of the field, so a profile read off a NIC copies over unchanged.
+enum AdpRetxDecMode {
+  // The timeout drops to a quarter: its exponent falls by 2.
+  TO_DIV_4 = 0,
+  // The timeout halves: its exponent falls by 1.
+  TO_DIV_2 = 1,
+  // The timeout drops to the range's lowest.
+  TO_LOW_BOUND = 2,
+}
+
+// One range of adaptive-retransmission timeouts, AdpRetxLrConfig.timeBaseUs << g
+// for each exponent g from lowBoundExp to lowBoundExp + sizeExp, both included:
+// lowBoundExp 8 and sizeExp 2 with a 4 us base span 1.024, 2.048 and 4.096 ms.
+struct AdpRetxTimeoutRange {
+  // The range's lowest exponent: its shortest timeout is
+  // AdpRetxLrConfig.timeBaseUs << lowBoundExp. Above the previous range's top.
+  1: uint8 lowBoundExp = 0;
+  // The range spans exponents lowBoundExp to lowBoundExp + sizeExp, which is
+  // at most 255; 0 makes a range of one exponent.
+  2: uint8 sizeExp = 0;
+  // Consecutive timeouts at each exponent before the next exponent; at least
+  // 1.
+  3: uint16 retryNum = 1;
+  // How forward progress lowers a timeout in this range.
+  4: AdpRetxDecMode decMode = AdpRetxDecMode.TO_DIV_4;
+  // The range to continue in once forward progress has brought the timeout
+  // down to this range's lowest; at most this range's own index.
+  5: uint8 prevRangeIndex = 0;
+}
+
+// Adaptive retransmission. A queue pair resends every unacknowledged packet,
+// from the oldest, once no acknowledgement has made progress for its current
+// timeout. The first timeout's exponent is random and is used once; after
+// that each exponent is used retryNum times before the timeout doubles, moves
+// on to the next range past a range's top, and steps down once
+// acknowledgements make progress again. A queue pair with no progress for the
+// total budget fails. The receiver acknowledges cumulatively and never sends a
+// NACK.
+// There is no default profile: timeoutRanges must be set. The queue pair
+// timeout and retry count default to NCCL's defaults.
+struct AdpRetxLrConfig {
+  // Base of every timeout, in microseconds: a power of 2, at least 4.
+  1: uint32 timeBaseUs = 4;
+  // The first timeout's exponent is drawn uniformly from initLowBoundExp to
+  // initLowBoundExp + initRangeSize - 1, so that queue pairs do not time out in
+  // step.
+  2: uint8 initLowBoundExp = 0;
+  // How many exponents the first one is drawn from: at least 1, and
+  // initLowBoundExp + initRangeSize - 1 is at most 255.
+  3: uint8 initRangeSize = 1;
+  // The range a first timeout continues in when the first exponent lies in no
+  // range; below the number of ranges.
+  4: uint8 startRangeIndex = 0;
+  // One to four ranges, each starting above the previous one's top; empty,
+  // the default, is rejected.
+  5: list<AdpRetxTimeoutRange> timeoutRanges = [];
+  // The queue pair's ACK timeout exponent: no timeout exceeds
+  // 4.096 us << qpAckTimeoutExp; 20 is about 4.3 s. In [1, 31].
+  6: uint8 qpAckTimeoutExp = 20;
+  // The queue pair's retry count, 1 to 7 (a 3-bit field).
+  7: uint8 qpRetryCnt = 7;
+  // How long a queue pair may go without progress before it fails. true:
+  // 4.096 us << qpAckTimeoutExp, times qpRetryCnt. false:
+  // timeBaseUs << retxTotalTimeoutExp.
+  8: bool qpTotalTimeout = true;
+  // With qpTotalTimeout false, the exponent of that budget. 0, the default,
+  // gives a budget of one timeBaseUs, so the queue pair fails at its first
+  // timeout.
+  9: uint8 retxTotalTimeoutExp = 0;
+}
+
 struct DcqcnCcConfig {}
 
 // ZTR-RTT (zero-touch RoCE, round-trip-time based) congestion control. Each
