@@ -35,6 +35,7 @@
 #include "packsim/packet/ptr/PacketPtr.h"
 #include "packsim/packet/roce-rtt-probe.h"
 #include "packsim/packet/roce.h"
+#include "packsim/transport/adp-retx-timeout-schedule.h"
 #include "packsim/transport/congestion-control.h"
 #include "packsim/transport/error-recovery.h"
 #include "packsim/transport/roce-constants.h"
@@ -49,7 +50,7 @@ class EthernetPort;
 // Configuration for constructing a RoceTransportBase with the desired
 // error recovery and congestion control behavior.
 struct RoceTransportConfig {
-  enum class ErrorRecovery { NONE, GO_BACK_N };
+  enum class ErrorRecovery { NONE, GO_BACK_N, ADP_RETX };
   enum class CongestionControl { NONE, DCQCN, ZTR_RTT };
 
   ErrorRecovery errorRecovery = ErrorRecovery::NONE;
@@ -60,6 +61,9 @@ struct RoceTransportConfig {
   // Go-Back-N config (only used when errorRecovery == GO_BACK_N).
   uint8_t rnrTimeIdx = 1;
   bool selectiveGapRepair = false;
+  // Adaptive retransmission profile (only used when errorRecovery == ADP_RETX),
+  // checked by AdpRetxTimeoutSchedule::validate().
+  AdpRetxTimeoutProfile adpRetxProfile;
   // RoceV2TransportConfig.creditFlowControl.
   bool creditFlowControl = false;
   // RoceV2TransportConfig.sendOrder.
@@ -85,8 +89,9 @@ struct RoceTransportConfig {
    *
    * @throw std::invalid_argument  If `transport` is unset, is a non-RoCE
    *                               variant, has an unset sub-union arm, a
-   *                               `sendOrder` or `sendQuota` outside its enum
-   *                               or a negative `maxInFlightSendTurns`.
+   *                               `sendOrder` or `sendQuota` outside its enum,
+   *                               a negative `maxInFlightSendTurns` or an
+   *                               invalid adaptive retransmission profile.
    */
   static RoceTransportConfig fromThrift(
       const packsim::thrift::TransportConfig& transport);

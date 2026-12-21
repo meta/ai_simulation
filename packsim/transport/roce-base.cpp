@@ -26,6 +26,7 @@
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
 #include <folly/container/HeterogeneousAccess.h>
+#include <folly/hash/Hash.h>
 #include <folly/logging/xlog.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 
@@ -48,6 +49,8 @@
 #include "packsim/packet/roce-rtt-probe.h"
 #include "packsim/packet/roce.h"
 #include "packsim/packet/type_mapper.h"
+#include "packsim/transport/adp-retx-timeout-schedule.h"
+#include "packsim/transport/adp-retx.h"
 #include "packsim/transport/congestion-control.h"
 #include "packsim/transport/error-recovery.h"
 #include "packsim/transport/roce-constants.h"
@@ -163,6 +166,82 @@ void validateRnrTimeIdx(const RoceTransportConfig& roceCfg) {
             roceCfg.rnrTimeIdx,
             tableSize - 1));
   }
+}
+
+/**
+ * Build the adaptive retransmission profile of `adpRetx`.
+ *
+ * @param adpRetx  The `adpRetx` arm of RoceV2LossRecoveryConfig.
+ *
+ * @return         The profile, valid by AdpRetxTimeoutSchedule::validate().
+ *
+ * @throw std::invalid_argument  If the profile or its ACK timeout is invalid.
+ */
+AdpRetxTimeoutProfile makeAdpRetxProfile(
+    const packsim::thrift::AdpRetxLrConfig& adpRetx) {
+  // The unit of a queue pair's ACK timeout: 4.096 us, as in InfiniBand.
+  constexpr uint64_t kAckTimeoutUnitNs = 4096;
+  // InfiniBand's ACK timeout field has 5 bits, and 0 there means no timeout.
+  constexpr unsigned kMinAckTimeoutExp = 1;
+  constexpr unsigned kMaxAckTimeoutExp = 31;
+  const uint8_t ackTimeoutExp = *adpRetx.qpAckTimeoutExp();
+  if (ackTimeoutExp < kMinAckTimeoutExp || ackTimeoutExp > kMaxAckTimeoutExp) {
+    throw std::invalid_argument(
+        fmt::format(
+            "AdpRetxLrConfig.qpAckTimeoutExp must be in [{}, {}], got {}",
+            kMinAckTimeoutExp,
+            kMaxAckTimeoutExp,
+            ackTimeoutExp));
+  }
+  AdpRetxTimeoutProfile profile{
+      .timeBase = Duration::fromUs(*adpRetx.timeBaseUs()),
+      .initLowBound = *adpRetx.initLowBoundExp(),
+      .initRangeSize = *adpRetx.initRangeSize(),
+      .startRangeIndex = *adpRetx.startRangeIndex(),
+      .maxTimeout = Duration::fromNs(kAckTimeoutUnitNs << ackTimeoutExp),
+      .qpTotalTimeout = *adpRetx.qpTotalTimeout(),
+      .retryCnt = *adpRetx.qpRetryCnt(),
+      .retxTotalTimeoutExp = *adpRetx.retxTotalTimeoutExp(),
+  };
+  profile.ranges.reserve(adpRetx.timeoutRanges()->size());
+  for (const auto& range : *adpRetx.timeoutRanges()) {
+    profile.ranges.emplace_back(
+        /*lowBound=*/*range.lowBoundExp(),
+        /*size=*/*range.sizeExp(),
+        /*retryNum=*/*range.retryNum(),
+        /*decMode=*/static_cast<AdpRetxDecMode>(*range.decMode()),
+        /*prevRangeIndex=*/*range.prevRangeIndex());
+  }
+  AdpRetxTimeoutSchedule::validate(profile);
+  return profile;
+}
+
+/**
+ * Draw the first timeout's exponent of a queue pair: uniform over the
+ * profile's initial window, and a function of the run's seed and the queue
+ * pair alone, so drawing it moves no other random stream.
+ *
+ * @param profile  The NIC's timeout profile.
+ * @param socket   The queue pair's socket.
+ * @param simCtx   The context that holds the run's seed.
+ *
+ * @return         An exponent in [initLowBound, initLowBound + initRangeSize).
+ *
+ * @throw std::invalid_argument  If the profile is invalid.
+ */
+uint8_t drawAdpRetxInitExponent(
+    const AdpRetxTimeoutProfile& profile,
+    const RoceSocketBase& socket,
+    const SimContext& simCtx) {
+  AdpRetxTimeoutSchedule::validate(profile);
+  const uint64_t seed = folly::hash::hash_combine(
+      simCtx.random.getSeed(),
+      socket.getSrcId(),
+      socket.getDstId(),
+      socket.getLocalQPN(),
+      socket.getRemoteQPN());
+  return static_cast<uint8_t>(
+      profile.initLowBound + seed % profile.initRangeSize);
 }
 
 /**
@@ -388,6 +467,11 @@ RoceTransportConfig RoceTransportConfig::fromThrift(
           config.selectiveGapRepair = *goBackN.selectiveGapRepair();
           break;
         }
+        case LrType::adpRetx:
+          config.errorRecovery = ErrorRecovery::ADP_RETX;
+          config.adpRetxProfile = makeAdpRetxProfile(
+              roceThriftConfig.lossRecovery()->adpRetx().value());
+          break;
         case LrType::__EMPTY__:
           throw std::invalid_argument("unsupported RoCE loss recovery config");
       }
@@ -1674,6 +1758,16 @@ RoceSocketBase* RoceTransportBase::makeSocket(
               .inOrderDelivery = !socket.outOfOrderPktSupport(),
           });
     };
+  } else if (
+      roceCfg_.errorRecovery == RoceTransportConfig::ErrorRecovery::ADP_RETX) {
+    errorRecoveryFactory = [this](RoceSocketBase& socket, SimContext& simCtx)
+        -> std::unique_ptr<ErrorRecovery> {
+      return std::make_unique<AdpRetx>(
+          roceCfg_.adpRetxProfile,
+          socket,
+          simCtx,
+          drawAdpRetxInitExponent(roceCfg_.adpRetxProfile, socket, simCtx));
+    };
   }
 
   // Build a congestion-control factory so the DCQCN controller is constructed
@@ -2109,7 +2203,7 @@ packsim::thrift::NicSummary RoceTransportBase::getNicStatsSummaryResults()
     roceV2Stats.staleAckPkts() = staleAckPkts_;
   }
   if (isZtrRtt || staleAckPkts_ > 0 ||
-      roceCfg_.errorRecovery == RoceTransportConfig::ErrorRecovery::GO_BACK_N) {
+      roceCfg_.errorRecovery != RoceTransportConfig::ErrorRecovery::NONE) {
     summary.nicStats()->transport()->roceV2() = std::move(roceV2Stats);
   }
 

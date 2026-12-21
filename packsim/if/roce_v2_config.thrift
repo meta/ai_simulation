@@ -260,6 +260,7 @@ union RoceV2CongestionControlConfig {
 union RoceV2LossRecoveryConfig {
   1: DummyRoceV2StrategyConfig dummy;
   2: GoBackNLrConfig goBackN;
+  3: AdpRetxLrConfig adpRetx;
 }
 
 // The order in which the transport hands out send turns to its queue pairs. It

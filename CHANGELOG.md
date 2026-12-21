@@ -40,6 +40,14 @@ on `main` has the detail.
 - `RoceV2TransportStats.staleAckPkts` (`packsim/if/transport_stats.thrift`):
   ACKs dropped as naming another queue pair's connection, set only when not 0;
   its NIC then reports `RoceV2TransportStats` even without loss recovery.
+- `RoceV2LossRecoveryConfig.adpRetx` (`AdpRetxLrConfig` in
+  `packsim/if/roce_v2_config.thrift`): adaptive retransmission. A queue pair
+  resends every unacknowledged packet, oldest first, once no cumulative ACK
+  has made progress for its current timeout. The timeout starts at a random
+  exponent, backs off through up to four ranges, steps down after progress,
+  and never exceeds the queue pair's ACK timeout; a queue pair with no progress
+  for its total budget fails. The receiver accepts packets in PSN order and
+  never sends a NACK. `timeoutRanges` has no default and must be set.
 - `DcqcnConfig.npMinTimeBetweenCnpsUs`: under DCQCN, a NIC port sends at
   most one CNP every that many microseconds over all its queue pairs (per
   queue pair with `npCnpPacingPerQp`). 0 answers every CE-marked packet, as

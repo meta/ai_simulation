@@ -22,6 +22,7 @@
 #include "packsim/if/gen-cpp2/roce_v2_config_types.h"
 #include "packsim/if/gen-cpp2/transport_config_types.h"
 #include "packsim/kernel/device-id.h"
+#include "packsim/kernel/duration.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
@@ -29,6 +30,7 @@
 #include "packsim/packet/pfc.h"
 #include "packsim/packet/ptr/PacketPtr.h"
 #include "packsim/packet/roce.h"
+#include "packsim/transport/adp-retx-timeout-schedule.h"
 #include "packsim/transport/oss_tests/roce-transport-sim-fixture.h"
 #include "packsim/transport/roce-base.h"
 #include "packsim/transport/transport.h"
@@ -86,6 +88,25 @@ tc::RoceV2LossRecoveryConfig makeGoBackNLossRecovery(
 tc::RoceV2LossRecoveryConfig makeGoBackNLossRecoveryWithDefaultRnrTimeIdx() {
   tc::RoceV2LossRecoveryConfig lossRecovery;
   lossRecovery.goBackN() = tc::GoBackNLrConfig{};
+  return lossRecovery;
+}
+
+// A made-up profile: first exponent 5..7, one range of exponents 7..17 with
+// three tries each, a 67.1 ms cap (4.096 us << 14) and a budget exponent of 30.
+tc::RoceV2LossRecoveryConfig makeAdpRetxLossRecovery() {
+  tc::AdpRetxTimeoutRange range;
+  range.lowBoundExp() = 7;
+  range.sizeExp() = 10;
+  range.retryNum() = 3;
+  range.decMode() = tc::AdpRetxDecMode::TO_LOW_BOUND;
+  tc::AdpRetxLrConfig adpRetx;
+  adpRetx.initLowBoundExp() = 5;
+  adpRetx.initRangeSize() = 3;
+  adpRetx.timeoutRanges() = {range};
+  adpRetx.qpAckTimeoutExp() = 14;
+  adpRetx.retxTotalTimeoutExp() = 30;
+  tc::RoceV2LossRecoveryConfig lossRecovery;
+  lossRecovery.adpRetx() = std::move(adpRetx);
   return lossRecovery;
 }
 
@@ -155,6 +176,64 @@ TEST(RoceTransportConfigFromThrift, ComposableGoBackNUsesDefaultRnrIdx) {
       makeGoBackNLossRecoveryWithDefaultRnrTimeIdx()));
   EXPECT_EQ(cfg.errorRecovery, Er::GO_BACK_N);
   EXPECT_EQ(cfg.rnrTimeIdx, 1);
+}
+
+TEST(RoceTransportConfigFromThrift, AdpRetxCarriesItsProfile) {
+  const auto config = RoceTransportConfig::fromThrift(
+      makeRoce(makeDummyCongestionControl(), makeAdpRetxLossRecovery()));
+
+  EXPECT_EQ(config.errorRecovery, Er::ADP_RETX);
+  const AdpRetxTimeoutProfile& profile = config.adpRetxProfile;
+  EXPECT_EQ(profile.timeBase, Duration::fromUs(4));
+  EXPECT_EQ(profile.initLowBound, 5);
+  EXPECT_EQ(profile.initRangeSize, 3);
+  ASSERT_EQ(profile.ranges.size(), 1u);
+  EXPECT_EQ(profile.ranges[0].lowBound, 7);
+  EXPECT_EQ(profile.ranges[0].size, 10);
+  EXPECT_EQ(profile.ranges[0].retryNum, 3);
+  EXPECT_EQ(profile.ranges[0].decMode, AdpRetxDecMode::TO_LOW_BOUND);
+  EXPECT_EQ(profile.maxTimeout, Duration::fromNs(67'108'864));
+  EXPECT_TRUE(profile.qpTotalTimeout);
+  EXPECT_EQ(profile.retryCnt, 7);
+  EXPECT_EQ(profile.retxTotalTimeoutExp, 30);
+}
+
+TEST(RoceTransportConfigFromThrift, AdpRetxWithoutRangesThrows) {
+  auto lossRecovery = makeAdpRetxLossRecovery();
+  lossRecovery.adpRetx()->timeoutRanges()->clear();
+
+  EXPECT_THAT(
+      [&] {
+        RoceTransportConfig::fromThrift(
+            makeRoce(makeDummyCongestionControl(), lossRecovery));
+      },
+      ThrowsMessage<std::invalid_argument>(HasSubstr("the number of ranges")));
+}
+
+TEST(RoceTransportConfigFromThrift, AdpRetxAckTimeoutExponentZeroThrows) {
+  auto lossRecovery = makeAdpRetxLossRecovery();
+  lossRecovery.adpRetx()->qpAckTimeoutExp() = 0;
+
+  EXPECT_THAT(
+      [&] {
+        RoceTransportConfig::fromThrift(
+            makeRoce(makeDummyCongestionControl(), lossRecovery));
+      },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "AdpRetxLrConfig.qpAckTimeoutExp must be in [1, 31], got 0")));
+}
+
+TEST(RoceTransportConfigFromThrift, AdpRetxAckTimeoutExponentAbove31Throws) {
+  auto lossRecovery = makeAdpRetxLossRecovery();
+  lossRecovery.adpRetx()->qpAckTimeoutExp() = 32;
+
+  EXPECT_THAT(
+      [&] {
+        RoceTransportConfig::fromThrift(
+            makeRoce(makeDummyCongestionControl(), lossRecovery));
+      },
+      ThrowsMessage<std::invalid_argument>(HasSubstr(
+          "AdpRetxLrConfig.qpAckTimeoutExp must be in [1, 31], got 32")));
 }
 
 TEST(RoceTransportConfigFromThrift, CreditFlowControlIsOffByDefault) {
