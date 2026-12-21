@@ -293,26 +293,19 @@ TEST_F(QueuesTxAvailabilityTest, AvailabilityIsTrackedPerQueue) {
 
 using QueuesPopPacketTest = QueuesTestBase;
 
-// On a Queues that has never had a successful push, the pop is refused by the
-// `queuedPkts_ == 0` guard before any queue is consulted, and the caller's
-// packet slot is left untouched rather than cleared.
-TEST_F(QueuesPopPacketTest, PopPacketReportsSentinelBeforeTheFirstPush) {
+// With every queue empty, the pop returns before the scheduler runs, and
+// clears the caller's packet as it does when no queue is eligible.
+TEST_F(QueuesPopPacketTest, PopPacketClearsOutputBeforeTheFirstPush) {
   Queues queues = makeQueues(8);
   PacketPtr pkt = createPacket<PacketType::UDP>(kPayloadBytes);
-  const auto* untouched = pkt.get();
 
   EXPECT_FALSE(queues.popPacket(pkt).has_value());
 
-  EXPECT_EQ(pkt.get(), untouched);
+  EXPECT_EQ(pkt.get(), nullptr);
 }
 
-// The same "nothing to pop" situation reached the other way round. popPacket()
-// never decrements queuedPkts_ -- only pushPacket() increments it -- so once a
-// queue has been pushed to, the counter stays non-zero forever and the guard
-// above is never taken again. A drained queue therefore falls through to the
-// no-eligible-queue path instead, which DOES clear the caller's packet. The
-// two sentinel paths are indistinguishable to a caller reading only the return
-// value, so pin the difference rather than leaving it to be discovered.
+// A queue that held a packet and drained leaves every queue empty again, so
+// the pop clears the caller's packet as it does before the first push.
 TEST_F(QueuesPopPacketTest, PopPacketClearsOutputOnAQueueDrainedAfterAPush) {
   Queues queues = makeQueues(8);
   ASSERT_NO_FATAL_FAILURE(pushPackets(queues, 3, 1));
@@ -321,9 +314,7 @@ TEST_F(QueuesPopPacketTest, PopPacketClearsOutputOnAQueueDrainedAfterAPush) {
 
   EXPECT_FALSE(queues.popPacket(pkt).has_value());
 
-  EXPECT_EQ(pkt.get(), nullptr)
-      << "a drained queue takes the no-eligible-queue path, which clears the "
-         "caller's packet, unlike the never-pushed case above";
+  EXPECT_EQ(pkt.get(), nullptr);
 }
 
 // Packets are queued but the gate rejects every head packet, so the scheduler
@@ -709,4 +700,32 @@ TEST_F(CosQMetaDataStorageTest, BurstAfterAShrinkStaysFirstInFirstOut) {
 }
 
 } // namespace
+
+// Reads the private count of queued packets. `Queues` names this test as a
+// friend in `packsim`, so it is declared outside the anonymous namespace.
+TEST(QueuesOccupancyTest, QueuedPacketCountReturnsToZeroWhenTheQueuesDrain) {
+  Scheduler sched;
+  SimContext simCtx{&sched, /*seed=*/0};
+  Queues queues(
+      &simCtx,
+      makeFilterCfg(2, /*minBytes=*/0, /*maxBytes=*/0),
+      SchedulingAlgorithmType::RR,
+      makeNoDropQueueCfgs(2));
+  for (uint8_t cos = 0; cos < 2; ++cos) {
+    PacketPtr pkt = createPacket<PacketType::UDP>(kPayloadBytes);
+    pkt.as<UdpPacket>()->dscp = kDscpForQueue.at(cos);
+    ASSERT_TRUE(queues.pushPacket(pkt).second);
+  }
+  ASSERT_EQ(queues.queuedPkts_, 2u);
+  PacketPtr pkt;
+
+  ASSERT_TRUE(queues.popPacket(pkt).has_value());
+  EXPECT_EQ(queues.queuedPkts_, 1u);
+  const auto cos = queues.peekQueue();
+  ASSERT_TRUE(cos.has_value());
+  ASSERT_TRUE(queues.popPacketFromQueue(*cos, pkt));
+
+  EXPECT_EQ(queues.queuedPkts_, 0u);
+}
+
 } // namespace packsim

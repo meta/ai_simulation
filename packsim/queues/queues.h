@@ -267,7 +267,8 @@ class Queues : private folly::NonCopyableNonMovable {
   /**
    * Pop a packet from the next scheduled queue.
    *
-   * @param pkt       Output parameter for the popped packet
+   * @param pkt       Output parameter for the popped packet; nullptr when
+   *                  this returns `nullopt`
    * @param ecnMarked Optional output parameter for ECN marking status
    *
    * @return          The queue the packet came from, or `nullopt` when no
@@ -445,6 +446,9 @@ class Queues : private folly::NonCopyableNonMovable {
   FOLLY_GTEST_FRIEND_TEST(SwitchQueuesTest, TestWRRSchedulerWithPause);
   FOLLY_GTEST_FRIEND_TEST(SwitchQueuesTest, TestWRRSchedulerSpecialCase);
   FOLLY_GTEST_FRIEND_TEST(SwitchQueuesTest, TestWRRSchedulerSingleWeight);
+  FOLLY_GTEST_FRIEND_TEST(
+      QueuesOccupancyTest,
+      QueuedPacketCountReturnsToZeroWhenTheQueuesDrain);
 
   /**
    * The body of `pushPacket` and `pushPacketByMove`: filters and admits `pkt`,
@@ -471,6 +475,8 @@ class Queues : private folly::NonCopyableNonMovable {
       coloredHandlers_;
 
   uint8_t numQueues_{0};
+  // This counts the packets in all queues together. While it is 0,
+  // `popPacket()` returns without running the scheduler.
   size_t queuedPkts_{0};
   bool useColor_{false};
 
@@ -523,6 +529,7 @@ bool Queues::popPacketFromQueue(
     return false;
   }
   q.dequeueTxPacket(outPkt, simCtx_->now());
+  --queuedPkts_;
   auto handler = getHandler(outPkt, cos);
   const bool m = handler->handlePacketAfterScheduling(outPkt);
   if (ecnMarked) {
@@ -534,6 +541,7 @@ bool Queues::popPacketFromQueue(
 
 std::optional<uint8_t> Queues::popPacket(PacketPtr& outPkt, bool* marked) {
   if (queuedPkts_ == 0) {
+    outPkt = nullptr;
     return std::nullopt;
   }
 

@@ -476,6 +476,9 @@ on `main` has the detail.
   assigned, and `createPacket` no longer writes the type.
 - `EthernetChannel::sendPacket()` in `packsim/link-layer/eth-channel.h` takes
   as `dst` only one of the channel's two ports, and needs both attached.
+- `Queues::popPacket()`, in `packsim/queues/queues.h`, sets its output packet
+  to null whenever it returns `std::nullopt`. Until a packet was first queued
+  in a `Queues`, it used to leave the output unchanged.
 - A `Dataflow` rank no longer posts a receive for the notify message, which no
   Dataflow rank sends. The transport then never creates the notify queue pair
   of a Dataflow rank pair, so a NIC's `perDestStats` loses one all-zero row per
