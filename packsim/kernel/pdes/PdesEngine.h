@@ -40,6 +40,7 @@
 #include "packsim/kernel/pdes/EventPool.h"
 #include "packsim/kernel/pdes/ObjectAllocator.h"
 #include "packsim/kernel/pdes/RawEvent.h"
+#include "packsim/kernel/pdes/RunningContext.h"
 #include "packsim/kernel/pdes/SimulationContext.h"
 
 DECLARE_double(pdes_rebalance_seconds);
@@ -100,9 +101,6 @@ struct WorkerThread {
   // before a run's first frame and after a rebalance, while the workers wait.
   // With work sharing, every worker claims entries from it.
   std::vector<SimulationContext*> frameContexts;
-
-  // Context from currently executing event.
-  SimulationContext* currentContext{};
 
   // Index of the current thread in the pool.
   size_t threadId{};
@@ -502,7 +500,7 @@ class PdesEngine {
     // During run(), getCurrentThread() throws for a caller outside this
     // engine's worker pool instead of returning null.
     auto* const producer = LIKELY(isRunning_) ? getCurrentThread() : nullptr;
-    auto* const source = producer ? producer->currentContext : nullptr;
+    auto* const source = producer ? RunningContext::get() : nullptr;
     const auto nowFs = source ? source->nowFs() : lastEventTimeFs_;
     const uint64_t timeFs = nowFs + delayFs;
     if (timeFs < nowFs) {
@@ -588,7 +586,7 @@ class PdesEngine {
    */
   void enqueueRemote(RawEvent& event, detail::WorkerThread& producer) {
     const size_t destination = contextToThreadNum(event.context);
-    auto& source = *producer.currentContext;
+    auto& source = *RunningContext::get();
     event.setSortId(source.ctxIdx, source.nextEventId++);
     outboxes_[outboxIndex(producer.threadId, destination)].events.emplace_back(
         &event);

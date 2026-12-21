@@ -351,7 +351,10 @@ uint64_t PdesEngine::nowFs() const {
   if (UNLIKELY(!isRunning_)) {
     return lastEventTimeFs_;
   }
-  return getCurrentThread()->currentContext->currentTimeFs;
+  // getCurrentThread() throws for a caller outside this engine's worker pool,
+  // where RunningContext::get() is null or another engine's context.
+  getCurrentThread();
+  return RunningContext::get()->currentTimeFs;
 }
 
 uint64_t PdesEngine::getLookaheadTimeFs() const {
@@ -608,8 +611,6 @@ void PdesEngine::drainOutboxesTo(const size_t destination) {
 
 void PdesEngine::fillQueuesForNextFrame(detail::WorkerThread& worker) noexcept {
   try {
-    // No context's event runs until the next frame starts.
-    worker.currentContext = nullptr;
     drainOutboxesTo(worker.threadId);
     // An event in the next frame may register a new context, so the worker
     // runs from a snapshot of the list. Assigning keeps the capacity, so
@@ -645,7 +646,7 @@ void PdesEngine::runContextFrame(
               ownerThreadId));
     }
     // Execute all events that fall within time range.
-    worker.currentContext = context;
+    RunningContext::set(context);
     if (UNLIKELY(eventQ.shouldCompact())) {
       eventQ.compact(
           [](RawEvent* cancelled) { EventPool::get().push(cancelled); });
@@ -704,6 +705,7 @@ void PdesEngine::runContextFrame(
   } catch (...) {
     queueWorkerException(worker, event);
   }
+  RunningContext::set(nullptr);
 }
 
 void PdesEngine::runOwnContexts(detail::WorkerThread& worker) noexcept {
@@ -744,7 +746,6 @@ void PdesEngine::createThreadPool() {
     worker->threadPtr =
         std::make_unique<std::jthread>([workerPtr = worker.get(), this]() {
           tlsCurrentWorker = {.engine = this, .worker = workerPtr};
-          RunningContext::trackThisThread(workerPtr->currentContext);
           for (;;) {
             // Wait for the main thread to signal run.
             startSyncPointPtr_->arrive_and_wait();
@@ -803,7 +804,6 @@ void PdesEngine::rebalanceContexts() {
       ctxTimes.emplace(ctx->cpuTimeSpentNs, ctx);
     }
     ctxs->clear();
-    thread->currentContext = nullptr;
   }
 
   // If flag is not set, reset the time spent per context to 0. We've already

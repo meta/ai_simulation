@@ -39,6 +39,7 @@
 #include "packsim/kernel/pdes/EventPool.h"
 #include "packsim/kernel/pdes/PdesEngine.h"
 #include "packsim/kernel/pdes/RawEvent.h"
+#include "packsim/kernel/pdes/RunningContext.h"
 #include "packsim/kernel/pdes/SimulationContext.h"
 
 using ::testing::AllOf;
@@ -1311,24 +1312,24 @@ TEST(PdesEngine, EachCallbackRunsOnItsDestination) {
   // Only an event of context2 writes it.
   std::optional<uint64_t> context2ReceivedFs;
   const auto receive = [&] {
-    EXPECT_EQ(pdes.getCurrentThread()->currentContext, &context1);
+    EXPECT_EQ(RunningContext::get(), &context1);
     receivedTimes.emplace_back(pdes.nowFs());
   };
   pdes.scheduleAfter(&context1, /* delayFs= */ 10, [&] {
-    EXPECT_EQ(pdes.getCurrentThread()->currentContext, &context1);
+    EXPECT_EQ(RunningContext::get(), &context1);
     pdes.scheduleRemote(&context2, /* delayFs= */ 5, [&] {
-      EXPECT_EQ(pdes.getCurrentThread()->currentContext, &context2);
+      EXPECT_EQ(RunningContext::get(), &context2);
       context2ReceivedFs = pdes.nowFs();
     });
   });
   pdes.scheduleAfter(&context2, /* delayFs= */ 10, [&] {
     // Two local events at different times send back to context1 at 50 fs.
     pdes.scheduleAfter(&context2, /* delayFs= */ 0, [&] {
-      EXPECT_EQ(pdes.getCurrentThread()->currentContext, &context2);
+      EXPECT_EQ(RunningContext::get(), &context2);
       pdes.scheduleRemote(&context1, /* delayFs= */ 40, receive);
     });
     pdes.scheduleAfter(&context2, /* delayFs= */ 30, [&] {
-      EXPECT_EQ(pdes.getCurrentThread()->currentContext, &context2);
+      EXPECT_EQ(RunningContext::get(), &context2);
       pdes.scheduleRemote(&context1, /* delayFs= */ 10, receive);
     });
   });
@@ -1337,6 +1338,49 @@ TEST(PdesEngine, EachCallbackRunsOnItsDestination) {
 
   EXPECT_THAT(receivedTimes, ElementsAre(50, 50));
   EXPECT_EQ(context2ReceivedFs, 15);
+}
+
+TEST(PdesEngine, RunningContextFollowsTheContextWhoseEventsRun) {
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
+  SimulationContext context1;
+  SimulationContext context2;
+  pdes.registerContext(&context1);
+  pdes.registerContext(&context2);
+  std::vector<const SimulationContext*> seenContexts;
+  // One worker runs both contexts, in different frames.
+  pdes.scheduleAfter(&context1, /* delayFs= */ 1, [&] {
+    seenContexts.emplace_back(RunningContext::get());
+  });
+  pdes.scheduleAfter(&context2, /* delayFs= */ 15, [&] {
+    seenContexts.emplace_back(RunningContext::get());
+  });
+  const SimulationContext* const beforeTheRun = RunningContext::get();
+
+  pdes.run();
+
+  const std::vector<const SimulationContext*> expected{&context1, &context2};
+  EXPECT_EQ(seenContexts, expected);
+  EXPECT_EQ(beforeTheRun, nullptr);
+  EXPECT_EQ(RunningContext::get(), nullptr);
+}
+
+TEST(PdesEngine, RunningContextIsNullOnAThreadOutsideThePoolDuringAnEvent) {
+  auto pdes = PdesEngine(/* lookaheadTimeFs= */ 10, /* numThreads= */ 1);
+  SimulationContext context;
+  pdes.registerContext(&context);
+  const SimulationContext* onTheEventsThread = nullptr;
+  const SimulationContext* onAnotherThread = &context;
+  pdes.scheduleAfter(&context, /* delayFs= */ 1, [&] {
+    onTheEventsThread = RunningContext::get();
+    std::thread([&onAnotherThread] {
+      onAnotherThread = RunningContext::get();
+    }).join();
+  });
+
+  pdes.run();
+
+  EXPECT_EQ(onTheEventsThread, &context);
+  EXPECT_EQ(onAnotherThread, nullptr);
 }
 
 TEST(PdesEngine, RebalanceEvents) {
