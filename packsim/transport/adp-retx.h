@@ -126,6 +126,11 @@ class AdpRetx final : public ErrorRecovery {
     return rnrDrops_;
   }
 
+  // The most packets held unacknowledged at once.
+  uint64_t maxUnackedPkts() const noexcept {
+    return maxUnackedPkts_;
+  }
+
   // Retransmit timer expiries that resent packets.
   uint64_t timeouts() const noexcept {
     return timeouts_;
@@ -167,6 +172,7 @@ class AdpRetx final : public ErrorRecovery {
   RetransmitStats retransmitStats_;
   uint64_t timeouts_{0};
   uint64_t rnrDrops_{0};
+  uint64_t maxUnackedPkts_{0};
   bool failed_{false};
 };
 

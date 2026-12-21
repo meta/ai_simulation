@@ -51,6 +51,10 @@ on `main` has the detail.
   otherwise it drops them. `timeoutRanges` has no default and must be set. It
   runs with `NicConfig.ackCoalescingFactor` and
   `RoceV2TransportConfig.maxUnackedPktsPerQp`, which Go-Back-N cannot.
+- `RoceV2TransportStats.adpRetx` (`AdpRetxStats` in
+  `packsim/if/transport_stats.thrift`): a NIC's adaptive retransmission
+  timeouts, failed queue pairs, RNR drops and the most packets one queue pair
+  held unacknowledged. Set only for a NIC that runs adaptive retransmission.
 - `DcqcnConfig.npMinTimeBetweenCnpsUs`: under DCQCN, a NIC port sends at
   most one CNP every that many microseconds over all its queue pairs (per
   queue pair with `npCnpPacingPerQp`). 0 answers every CE-marked packet, as

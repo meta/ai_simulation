@@ -11,6 +11,8 @@
 #include <compare>
 #include <limits>
 
+#include <folly/logging/xlog.h>
+
 #include "packsim/kernel/duration.h"
 
 namespace packsim {
@@ -88,6 +90,7 @@ void AdpRetx::onPacketScheduled(const RoceSendInfo& info) {
   }
   const bool wasIdle = reTxQ_.empty();
   reTxQ_.push(info);
+  maxUnackedPkts_ = std::max<uint64_t>(maxUnackedPkts_, reTxQ_.size());
   if (wasIdle) {
     restartDeadline();
   }
@@ -151,6 +154,11 @@ void AdpRetx::onTimer() {
     return;
   }
   if (simCtx_->now() >= deadline_) {
+    XLOGF(
+        DBG2,
+        "AdpRetx timeout at {}: {} without progress",
+        simCtx_->now(),
+        schedule_.currentTimeout());
     ++timeouts_;
     schedule_.onTimeout();
     reTxQ_.rewind(

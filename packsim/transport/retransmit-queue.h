@@ -89,6 +89,11 @@ class RetransmitQueue {
     return packets_.empty();
   }
 
+  // How many packets are queued.
+  size_t size() const noexcept {
+    return packets_.size();
+  }
+
   /**
    * Point the cursor at the `index`-th oldest packet and let it hand out at
    * most `packetLimit` packets.

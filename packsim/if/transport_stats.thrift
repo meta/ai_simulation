@@ -62,6 +62,18 @@ struct ZtrRttStats {
   14: uint64 sendTurns = 0;
 }
 
+// Adaptive retransmission counters of a NIC, over its queue pairs.
+struct AdpRetxStats {
+  // Retransmit timer expiries that resent packets.
+  1: uint64 timeouts = 0;
+  // Queue pairs that went without progress for their total budget and failed.
+  2: uint64 qpsFailed = 0;
+  // Packets dropped where an RNR NACK would have been sent.
+  3: uint64 rnrDrops = 0;
+  // The most packets one queue pair held unacknowledged at once.
+  4: uint64 maxUnackedPkts = 0;
+}
+
 struct RoceV2TransportStats {
   // Total number of retransmitted packets.
   1: uint64 retxPkts = 0;
@@ -78,6 +90,8 @@ struct RoceV2TransportStats {
   // connection, typically an earlier queue pair with the same number. Set only
   // when not 0, so other runs' results are unchanged.
   6: optional uint64 staleAckPkts;
+  // Set only for a NIC that runs adaptive retransmission, likewise.
+  7: optional AdpRetxStats adpRetx;
 }
 
 // Ids 1 and 2 held fields that were removed.

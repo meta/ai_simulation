@@ -114,6 +114,22 @@ bool isRttEcho(const RocePacket& pkt) noexcept {
       static_cast<const RoceRttProbePacket&>(pkt).isEcho;
 }
 
+// Add `socket`'s adaptive retransmission counts to `stats`.
+void addAdpRetxStats(
+    const RoceSocketBase& socket,
+    packsim::thrift::AdpRetxStats& stats) {
+  // The transport builds an AdpRetx for every socket of a NIC that runs
+  // adaptive retransmission.
+  const auto* recovery =
+      dynamic_cast<const AdpRetx*>(socket.getErrorRecovery());
+  XCHECK(recovery) << socket.getDstId().toString() << ": no AdpRetx";
+  *stats.timeouts() += recovery->timeouts();
+  *stats.qpsFailed() += recovery->isFailed() ? 1 : 0;
+  *stats.rnrDrops() += recovery->rnrDrops();
+  *stats.maxUnackedPkts() =
+      std::max(*stats.maxUnackedPkts(), recovery->maxUnackedPkts());
+}
+
 // Add `socket`'s probes and its ZTR-RTT controller's counts to `stats`.
 void addZtrRttStats(
     const RoceSocketBase& socket,
@@ -2205,6 +2221,9 @@ packsim::thrift::NicSummary RoceTransportBase::getNicStatsSummaryResults()
   const bool isZtrRtt = roceCfg_.congestionControl ==
       RoceTransportConfig::CongestionControl::ZTR_RTT;
   packsim::thrift::ZtrRttStats ztrRttStats;
+  const bool isAdpRetx =
+      roceCfg_.errorRecovery == RoceTransportConfig::ErrorRecovery::ADP_RETX;
+  packsim::thrift::AdpRetxStats adpRetxStats;
   for (const auto& s : sockets_) {
     packsim::thrift::IntfPktStatsEntry entry;
     entry.destId() = s->getDstId().asVec();
@@ -2222,6 +2241,9 @@ packsim::thrift::NicSummary RoceTransportBase::getNicStatsSummaryResults()
     if (isZtrRtt) {
       addZtrRttStats(*roceSocket, ztrRttStats);
     }
+    if (isAdpRetx) {
+      addAdpRetxStats(*roceSocket, adpRetxStats);
+    }
   }
 
   if (isZtrRtt) {
@@ -2229,6 +2251,9 @@ packsim::thrift::NicSummary RoceTransportBase::getNicStatsSummaryResults()
   }
   if (staleAckPkts_ > 0) {
     roceV2Stats.staleAckPkts() = staleAckPkts_;
+  }
+  if (isAdpRetx) {
+    roceV2Stats.adpRetx() = std::move(adpRetxStats);
   }
   if (isZtrRtt || staleAckPkts_ > 0 ||
       roceCfg_.errorRecovery != RoceTransportConfig::ErrorRecovery::NONE) {

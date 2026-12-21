@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "packsim/if/gen-cpp2/nic_config_types.h"
+#include "packsim/if/gen-cpp2/transport_stats_types.h"
 #include "packsim/kernel/duration.h"
 #include "packsim/kernel/time.h"
 #include "packsim/packet/pfc.h"
@@ -55,7 +56,8 @@ class RoceAdpRetxTest : public RoceTransportSimTest {
   /**
    * Send a SEND of each of @p sizesBytes, in order, and run the loopback. The
    * wire drops the first copy of each data packet whose PSN is in
-   * droppedPsns_ and of each ACK in droppedAcks_.
+   * droppedPsns_ and of each ACK in droppedAcks_, and every copy of each
+   * data packet whose PSN is in alwaysDroppedPsns_.
    *
    * @param sizesBytes  Each SEND's size in bytes.
    *
@@ -71,7 +73,8 @@ class RoceAdpRetxTest : public RoceTransportSimTest {
     std::set<uint32_t> droppedOnce;
     src.setSendPacketFn([&, this](const PacketPtr& pkt) {
       const uint32_t psn = pkt.as<RocePacket>()->psn;
-      if (droppedPsns_.contains(psn) && droppedOnce.insert(psn).second) {
+      if (alwaysDroppedPsns_.contains(psn) ||
+          (droppedPsns_.contains(psn) && droppedOnce.insert(psn).second)) {
         src.onPacketSent(pkt, nullptr);
         return true;
       }
@@ -105,20 +108,34 @@ class RoceAdpRetxTest : public RoceTransportSimTest {
     dst.setOnMessageReceivedCallback([](Message*) {});
     Socket* const srcSocket = src.connect(dstId_, 1234, 0, 0);
     Socket* const dstSocket = dst.connect(srcId_, 2345, 0, 0);
-    simCtx_.scheduleNow([&] {
+    const auto postRecvs = [&] {
       for (Message& recv : recvs) {
         dstSocket->recv(&recv);
+      }
+    };
+    simCtx_.scheduleNow([&] {
+      if (recvPostDelayNs_ == 0) {
+        postRecvs();
       }
       for (Message& sendMsg : sends) {
         srcSocket->send(&sendMsg);
       }
     });
+    if (recvPostDelayNs_ > 0) {
+      simCtx_.schedule(Duration::fromNs(recvPostDelayNs_), postRecvs);
+    }
     scheduler_.run(Time::fromMs(1));
-    retxPkts_ = *src.getNicStatsSummaryResults()
-                     .nicStats()
-                     ->transport()
-                     ->roceV2()
-                     ->retxPkts();
+    const auto roceV2Stats =
+        *src.getNicStatsSummaryResults().nicStats()->transport()->roceV2();
+    retxPkts_ = *roceV2Stats.retxPkts();
+    adpRetxStats_ =
+        roceV2Stats.adpRetx().value_or(packsim::thrift::AdpRetxStats{});
+    dstAdpRetxStats_ = dst.getNicStatsSummaryResults()
+                           .nicStats()
+                           ->transport()
+                           ->roceV2()
+                           ->adpRetx()
+                           .value_or(packsim::thrift::AdpRetxStats{});
     return ackedNs;
   }
 
@@ -133,6 +150,8 @@ class RoceAdpRetxTest : public RoceTransportSimTest {
   RoceTransportConfig roceCfg_;
   // Data packets whose first copy the wire drops, by PSN.
   std::set<uint32_t> droppedPsns_;
+  // Data packets whose every copy the wire drops, by PSN.
+  std::set<uint32_t> alwaysDroppedPsns_;
   // ACKs whose first copy the wire drops: the PSN and whether coalesced.
   std::set<std::pair<uint32_t, bool>> droppedAcks_;
   // How much longer than kWireDelayNs each data packet with these PSNs takes,
@@ -140,6 +159,11 @@ class RoceAdpRetxTest : public RoceTransportSimTest {
   std::map<uint32_t, uint64_t> extraDelayNs_;
   // Packets the sender retransmitted.
   uint64_t retxPkts_{0};
+  // The sender's and the receiver's adaptive retransmission counters.
+  packsim::thrift::AdpRetxStats adpRetxStats_;
+  packsim::thrift::AdpRetxStats dstAdpRetxStats_;
+  // How long after the SENDs the receiver posts its receives, in ns.
+  uint64_t recvPostDelayNs_{0};
 };
 
 // A SEND of 4 packets of kMaxRdmaPayload bytes each.
@@ -162,6 +186,9 @@ TEST_F(RoceAdpRetxTest, ALostPacketIsResentAfterTheFirstTimeout) {
   EXPECT_GT(ackedNs[0], 32'000u);
   EXPECT_LT(ackedNs[0], 33'000u);
   EXPECT_EQ(retxPkts_, 4u);
+  EXPECT_EQ(*adpRetxStats_.timeouts(), 1u);
+  EXPECT_EQ(*adpRetxStats_.maxUnackedPkts(), 4u);
+  EXPECT_EQ(*adpRetxStats_.qpsFailed(), 0u);
 }
 
 // With three exponents in the initial window, the first timeout is one of
@@ -173,6 +200,32 @@ TEST_F(RoceAdpRetxTest, TheFirstTimeoutComesFromTheInitialWindow) {
   const uint64_t ackedNs = send({kFourPacketsBytes})[0];
 
   EXPECT_THAT(ackedNs / 1'000, AnyOf(32u, 64u, 128u)) << ackedNs;
+}
+
+// The receive is posted 10 us late, so each of the SEND's 4 packets finds none:
+// the receiver drops and counts them instead of sending an RNR NACK, and the
+// timeout's resend completes the SEND.
+TEST_F(RoceAdpRetxTest, ASendAheadOfItsReceiveIsDroppedThenResent) {
+  recvPostDelayNs_ = 10'000;
+
+  const std::vector<uint64_t> ackedNs = send({kFourPacketsBytes});
+
+  EXPECT_GT(ackedNs[0], 32'000u);
+  EXPECT_LT(ackedNs[0], 33'000u);
+  EXPECT_EQ(*dstAdpRetxStats_.rnrDrops(), 4u);
+}
+
+// Every copy of PSN 2 is lost, so no ACK ever comes; the queue pair fails
+// once its budget, a 64 us cap times two tries, runs out.
+TEST_F(RoceAdpRetxTest, AQueuePairWithoutProgressFailsAfterItsBudget) {
+  roceCfg_.adpRetxProfile.maxTimeout = Duration::fromUs(64);
+  roceCfg_.adpRetxProfile.retryCnt = 2;
+  alwaysDroppedPsns_ = {2};
+
+  const std::vector<uint64_t> ackedNs = send({kFourPacketsBytes});
+
+  EXPECT_EQ(ackedNs[0], 0u);
+  EXPECT_EQ(*adpRetxStats_.qpsFailed(), 1u);
 }
 
 TEST_F(RoceAdpRetxTest, CoalescedAcksCarryAWindowedSend) {

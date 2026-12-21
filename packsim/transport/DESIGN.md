@@ -17,7 +17,7 @@ is at the repository root.
 Transport (base interface)
 └── RoceTransportBase    (one per endpoint; holds a RoceTransportConfig)
       owns a RoceSocketBase per QP, each of which owns
-        ErrorRecovery?      (error recovery — GoBackNRecovery today)
+        ErrorRecovery?      (error recovery — GoBackNRecovery or AdpRetx)
         CongestionControl?  (congestion control — DcqcnCongestionControl or
                              ZtrRttCongestionControl)
 ```
@@ -45,6 +45,9 @@ This means:
 | `transport/roce-base.cpp` | Unified implementation that delegates to strategy components; also `RoceTransportConfig::fromThrift()` |
 | `transport/roce-send-info.h` | `RoceSendInfo` — per-packet send metadata; a leaf header shared by the socket and the error-recovery component |
 | `transport/error-recovery.h/.cpp` | `ErrorRecovery` ABC; `GoBackNRecovery` — Go-Back-N ARQ error recovery |
+| `transport/retransmit-queue.h/.cpp` | `RetransmitQueue` — the unacknowledged packets and the retransmit cursor both error-recovery strategies keep |
+| `transport/adp-retx-timeout-schedule.h/.cpp` | `AdpRetxTimeoutSchedule` — one queue pair's adaptive retransmission timeout: profile checks, escalation through ranges, step-down after progress |
+| `transport/adp-retx.h/.cpp` | `AdpRetx` — adaptive retransmission: cumulative ACKs, one lazy retransmit timer, Go-Back-N resends after a timeout, failure after the total budget |
 | `transport/congestion-control.h/.cpp` | `CongestionControl` ABC; `DcqcnCongestionControl` — DCQCN rate-based congestion control, including the rate-control state machine itself |
 | `transport/token-bucket-pacer.h/.cpp` | `TokenBucketPacer` — the token bucket a rate-based congestion control paces its socket with |
 | `transport/ztr-rtt-congestion-control.h/.cpp` | `ZtrRttCongestionControl` — ZTR-RTT congestion control: probes, the probe timeout, pacing, CNPs, statistics and tracing around the rate update |
@@ -64,7 +67,7 @@ which `fromThrift()` builds from the `roceV2` arm of the NIC's
 
 ```cpp
 struct RoceTransportConfig {
-  enum class ErrorRecovery { NONE, GO_BACK_N };
+  enum class ErrorRecovery { NONE, GO_BACK_N, ADP_RETX };
   enum class CongestionControl { NONE, DCQCN, ZTR_RTT };
 
   ErrorRecovery errorRecovery = ErrorRecovery::NONE;
@@ -75,6 +78,8 @@ struct RoceTransportConfig {
   // Go-Back-N config (only used when errorRecovery == GO_BACK_N).
   uint8_t rnrTimeIdx = 1;
   bool selectiveGapRepair = false;
+  // Adaptive retransmission profile (only used when errorRecovery == ADP_RETX).
+  AdpRetxTimeoutProfile adpRetxProfile;
   // RoceV2TransportConfig.creditFlowControl.
   bool creditFlowControl = false;
   // RoceV2TransportConfig.sendOrder.
@@ -286,6 +291,8 @@ class SelectiveAckRecovery final : public ErrorRecovery {
   std::vector<std::pair<uint32_t, uint32_t>> takeReadyDeferredAcks(
       uint32_t expectedPsn) override;
   void onSendRnrRequested(uint32_t psn) override;
+  AckResult onCoalescedAck(uint32_t nextPsn) override;
+  bool supportsAckCoalescing() const noexcept override;
   RetransmitStats getRetransmitStats() const noexcept override;
   bool isFailed() const noexcept override;
 };
@@ -297,7 +304,7 @@ The strategy reaches back into the socket via `emitNackPacket` and
 ### 2. Add to RoceTransportConfig
 
 ```cpp
-enum class ErrorRecovery { NONE, GO_BACK_N, SELECTIVE_ACK };
+enum class ErrorRecovery { NONE, GO_BACK_N, ADP_RETX, SELECTIVE_ACK };
 ```
 
 Add a field for each parameter of the strategy too, as `rnrTimeIdx` and
@@ -311,9 +318,8 @@ In `RoceTransportBase::makeSocket()` (`transport/roce-base.cpp`), set the local
 `roceCfg_.errorRecovery` selects it, capturing its parameters from `roceCfg_`;
 the `RoceSocketBase` constructor calls it with the socket and the `SimContext`.
 Socket methods such as `isPsnOk` and `ackRcvd` already delegate to
-`errorRecovery_`. Also widen the `GO_BACK_N` check in
-`RoceTransportBase::getNicStatsSummaryResults()`, which otherwise leaves the
-strategy's retransmit counters (`getRetransmitStats()`) out of the result.
+`errorRecovery_`. `RoceTransportBase::getNicStatsSummaryResults()` reports any
+strategy's retransmit counters (`getRetransmitStats()`).
 
 If the new recovery mechanism needs another decision point, add a virtual hook
 with a behavior-preserving default to `ErrorRecovery` and call it from the

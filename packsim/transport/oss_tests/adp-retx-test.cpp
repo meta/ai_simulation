@@ -98,6 +98,13 @@ class AdpRetxTest : public ::testing::Test {
   AdpRetx recovery_{profile_, socket_, simCtx_, /*initExponent=*/0};
 };
 
+TEST_F(AdpRetxTest, CountsTheMostPacketsHeldUnacknowledged) {
+  recovery_.onAck(/*psn=*/2);
+  recovery_.onPacketScheduled(makeSendInfo(4, 12, /*isLastPkt=*/true));
+
+  EXPECT_EQ(recovery_.maxUnackedPkts(), 3u);
+}
+
 TEST_F(AdpRetxTest, AckBeforeAnyMessageEndsIsStale) {
   EXPECT_TRUE(recovery_.onAck(/*psn=*/1).isStale);
 }
