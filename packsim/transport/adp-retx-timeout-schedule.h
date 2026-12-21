@@ -54,10 +54,20 @@ struct AdpRetxTimeoutProfile {
  *
  * Example usage:
  *
+ *      AdpRetxTimeoutSchedule::validate(profile);  // when the config loads
  *      const Duration budget = AdpRetxTimeoutSchedule::totalBudget(profile);
  */
 class AdpRetxTimeoutSchedule {
  public:
+  /**
+   * Check a profile against the bounds the NIC and this schedule accept.
+   *
+   * @param profile  The profile to check.
+   *
+   * @throw std::invalid_argument naming the first field out of bounds.
+   */
+  static void validate(const AdpRetxTimeoutProfile& profile);
+
   /**
    * Time without forward progress after which the QP fails.
    *
