@@ -24,7 +24,7 @@ TEST(RawEvent, ResetClearsFieldsAndBumpsVersion) {
   RawEvent event;
   event.timeFs = 123;
   event.sortId = 456;
-  event.queueIndex = RawEvent::kCancelled;
+  event.cancelled = true;
   event.func = [] {
   }; // set non-empty so the post-reset func check is meaningful
   event.context = reinterpret_cast<SimulationContext*>(&sentinel); // non-null
@@ -34,7 +34,7 @@ TEST(RawEvent, ResetClearsFieldsAndBumpsVersion) {
 
   EXPECT_EQ(event.timeFs, 0);
   EXPECT_EQ(event.sortId, 0u);
-  EXPECT_EQ(event.queueIndex, RawEvent::kNotQueued);
+  EXPECT_FALSE(event.cancelled);
   EXPECT_FALSE(static_cast<bool>(event.func));
   EXPECT_EQ(event.context, nullptr);
   EXPECT_EQ(event.version.load(), versionBefore + 1);

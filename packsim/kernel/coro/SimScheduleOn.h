@@ -20,7 +20,7 @@ namespace packsim::coro {
  * Cross-context coroutine migration awaitable.
  *
  * Suspends the coroutine on the current SimContext and resumes it on the
- * target SimContext. The resume is scheduled via `scheduleRemote()`, which
+ * target SimContext. The resume is scheduled via `scheduleNextFrame()`, which
  * adds the engine's lookahead delay to avoid causality paradoxes — the
  * coroutine resumes at `now() + lookahead` on the target context, not at
  * the same logical time it suspended.
@@ -71,8 +71,8 @@ struct SimScheduleOn {
 
   /**
    * Suspend the coroutine and schedule its resumption on `targetCtx` via
-   * `scheduleRemote` (adds engine lookahead delay to avoid causality
-   * paradoxes). Scheduler OOM (bad_alloc from `scheduleRemote`) escapes this
+   * `scheduleNextFrame` (adds engine lookahead delay to avoid causality
+   * paradoxes). Scheduler OOM (bad_alloc from `scheduleNextFrame`) escapes this
    * `noexcept` boundary and terminates the process (see SimTask.h, "Error
    * model"). The lookahead is always positive: `PdesEngine` rejects 0 when
    * it is constructed or set (see `PdesEngine.SetLookaheadTimeRejectsZero`).
@@ -80,7 +80,7 @@ struct SimScheduleOn {
    * @param h        Handle to the suspended coroutine frame.
    */
   void await_suspend(std::coroutine_handle<> h) const noexcept {
-    targetCtx->scheduleRemote([h] { h.resume(); });
+    targetCtx->scheduleNextFrame([h] { h.resume(); });
   }
 
   /** No-op. SimScheduleOn doesn't produce a value. */

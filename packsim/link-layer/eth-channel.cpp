@@ -113,29 +113,33 @@ Time EthernetChannel::startSerialize(
   return Time::fromNs(delayNs + expDelayNs);
 }
 
-Scheduler::EventHandle EthernetChannel::scheduleRemoteReceive(
+void EthernetChannel::scheduleRemoteReceive(
     const EthernetFrame& frame,
     EthernetPort* FOLLY_NONNULL src,
     Time delayUntilReceive) const {
   XDCHECK(src == ends_[0] || src == ends_[1])
       << "src must be one of the two attached ports";
   auto* dst = (src == ends_[0]) ? ends_[1] : ends_[0];
-  return sendPacket(frame, dst, delayUntilReceive);
+  sendPacket(frame, dst, delayUntilReceive);
 }
 
-Scheduler::EventHandle EthernetChannel::sendPacket(
+void EthernetChannel::sendPacket(
     const EthernetFrame& frame,
     EthernetPort* FOLLY_NONNULL dst,
     Time pktDelay) const {
   XDCHECK(dst == ends_[0] || dst == ends_[1])
       << "dst must be one of the two attached ports";
   const size_t dstEnd = (dst == ends_[0]) ? 0 : 1;
-  // Schedule through the scheduler of the other end's context, which every
-  // context shares. When scheduleRemoteReceive() sends, that is the sender's
-  // context, so the only data of the receiving side read here is its context's
-  // thread assignment.
-  return endCtxs_[1 - dstEnd]->getScheduler()->scheduleAfter(
-      endCtxs_[dstEnd], pktDelay, &EthernetPort::receive, dst, frame);
+  // When both ports run on one context, the sender runs on it, so the receive
+  // is a local event.
+  if (endCtxs_[0] == endCtxs_[1]) {
+    endCtxs_[dstEnd]->schedule(pktDelay, &EthernetPort::receive, dst, frame);
+    return;
+  }
+  // The sender runs on the other end's context. The only data of the
+  // receiving side that this reads is its context's thread assignment.
+  endCtxs_[1 - dstEnd]->scheduleRemote(
+      *endCtxs_[dstEnd], pktDelay, &EthernetPort::receive, dst, frame);
 }
 
 EthernetPort* FOLLY_NONNULL

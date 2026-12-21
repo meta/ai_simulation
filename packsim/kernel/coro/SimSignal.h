@@ -60,7 +60,7 @@ namespace packsim::coro {
  *
  * To signal from another context, enqueue a remote event:
  *
- *     targetCtx->scheduleRemote([&sig] { sig.signal(); });
+ *     targetCtx->scheduleNextFrame([&sig] { sig.signal(); });
  *
  * or `co_await simScheduleOn(targetCtx)` before calling signal().
  */

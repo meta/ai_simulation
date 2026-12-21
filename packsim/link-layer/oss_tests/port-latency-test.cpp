@@ -40,6 +40,10 @@ uint64_t runSimulationWithNicLatencies(
   simCfg.nicConfigMap()->at("default").txLatencyNs() = txLatencyNs;
   simCfg.nicConfigMap()->at("default").rxLatencyNs() = rxLatencyNs;
 
+  // Declared before the topology, so that its nodes, which hold pointers to
+  // these messages, are destroyed first.
+  Message sendMsg{};
+  Message receiveMsg{};
   auto flexTopo = std::make_unique<packsim::FlexTopology>(
       &scheduler, &simCtx.random, simCfg);
 
@@ -49,19 +53,24 @@ uint64_t runSimulationWithNicLatencies(
   auto srcId = src->getFlexId();
   auto dstId = dst->getFlexId();
 
-  auto msg = std::make_unique<packsim::Message>();
-  msg->sizeBytes = msgSize;
-  msg->connectionMessageId = 0;
-  msg->srcRank = 0;
-  msg->dstRank = 8;
-  msg->srcIdx = srcId;
-  msg->dstIdx = dstId;
-  msg->localQPN = 0;
-  msg->remoteQPN = 0;
+  sendMsg.sizeBytes = msgSize;
+  sendMsg.connectionMessageId = 0;
+  sendMsg.srcRank = 0;
+  sendMsg.dstRank = 8;
+  sendMsg.srcIdx = srcId;
+  sendMsg.dstIdx = dstId;
+  sendMsg.localQPN = 0;
+  sendMsg.remoteQPN = 0;
+  // Contexts can run at the same time on different threads, so each node
+  // gets its own copy of the message.
+  receiveMsg = sendMsg;
 
   uint64_t startTimeNs = simCtx.nowNs();
-  simCtx.scheduleNow(&WorkloadNode::makeSendRequest, src, msg.get());
-  simCtx.scheduleNow(&WorkloadNode::makeReceiveRequest, dst, msg.get());
+  // Each node runs on its own context, and only that context may call
+  // into the node.
+  src->getSimCtx()->scheduleNow(&WorkloadNode::makeSendRequest, src, &sendMsg);
+  dst->getSimCtx()->scheduleNow(
+      &WorkloadNode::makeReceiveRequest, dst, &receiveMsg);
 
   scheduler.run();
   uint64_t completionTimeNs = simCtx.nowNs();

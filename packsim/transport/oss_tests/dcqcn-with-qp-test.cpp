@@ -52,16 +52,22 @@ class RdmaQpDcqcnTest : public ::testing::TestWithParam<
     auto srcId = src->getFlexId();
     auto dstId = dst->getFlexId();
 
-    msg_ = std::make_unique<packsim::Message>();
-    msg_->sizeBytes = kPacketSizeBytes;
-    msg_->connectionMessageId = 0;
-    msg_->srcRank = srcIdx_;
-    msg_->dstRank = dstIdx_;
-    msg_->srcIdx = srcId;
-    msg_->dstIdx = dstId;
+    sendMsg_.sizeBytes = kPacketSizeBytes;
+    sendMsg_.connectionMessageId = 0;
+    sendMsg_.srcRank = srcIdx_;
+    sendMsg_.dstRank = dstIdx_;
+    sendMsg_.srcIdx = srcId;
+    sendMsg_.dstIdx = dstId;
+    // Contexts can run at the same time on different threads, so each node
+    // gets its own copy of the message.
+    receiveMsg_ = sendMsg_;
 
-    simCtx_.scheduleNow(&WorkloadNode::makeSendRequest, src_, msg_.get());
-    simCtx_.scheduleNow(&WorkloadNode::makeReceiveRequest, dst_, msg_.get());
+    // Each node runs on its own context, and only that context may call
+    // into the node.
+    src_->getSimCtx()->scheduleNow(
+        &WorkloadNode::makeSendRequest, src_, &sendMsg_);
+    dst_->getSimCtx()->scheduleNow(
+        &WorkloadNode::makeReceiveRequest, dst_, &receiveMsg_);
 
     scheduler_.run();
   }
@@ -80,9 +86,10 @@ class RdmaQpDcqcnTest : public ::testing::TestWithParam<
   packsim::thrift::Simulation simCfg_;
   uint32_t nHosts_{};
 
-  // Declared before flexTopo_ so the nodes, which hold the message and write
+  // Declared before flexTopo_ so the nodes, which hold the messages and write
   // these vectors, are destroyed first.
-  std::unique_ptr<packsim::Message> msg_;
+  Message sendMsg_{};
+  Message receiveMsg_{};
   std::vector<packsim::Message*> received_;
   std::vector<packsim::Message*> acked_;
 
@@ -95,8 +102,8 @@ class RdmaQpDcqcnTest : public ::testing::TestWithParam<
 };
 
 TEST_P(RdmaQpDcqcnTest, BasicTest) {
-  EXPECT_THAT(received_, ::testing::ElementsAre(msg_.get()));
-  EXPECT_THAT(acked_, ::testing::ElementsAre(msg_.get()));
+  EXPECT_THAT(received_, ::testing::ElementsAre(&receiveMsg_));
+  EXPECT_THAT(acked_, ::testing::ElementsAre(&sendMsg_));
 }
 
 INSTANTIATE_TEST_SUITE_P(

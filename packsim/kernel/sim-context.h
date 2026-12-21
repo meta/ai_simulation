@@ -13,8 +13,10 @@
 #include <utility>
 
 #include <folly/CppAttributes.h>
+#include <folly/logging/xlog.h>
 
 #include "packsim/kernel/duration.h"
+#include "packsim/kernel/pdes/RunningContext.h"
 #include "packsim/kernel/pdes/SimulationContext.h"
 #include "packsim/kernel/profile-recorder.h"
 #include "packsim/kernel/random.h"
@@ -56,9 +58,9 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
   // API here; pass a delay through to the scheduler.
   /**
    * Schedule `std::invoke(func, std::move(args)...)` on this context, `delay`
-   * after `Scheduler::timeNow()` (see `Scheduler::scheduleAfter`). An event
-   * from another context must land in a later frame. `scheduleRemote` uses
-   * one lookahead, which always suffices.
+   * after `Scheduler::timeNow()` (see `Scheduler::scheduleAfter`). While the
+   * engine runs, call it only from an event of this context. To schedule on
+   * another context, use `scheduleRemote` or `scheduleNextFrame`.
    *
    * @param delay  Offset from `Scheduler::timeNow()`.
    * @param func   Callable, function pointer or member-function pointer.
@@ -66,11 +68,11 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
    *               rvalues, so `func` takes each by value or by `const&`, never
    *               by non-const reference (see `Scheduler::scheduleAfter`).
    *
-   * @return  Handle that can cancel the event before it runs.
+   * @return  Handle that can cancel the event until it starts running.
    *
-   * @throw std::runtime_error if the event time overflows, if an event from
-   *        another context would run in the current frame, or if called
-   *        during a run from outside the PDES pool.
+   * @throw std::invalid_argument if called from another context during a run.
+   * @throw std::runtime_error if the event time overflows, or if called during
+   *        a run from outside the PDES pool.
    */
   template <typename TFunc, typename... TArgs>
   Scheduler::EventHandle
@@ -86,9 +88,10 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
    * @param func   Callable, function pointer or member-function pointer.
    * @param args   Arguments stored in the event and passed to `func`.
    *
-   * @return  Handle that can cancel the event before it runs.
+   * @return  Handle that can cancel the event until it starts running.
    *
-   * @throw std::runtime_error as the `Duration` overload does.
+   * @throw std::invalid_argument or std::runtime_error as the `Duration`
+   *        overload does.
    */
   template <typename TFunc, typename... TArgs>
   Scheduler::EventHandle
@@ -101,18 +104,20 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
 
   /**
    * Schedule `std::invoke(func, std::move(args)...)` on this context at
-   * `Scheduler::timeNow()`. Call it from this context or while the engine is
-   * not running; from another context use `scheduleRemote`.
+   * `Scheduler::timeNow()`. While the engine runs, call it only from an event
+   * of this context. To schedule on another context, use `scheduleRemote` or
+   * `scheduleNextFrame`.
    *
    * @param func  Callable, function pointer or member-function pointer.
    * @param args  Arguments stored in the event and passed to `func` as
    *              rvalues, so `func` takes each by value or by `const&`, never
    *              by non-const reference (see `Scheduler::scheduleAfter`).
    *
-   * @return  Handle that can cancel the event before it runs.
+   * @return  Handle that can cancel the event until it starts running.
    *
-   * @throw std::runtime_error if called from another context or from outside
-   *        the PDES worker pool during a run.
+   * @throw std::invalid_argument if called from another context during a run.
+   * @throw std::runtime_error if called from outside the PDES worker pool
+   *        during a run.
    */
   template <typename TFunc, typename... TArgs>
   Scheduler::EventHandle scheduleNow(TFunc&& func, TArgs&&... args) {
@@ -121,9 +126,14 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
   }
 
   /**
-   * Schedule `std::invoke(func, std::move(args)...)` on this context one
-   * lookahead after `Scheduler::timeNow()`, the smallest delay that is safe
-   * when the caller runs on another context.
+   * Schedule `std::invoke(func, std::move(args)...)` on this context, one
+   * lookahead after `Scheduler::timeNow()`. Any context may call it, this one
+   * included, and so may code that runs while the engine is stopped.
+   *
+   * Frames are one lookahead long, so during a run the event runs in the frame
+   * after the caller's. That is the earliest frame in which a context may
+   * receive an event from another context. Until the current frame ends, the
+   * event waits in the caller's outbox (see `Scheduler::scheduleRemote`).
    *
    * This coordinates events across all ranks of a collective without causality
    * paradoxes: one rank (rank 0, for example) acts as leader and the others
@@ -132,21 +142,91 @@ struct SimContext : public ::packsim::pdes::SimulationContext {
    * synchronization are needed, because the global scheduler orders the
    * workload-level events across ranks.
    *
+   * It returns no handle, so the event cannot be cancelled. A handle may only
+   * be used on its event's own context, and the caller usually runs on another
+   * one.
+   *
    * @param func  Callable, function pointer or member-function pointer.
    * @param args  Arguments stored in the event and passed to `func` as
    *              rvalues, so `func` takes each by value or by `const&`, never
    *              by non-const reference (see `Scheduler::scheduleAfter`).
    *
-   * @return  Handle that can cancel the event before it runs.
-   *
    * @throw std::runtime_error if the event time overflows or if called while
    *        the engine runs from outside the PDES pool.
    */
   template <typename TFunc, typename... TArgs>
-  Scheduler::EventHandle scheduleRemote(TFunc&& func, TArgs&&... args) {
-    return scheduler_->scheduleAfter(
+  void scheduleNextFrame(TFunc&& func, TArgs&&... args) {
+    scheduler_->scheduleRemote(
         this,
         getLookaheadTime(),
+        std::forward<TFunc>(func),
+        std::forward<TArgs>(args)...);
+  }
+
+  /**
+   * Schedule `std::invoke(func, std::move(args)...)` on `destination`, `delay`
+   * after `Scheduler::timeNow()`. Call it on the sending context: while the
+   * engine runs, that is the context whose event is running, which debug
+   * builds check. The call reads the scheduler pointer of this context only.
+   * Every context shares the same scheduler, and another worker may be
+   * writing the cache lines of `destination`.
+   *
+   * While the engine runs, the event waits in an outbox until the frame ends,
+   * even when `destination` is this context. So it must be due in a later
+   * frame; a delay of at least one lookahead always is. Between runs, it goes
+   * straight into `destination`'s queue.
+   *
+   * It returns no handle, so the event cannot be cancelled.
+   *
+   * @param destination  Context that runs the event.
+   * @param delay        Offset from `Scheduler::timeNow()`.
+   * @param func         Callable, function pointer or member-function pointer.
+   * @param args         Arguments stored in the event and passed to `func` as
+   *                     rvalues (see `Scheduler::scheduleAfter`).
+   *
+   * @throw std::invalid_argument if `destination` is not registered with this
+   *        context's scheduler.
+   * @throw std::runtime_error if the event time overflows, if while the
+   *        engine runs the event would be due before the end of the current
+   *        frame, or if called during a run from outside the PDES pool.
+   */
+  template <typename TFunc, typename... TArgs>
+  void scheduleRemote(
+      SimContext& destination,
+      const Duration delay,
+      TFunc&& func,
+      TArgs&&... args) {
+    XDCHECK(
+        pdes::RunningContext::get() == nullptr ||
+        pdes::RunningContext::get() == this)
+        << "call scheduleRemote() on the context whose event is running";
+    scheduler_->scheduleRemote(
+        &destination,
+        delay,
+        std::forward<TFunc>(func),
+        std::forward<TArgs>(args)...);
+  }
+
+  /**
+   * `scheduleRemote` with the delay held in a `Time`.
+   *
+   * @param destination  Context that runs the event.
+   * @param delay        Offset from `Scheduler::timeNow()`.
+   * @param func         Callable, function pointer or member-function pointer.
+   * @param args         Arguments stored in the event and passed to `func`.
+   *
+   * @throw std::invalid_argument or std::runtime_error as the `Duration`
+   *        overload does.
+   */
+  template <typename TFunc, typename... TArgs>
+  void scheduleRemote(
+      SimContext& destination,
+      Time const& delay,
+      TFunc&& func,
+      TArgs&&... args) {
+    scheduleRemote(
+        destination,
+        Duration(delay.getFs()),
         std::forward<TFunc>(func),
         std::forward<TArgs>(args)...);
   }

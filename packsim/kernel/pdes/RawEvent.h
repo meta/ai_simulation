@@ -50,24 +50,12 @@ struct RawEvent {
   // 4 bytes
   std::atomic_uint32_t version{0};
 
-  // Where the event is: kQueued in its context's queue, kNotQueued while it
-  // waits in an outbox or runs, and kCancelled once it is cancelled, wherever
-  // it is (see EventQueue::markCancelled).
-  // 4 bytes
-  uint32_t queueIndex = kNotQueued;
-
-  // queueIndex of an active event outside its context's queue.
-  static constexpr uint32_t kNotQueued = UINT32_MAX;
-
-  // queueIndex of an active event in its context's queue.
-  static constexpr uint32_t kQueued = 0;
-
-  // queueIndex of a cancelled event. One in its context's queue stays there
-  // until it reaches the front, where its worker recycles it, or until the
-  // queue drops cancelled entries (EventQueue::compact()); the thread that
-  // moves new events into their queues recycles one it finds instead of
-  // queueing it; one already running finishes that run.
-  static constexpr uint32_t kCancelled = kNotQueued - 1;
+  // True once the event is cancelled. Only an event in its context's queue can
+  // be cancelled (see EventQueue::markCancelled). A cancelled event stays in
+  // the queue until it reaches the front and its worker recycles it, or until
+  // the queue drops cancelled entries (EventQueue::compact()).
+  // 1 byte
+  bool cancelled = false;
 
   // Number of low-order bits of sortId reserved for the per-context event id;
   // the scheduling context index is packed into the remaining high-order bits.
@@ -109,7 +97,7 @@ struct RawEvent {
   // also order a context's move to another thread) order each access against
   // those it must see, and none of them publishes other data, so they only need
   // to be tear-free: the bump needs no read-modify-write and no store a fence.
-  // `queueIndex` follows the same rule, and no thread reads it while another
+  // `cancelled` follows the same rule, and no thread reads it while another
   // may write it, so it is a plain field. A handle used from another thread
   // within a frame races the event under any memory order.
   void endHandles() noexcept {
@@ -124,7 +112,7 @@ struct RawEvent {
     timeFs = 0;
     func = nullptr;
     context = nullptr;
-    queueIndex = kNotQueued;
+    cancelled = false;
   }
 };
 

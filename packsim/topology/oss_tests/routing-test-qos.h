@@ -86,18 +86,24 @@ class DprRoutingQosTest : public ::testing::TestWithParam<std::tuple<
     srcId_ = src_->getFlexId();
     dstId_ = dst_->getFlexId();
 
-    msg_ = std::make_unique<packsim::Message>();
-    msg_->sizeBytes = pktSize_;
-    msg_->connectionMessageId = 0;
-    msg_->srcRank = srcIdx_;
-    msg_->dstRank = dstIdx_;
-    msg_->srcIdx = srcId_;
-    msg_->dstIdx = dstId_;
-    msg_->localQPN = 0;
-    msg_->remoteQPN = 0;
+    sendMsg_.sizeBytes = pktSize_;
+    sendMsg_.connectionMessageId = 0;
+    sendMsg_.srcRank = srcIdx_;
+    sendMsg_.dstRank = dstIdx_;
+    sendMsg_.srcIdx = srcId_;
+    sendMsg_.dstIdx = dstId_;
+    sendMsg_.localQPN = 0;
+    sendMsg_.remoteQPN = 0;
+    // Contexts can run at the same time on different threads, so each node
+    // gets its own copy of the message.
+    receiveMsg_ = sendMsg_;
 
-    simCtx_.scheduleNow(&WorkloadNode::makeSendRequest, src_, msg_.get());
-    simCtx_.scheduleNow(&WorkloadNode::makeReceiveRequest, dst_, msg_.get());
+    // Each node runs on its own context, and only that context may call
+    // into the node.
+    src_->getSimCtx()->scheduleNow(
+        &WorkloadNode::makeSendRequest, src_, &sendMsg_);
+    dst_->getSimCtx()->scheduleNow(
+        &WorkloadNode::makeReceiveRequest, dst_, &receiveMsg_);
 
     scheduler_.run();
 
@@ -270,8 +276,11 @@ class DprRoutingQosTest : public ::testing::TestWithParam<std::tuple<
   packsim::PackSimSimConfig cliCfg_;
   uint32_t numAccel_{};
 
+  // Declared before flexTopo_ so the nodes, which hold pointers to these
+  // messages, are destroyed first.
+  Message sendMsg_{};
+  Message receiveMsg_{};
   std::unique_ptr<packsim::FlexTopology> flexTopo_;
-  std::unique_ptr<packsim::Message> msg_;
   WorkloadNode* src_{};
   WorkloadNode* dst_{};
 

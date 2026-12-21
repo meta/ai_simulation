@@ -83,11 +83,11 @@ void GlobalDagCoordinator::arrive(
     SimContext* const context,
     std::function<void(uint32_t /* iter # */)> callback) {
   checkDagId(dagId, dagInfos_.size());
-  dagBarrierContext_->scheduleRemote([this,
-                                      dagId = dagId,
-                                      context = context,
-                                      callback =
-                                          std::move(callback)]() mutable {
+  dagBarrierContext_->scheduleNextFrame([this,
+                                         dagId = dagId,
+                                         context = context,
+                                         callback =
+                                             std::move(callback)]() mutable {
     auto& dagInfo = dagInfos_[dagId];
     if (!dagInfo.allNodes.contains(context)) {
       throw std::runtime_error(
@@ -116,7 +116,7 @@ void GlobalDagCoordinator::arrive(
       XLOGF(INFO, "DAG ID {} completed {} iterations.", dagId, numIters);
       if (anyDagNeedsIteration(dagInfos_, minIters_)) {
         for (auto& [nextIterCtx, nextIterCallback] : dagInfo.completedNodes) {
-          nextIterCtx->scheduleRemote(std::move(nextIterCallback), numIters);
+          nextIterCtx->scheduleNextFrame(std::move(nextIterCallback), numIters);
         }
         dagInfo.completedNodes.clear();
         XLOGF(INFO, "DAG ID {} starting iteration {}...", dagId, numIters + 1);

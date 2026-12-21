@@ -93,10 +93,10 @@ void SimBarrier::Awaitable::await_suspend(
     return;
   }
 
-  // Dispatcher path. Drain N entries and scheduleRemote a resume for
-  // each. Reset arrived_ at the end — frame-based PDES guarantees K+1
-  // arrivals cannot become visible to other workers until the next
-  // frame boundary, by which time the reset has completed. The
+  // Dispatcher path. Drain N entries and schedule a resume for each with
+  // scheduleNextFrame. Reset arrived_ at the end — frame-based PDES
+  // guarantees K+1 arrivals cannot become visible to other workers until
+  // the next frame boundary, by which time the reset has completed. The
   // release on the store(0) below pairs with the next iteration's
   // fetch_add(acq_rel) so the reset is visible before any K+1 arrival
   // can publish its WaiterEntry.
@@ -112,7 +112,7 @@ void SimBarrier::Awaitable::await_suspend(
     // immune to a future edit accidentally dropping the std::move.
     SimContext* const ctx = entry.ctx;
     auto resumeCb = std::move(entry.resumeCb);
-    ctx->scheduleRemote(std::move(resumeCb));
+    ctx->scheduleNextFrame(std::move(resumeCb));
   }
   barrier->arrived_.store(0, std::memory_order_release);
 }

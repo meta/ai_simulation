@@ -23,7 +23,7 @@ namespace packsim::coro {
  * N-1-N collective barrier with a dedicated coordinator context.
  *
  * CROSS-CONTEXT: thread-safe by design (aggregation single-threaded on
- * coord; arrivals from other threads are events scheduleRemote queues on
+ * coord; arrivals from other threads are events scheduleNextFrame queues on
  * coord). coordCtx_ MUST outlive every SimCoordRoutedBarrier and every
  * in-flight callback.
  *
@@ -40,9 +40,9 @@ namespace packsim::coro {
  * SimContexts) so they all resume together once every participant has
  * arrived. Aggregation state lives on a single dedicated SimContext (the
  * "coord context"); arrivals from any thread reach coord as events queued
- * by scheduleRemote, are aggregated single-threaded, and on the Nth
+ * by scheduleNextFrame, are aggregated single-threaded, and on the Nth
  * arrival coord dispatches release callbacks back to each participant via
- * a second scheduleRemote hop.
+ * a second scheduleNextFrame hop.
  *
  * The coord context is the only piece of cross-instance shared state. It
  * can be reused across multiple SimCoordRoutedBarrier instances and other
@@ -54,12 +54,12 @@ namespace packsim::coro {
  * ----------------
  *   1. Participant calls `co_await barrier.arrive(participantCtx)`.
  *      Internally:
- *      coordCtx_->scheduleRemote(&SimCoordRoutedBarrier::postArrival, this,
+ *      coordCtx_->scheduleNextFrame(&SimCoordRoutedBarrier::postArrival, this,
  *                                 participantCtx, cb)
  *      → +1 × lookahead (cross-context hop into coord).
  *   2. coord runs postArrival single-threaded; appends to arrivals_.
  *   3. On the Nth arrival, coord loops arrivals_ and does
- *      ctx->scheduleRemote(cb) for each participant
+ *      ctx->scheduleNextFrame(cb) for each participant
  *      → +1 × lookahead (cross-context hop back).
  *   Total per-barrier latency: 2 × lookahead.
  *
@@ -109,7 +109,7 @@ namespace packsim::coro {
  *   arrivals_ is mutated only from postArrival, which runs as an event of
  *   coordCtx_, and PDES never runs two events of one context at the same
  *   time, so no atomics or mutex are needed. Arrivals from other threads
- *   reach coordCtx_ as events that scheduleRemote queues on it.
+ *   reach coordCtx_ as events that scheduleNextFrame queues on it.
  *
  * Compared to CollectiveBarrier (endpoint/runtime/collective-barrier.h)
  * ---------------------------------------------------------------------
@@ -164,7 +164,7 @@ class SimCoordRoutedBarrier {
       folly::not_null<SimContext*> coordCtx,
       const uint32_t numParticipants);
 
-  // Non-copyable, non-movable: arrive() captures `this` in scheduleRemote
+  // Non-copyable, non-movable: arrive() captures `this` in scheduleNextFrame
   // callbacks, so moving would orphan in-flight aggregation.
   SimCoordRoutedBarrier(const SimCoordRoutedBarrier&) = delete;
   SimCoordRoutedBarrier& operator=(const SimCoordRoutedBarrier&) = delete;
@@ -262,7 +262,7 @@ class SimCoordRoutedBarrier {
    * Aggregate one arrival. On the Nth call, dispatches release callbacks
    * to each participant and clears the arrivals buffer.
    *
-   * Runs as an event of coordCtx_, queued by scheduleRemote, and PDES
+   * Runs as an event of coordCtx_, queued by scheduleNextFrame, and PDES
    * never runs two events of one context at the same time, so arrivals_
    * mutation is race-free.
    *
@@ -271,14 +271,14 @@ class SimCoordRoutedBarrier {
    * Rather than try to rearm-and-rethrow halfway through (with N-K
    * coroutines leaking either way), we treat any failure inside as
    * non-recoverable: bad_alloc from arrivals_.emplace_back or from
-   * scheduleRemote propagates as std::terminate, producing an immediate
+   * scheduleNextFrame propagates as std::terminate, producing an immediate
    * crash with a stack trace pointing at the actual allocation site.
    * Consistent with how the rest of PackSim treats simulator-level
    * allocation failure.
    *
    * @param participantCtx  The participant's context to resume on.
    * @param resumeCb        The resume callback (target of the second
-   *                        scheduleRemote hop on release).
+   *                        scheduleNextFrame hop on release).
    */
   void postArrival(
       folly::not_null<SimContext*> participantCtx,
@@ -292,7 +292,7 @@ class SimCoordRoutedBarrier {
     // Context the participant should resume on.
     folly::not_null<SimContext*> participantCtx;
 
-    // Resume callback (target of the second scheduleRemote hop on release).
+    // Resume callback (target of the second scheduleNextFrame hop on release).
     std::function<void()> resumeCb;
   };
 
@@ -309,12 +309,12 @@ class SimCoordRoutedBarrier {
 
   // Count of postArrival callbacks queued on coord but not yet executed.
   // Incremented in await_suspend (any participant thread) before
-  // scheduleRemote queues the event; decremented at the end of
+  // scheduleNextFrame queues the event; decremented at the end of
   // postArrival, in one of coord's events. Atomic because the destructor and
   // await_suspend run on different threads — `inFlight_` exists ONLY
   // for the destructor's quiescence check, NOT to synchronize between
   // await_suspend and postArrival (the frame barriers provide that
-  // happens-before: an event scheduleRemote queues reaches coord's queue
+  // happens-before: an event scheduleNextFrame queues reaches coord's queue
   // only after the frame that schedules it ends).
   std::atomic<uint32_t> inFlight_{0};
 };

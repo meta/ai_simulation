@@ -156,7 +156,7 @@ namespace packsim::coro {
  * To call start() / reset() / stop() / cancel() from another context,
  * enqueue a remote event:
  *
- *     targetCtx->scheduleRemote([&sw] { sw.reset(); });
+ *     targetCtx->scheduleNextFrame([&sw] { sw.reset(); });
  *
  * or `co_await simScheduleOn(targetCtx)` before calling the mutator. The
  * consumer side (the coroutine that `co_await`s `expiration()`) must

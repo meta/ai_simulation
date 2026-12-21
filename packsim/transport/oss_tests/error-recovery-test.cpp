@@ -59,6 +59,32 @@ class TestErrorRecoverySocket final : public ErrorRecoverySocket {
   uint32_t wakeupCalls{0};
 };
 
+// A socket with more data to send: every wakeup sends a new tail packet that
+// asks for an ACK.
+class TailSendingSocket final : public ErrorRecoverySocket {
+ public:
+  void emitNackPacket(uint32_t, uint32_t, std::optional<uint8_t>) override {}
+
+  void wakeupForSend() override {
+    ++wakeupCalls;
+    sendTail();
+  }
+
+  void sendTail() {
+    auto tail = makeSendInfo(nextPsn_++, /*packetSize=*/100);
+    tail.isLastPkt = true;
+    recovery->onPacketScheduled(tail);
+  }
+
+  // Recovery that sendTail() reports each packet to; set before the first
+  // send.
+  GoBackNRecovery* recovery{nullptr};
+  uint32_t wakeupCalls{0};
+
+ private:
+  uint32_t nextPsn_{1};
+};
+
 class DefaultErrorRecovery final : public ErrorRecovery {
  public:
   PsnAction checkPsn(uint32_t&, uint32_t, bool) override {
@@ -357,6 +383,30 @@ TEST_F(GoBackNRecoveryTest, RetransmitTimeoutEventuallyFailsRecovery) {
   const uint32_t wakeupCalls = socket_.wakeupCalls;
   scheduler_.run();
   EXPECT_EQ(socket_.wakeupCalls, wakeupCalls);
+}
+
+TEST_F(GoBackNRecoveryTest, PacketSentFromATimeoutWakeupKeepsTheTimeoutCount) {
+  TailSendingSocket socket;
+  GoBackNRecovery recovery(
+      /*rnrTimeIdx=*/0,
+      socket,
+      simCtx_,
+      GoBackNRecovery::Options{
+          .selectiveGapRepair = true,
+          .retransmitTimeout = Time::fromNs(1),
+          .maxRetransmitTimeoutAttempts = 2,
+      });
+  socket.recovery = &recovery;
+  socket.sendTail();
+  // Each timeout schedules the next one before it wakes the socket. So the
+  // tail packet that the wakeup sends neither resets the timeout count nor
+  // starts a second timer. The timeouts at 1 ns and 2 ns wake the socket, and
+  // the one at 3 ns fails recovery.
+
+  scheduler_.run();
+
+  EXPECT_TRUE(recovery.isFailed());
+  EXPECT_EQ(socket.wakeupCalls, 2u);
 }
 
 TEST_F(GoBackNRecoveryTest, FailureKeepsSendBlockedUntilRnrBackoffEnds) {

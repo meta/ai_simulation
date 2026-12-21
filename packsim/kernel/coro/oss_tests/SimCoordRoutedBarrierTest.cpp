@@ -356,7 +356,7 @@ TEST_F(SimCoordRoutedBarrierTest, SingleParticipantIterativeReuse) {
 // Heterogeneous barriers (N=2 and N=3) sharing one coord context.
 // Sharper validation of the "coord-as-shared-infrastructure" pattern:
 // proves the coord routes arrivals to the right barrier instance based
-// on the pointer in the scheduleRemote bind, not on any per-barrier
+// on the pointer in the scheduleNextFrame bind, not on any per-barrier
 // implicit assumption about N.
 TEST_F(SimCoordRoutedBarrierTest, MixedNBarriersShareSameCoordContext) {
   SimCoordRoutedBarrier barrierA(coordCtx_.get(), 2);

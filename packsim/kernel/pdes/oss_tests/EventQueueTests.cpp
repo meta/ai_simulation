@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include "packsim/kernel/pdes/Event.h"
 #include "packsim/kernel/pdes/EventQueue.h"
 #include "packsim/kernel/pdes/RawEvent.h"
 
@@ -99,20 +100,45 @@ TEST(EventQueue, CancelledEventsComeBackMarkedAndAreNotCounted) {
 
   EXPECT_EQ(queue.size(), 2);
   std::vector<RawEvent*> popped;
-  std::vector<uint32_t> states;
+  std::vector<bool> cancelled;
   // The front entry is the cancelled earliest event, so the queue is not empty
   // while the two live events remain behind it.
   while (!queue.empty()) {
     RawEvent* const event = queue.popFront();
     popped.emplace_back(event);
-    states.emplace_back(event->queueIndex);
+    cancelled.emplace_back(event->cancelled);
   }
   const std::vector<RawEvent*> expectedPopped{
       events[1].get(), events[3].get(), events[4].get()};
-  const std::vector<uint32_t> expectedStates{
-      RawEvent::kCancelled, RawEvent::kNotQueued, RawEvent::kNotQueued};
+  const std::vector<bool> expectedCancelled{true, false, false};
   EXPECT_EQ(popped, expectedPopped);
-  EXPECT_EQ(states, expectedStates);
+  EXPECT_EQ(cancelled, expectedCancelled);
+}
+
+TEST(EventQueue, PopFrontEndsTheHandlesOfAnEventItHandsBackToRun) {
+  const auto events = makeEvents({10, 20});
+  EventQueue queue;
+  pushAll(queue, events);
+  const Event frontHandle(events[0].get());
+  const Event nextHandle(events[1].get());
+
+  queue.popFront();
+
+  EXPECT_FALSE(frontHandle.isValid());
+  EXPECT_TRUE(nextHandle.isValid());
+}
+
+TEST(EventQueue, MarkCancelledEndsTheHandlesOfTheEvent) {
+  const auto events = makeEvents({10, 20});
+  EventQueue queue;
+  pushAll(queue, events);
+  const Event cancelledHandle(events[1].get());
+  const Event pendingHandle(events[0].get());
+
+  queue.markCancelled(events[1].get());
+
+  EXPECT_FALSE(cancelledHandle.isValid());
+  EXPECT_TRUE(pendingHandle.isValid());
 }
 
 TEST(EventQueue, EmptyWhenOnlyCancelledEventsRemain) {
@@ -217,7 +243,7 @@ TEST(EventQueue, MatchesASortedSetUnderRandomPushesPopsCancelsAndCompacts) {
       liveKeys.emplace(sortKey(event.get()));
     } else if (action <= 5) {
       RawEvent* popped = queue.popFront();
-      while (popped->queueIndex == RawEvent::kCancelled) {
+      while (popped->cancelled) {
         popped = queue.popFront();
       }
       ASSERT_EQ(sortKey(popped), *liveKeys.begin());
@@ -232,9 +258,7 @@ TEST(EventQueue, MatchesASortedSetUnderRandomPushesPopsCancelsAndCompacts) {
       live.pop_back();
     }
     if (queue.shouldCompact()) {
-      queue.compact([](RawEvent* event) {
-        ASSERT_EQ(event->queueIndex, RawEvent::kCancelled);
-      });
+      queue.compact([](RawEvent* event) { ASSERT_TRUE(event->cancelled); });
     }
     ASSERT_EQ(queue.size(), liveKeys.size());
   }

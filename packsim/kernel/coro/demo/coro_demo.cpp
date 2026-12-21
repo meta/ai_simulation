@@ -118,7 +118,7 @@ struct Section {
    *                     and used as the SimContext's name.
    * @param lookaheadFs  Engine lookahead (femtoseconds). Mutable until
    *                     `scheduler.run()` starts; engine-wide (read live
-   *                     by scheduleRemote, not captured at registration).
+   *                     by scheduleNextFrame, not captured at registration).
    *                     Default 0 = use scheduler's default.
    */
   explicit Section(const std::string& name, const uint64_t lookaheadFs = 0)
@@ -556,7 +556,7 @@ SimTask example11AckPath(
 // ============================================================
 // Example 12: Cross-context scheduling via simScheduleOn
 //
-// BEFORE (callbacks): callers used `targetCtx->scheduleRemote([] { ... })`
+// BEFORE (callbacks): callers used `targetCtx->scheduleNextFrame([] { ... })`
 // directly with a callback closure. simScheduleOn wraps it as a co_await,
 // so control flow stays linear across the context-migration boundary.
 // ============================================================

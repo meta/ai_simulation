@@ -31,6 +31,10 @@ namespace packsim::pdes {
  * cancelled entries outnumber the rest, compact() drops them all; the engine
  * checks at the start of each frame of the context (see shouldCompact).
  *
+ * The queue ends an event's handles when it marks the event cancelled, and
+ * when it hands the event back to run. So a valid handle (Event) always names
+ * an event that still waits in its context's queue.
+ *
  * Example usage:
  *
  *      EventQueue queue;
@@ -76,7 +80,7 @@ class EventQueue {
    * @param event  Event to queue.
    */
   void push(RawEvent* const event) {
-    XDCHECK_EQ(event->queueIndex, RawEvent::kNotQueued);
+    XDCHECK(!event->cancelled);
     // The entry is built from these separate values, never from a local Entry:
     // one passed by reference would be stored to memory field by field and
     // then copied with a wider load, which cannot take its bytes from several
@@ -84,40 +88,42 @@ class EventQueue {
     const uint64_t timeFs = event->timeFs;
     const uint64_t sortId = event->sortId;
     heap_.emplace_back(timeFs, sortId, event);
-    // Marked only once the append, which can throw, has succeeded: an event
-    // left out of the heap must not read as queued, or a cancel would count
-    // an entry the heap does not hold.
-    event->queueIndex = RawEvent::kQueued;
     siftUp(heap_.size() - 1, timeFs, sortId, event);
   }
 
   /**
-   * Remove the front entry and hand its event to the caller: to run, or, if it
-   * was cancelled (RawEvent::kCancelled), to recycle. The queue must hold an
-   * entry, which it does whenever it is not empty().
+   * Remove the front entry and return its event. The caller recycles the
+   * event if it was cancelled, and runs it otherwise; its handles have then
+   * already ended. The queue must hold an entry, which it does whenever it is
+   * not empty().
    *
    * @return  The event of the front entry.
    */
   RawEvent* popFront() noexcept {
     RawEvent* const event = heap_.front().event;
     removeFront();
-    if (event->queueIndex == RawEvent::kCancelled) {
+    if (event->cancelled) {
       --numCancelled_;
     } else {
-      event->queueIndex = RawEvent::kNotQueued;
+      event->endHandles();
     }
     return event;
   }
 
   /**
-   * Mark `event`, queued here, cancelled. It stays in the heap, no longer
-   * counted, until popFront() returns it or compact() drops it.
+   * Mark `event`, which is queued here, cancelled, and end its handles. The
+   * event stays in the heap, no longer counted, until popFront() returns it or
+   * compact() drops it.
    *
    * @param event  Queued event to cancel.
    */
   void markCancelled(RawEvent* const event) noexcept {
-    XDCHECK_EQ(event->queueIndex, RawEvent::kQueued);
-    event->queueIndex = RawEvent::kCancelled;
+    XDCHECK(!event->cancelled);
+    // A queued event that is still to run is one of the size() uncancelled
+    // entries, so at least one exists.
+    XDCHECK_LT(numCancelled_, heap_.size());
+    event->cancelled = true;
+    event->endHandles();
     ++numCancelled_;
   }
 
@@ -140,7 +146,7 @@ class EventQueue {
   void compact(TRelease&& release) noexcept {
     size_t kept = 0;
     for (const Entry& entry : heap_) {
-      if (entry.event->queueIndex == RawEvent::kCancelled) {
+      if (entry.event->cancelled) {
         release(entry.event);
       } else {
         heap_[kept++] = entry;

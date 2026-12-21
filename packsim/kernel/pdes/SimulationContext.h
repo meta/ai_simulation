@@ -84,17 +84,17 @@ struct SimulationContext {
   std::atomic_uint64_t engineId{0};
 
   // Index of the worker thread of engine `engineId` that this context is
-  // assigned to: it receives the events other contexts schedule on this one,
-  // and runs all of this context's events unless work sharing lets another
-  // worker run some frames of them.
+  // assigned to. That worker receives the remote events sent to this context,
+  // and runs all of its events, unless work sharing lets another worker run
+  // some of its frames.
   std::atomic_size_t threadIdx{0};
 
  private:
   friend class PdesEngine;
   friend struct Event;
 
-  // During a frame only this context can enqueue directly. The engine
-  // delivers cross-context events from outboxes after the end barrier.
+  // During a frame, only this context's own events add to it directly. The
+  // engine moves remote events in from the outboxes after the end barrier.
   EventQueue eventQ_;
 
   // Process-wide counter used to assign a unique ctxIdx to each context.

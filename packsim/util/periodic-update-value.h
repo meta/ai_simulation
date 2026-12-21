@@ -147,10 +147,6 @@ class TokenBucketWithCb : public PeriodicUpdateValue<double> {
 
   void onBytesAvailable() {
     XCHECK(onBytesAvailable_) << "no bytes-available subscriber registered";
-    // The notification running now is no longer pending: forget it first, so
-    // that a subscriber that still finds the balance short can schedule the
-    // next one (ensureNotify()).
-    notifyEvent_ = Scheduler::EventHandle();
     onBytesAvailable_(id_);
   }
 

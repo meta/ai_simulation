@@ -74,21 +74,22 @@ class Scheduler {
    * first run). `func` and `args` are decay-copied into the event, which runs
    * once and passes the stored arguments to `func` as rvalues: a callee takes
    * each by value (taking it over) or by `const&`, never by non-const
-   * reference. While the engine runs, an event on another context must be
-   * due no earlier than the next frame. A delay of at least the lookahead
-   * always suffices.
+   * reference. While the engine runs, `ctx` must be the context whose event
+   * is running. To schedule on another context, use `scheduleRemote`.
    *
-   * @param ctx    Context that runs the event.
+   * @param ctx    Context that runs the event: while the engine runs, the
+   *               running context.
    * @param delay  Offset from `timeNow()`.
    * @param func   Callable, function pointer or member-function pointer.
    * @param args   Arguments stored in the event and passed to `func` as
    *               rvalues.
    *
-   * @return  Handle that can cancel the event before it runs.
+   * @return  Handle that can cancel the event until it starts running.
    *
-   * @throw std::invalid_argument if `ctx` is not registered here.
-   * @throw std::runtime_error if the event time overflows, if an event on
-   *        another context would run in the current frame, or if called
+   * @throw std::invalid_argument if `ctx` is not registered here, or if
+   *        called while the engine runs for a context other than the running
+   *        one.
+   * @throw std::runtime_error if the event time overflows, or if called
    *        during a run from outside the PDES pool.
    */
   template <typename TFunc, typename... TArgs>
@@ -112,7 +113,7 @@ class Scheduler {
    * @param func   Callable, function pointer or member-function pointer.
    * @param args   Arguments stored in the event and passed to `func`.
    *
-   * @return  Handle that can cancel the event before it runs.
+   * @return  Handle that can cancel the event until it starts running.
    *
    * @throw std::invalid_argument or std::runtime_error as for `Duration`.
    */
@@ -123,6 +124,64 @@ class Scheduler {
       TFunc&& func,
       TArgs&&... args) {
     return scheduleAfter(
+        ctx,
+        Duration(delay.getFs()),
+        std::forward<TFunc>(func),
+        std::forward<TArgs>(args)...);
+  }
+
+  /**
+   * Schedule `std::invoke(func, std::move(args)...)` on `ctx`, which may be
+   * any registered context, at `timeNow()` plus `delay`, as `scheduleAfter`
+   * does. While the engine runs, the event waits in an outbox until the frame
+   * ends, even when `ctx` is the running context. So it must be due in a
+   * later frame; a delay of at least the lookahead always is.
+   *
+   * It returns no handle, so the event cannot be cancelled. A handle may only
+   * be used on its event's own context, and the caller usually runs on another
+   * one.
+   *
+   * @param ctx    Context that runs the event.
+   * @param delay  Offset from `timeNow()`.
+   * @param func   Callable, function pointer or member-function pointer.
+   * @param args   Arguments stored in the event and passed to `func` as
+   *               rvalues (see `scheduleAfter`).
+   *
+   * @throw std::invalid_argument if `ctx` is not registered here.
+   * @throw std::runtime_error if the event time overflows, if while the
+   *        engine runs the event would be due before the end of the current
+   *        frame, or if called during a run from outside the PDES pool.
+   */
+  template <typename TFunc, typename... TArgs>
+  void scheduleRemote(
+      SimulationContext* ctx,
+      const Duration delay,
+      TFunc&& func,
+      TArgs&&... args) {
+    engine_.scheduleRemote(
+        ctx,
+        delay.getFs(),
+        std::forward<TFunc>(func),
+        std::forward<TArgs>(args)...);
+  }
+
+  /**
+   * `scheduleRemote` with the delay held in a `Time`.
+   *
+   * @param ctx    Context that runs the event.
+   * @param delay  Offset from `timeNow()`.
+   * @param func   Callable, function pointer or member-function pointer.
+   * @param args   Arguments stored in the event and passed to `func`.
+   *
+   * @throw std::invalid_argument or std::runtime_error as for `Duration`.
+   */
+  template <typename TFunc, typename... TArgs>
+  void scheduleRemote(
+      SimulationContext* ctx,
+      Time const delay,
+      TFunc&& func,
+      TArgs&&... args) {
+    scheduleRemote(
         ctx,
         Duration(delay.getFs()),
         std::forward<TFunc>(func),

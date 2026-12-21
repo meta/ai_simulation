@@ -358,6 +358,19 @@ uint64_t PdesEngine::getLookaheadTimeFs() const {
   return lookaheadTimeFs_;
 }
 
+void PdesEngine::throwNotTheRunningContext(
+    const SimulationContext* const source,
+    const SimulationContext& context) {
+  throw std::invalid_argument(
+      fmt::format(
+          "Context {} scheduled an event on context {} with a local "
+          "scheduling call (scheduleAfter, schedule or scheduleNow), which "
+          "during a run schedules only on the running context; use "
+          "scheduleRemote to schedule on another context",
+          source != nullptr ? source->nameWithPtr() : std::string("(none)"),
+          context.nameWithPtr()));
+}
+
 void PdesEngine::setLookaheadTimeFs(const uint64_t lookaheadTimeFs) {
   if (lookaheadTimeFs == 0) {
     throw std::invalid_argument("Lookahead time must be a positive value.");
@@ -560,8 +573,7 @@ void PdesEngine::queueWorkerException(
           event ? std::tuple{event->timeFs, event->sortId, worker.threadId}
                 : std::tuple{kNoEventKey, kNoEventKey, worker.threadId}));
   // Recycle rather than free the event that threw: a handle to it may outlive
-  // this frame, and the pool's reset() is what makes such a handle read as
-  // stale instead of reading freed memory.
+  // this frame and still reads its version, so the event must stay allocated.
   if (event) {
     EventPool::get().push(event);
   }
@@ -583,12 +595,8 @@ void PdesEngine::queueNewEvents(std::vector<RawEvent*>& events) {
     if (events.end() - next > kPrefetchDistance) {
       RawEvent::prefetch(next[kPrefetchDistance]);
     }
-    RawEvent* event = *next++;
-    if (event->queueIndex == RawEvent::kCancelled) {
-      EventPool::get().push(event);
-    } else {
-      event->context->eventQ_.push(event);
-    }
+    RawEvent* const event = *next++;
+    event->context->eventQ_.push(event);
   }
 }
 
@@ -600,8 +608,7 @@ void PdesEngine::drainOutboxesTo(const size_t destination) {
 
 void PdesEngine::fillQueuesForNextFrame(detail::WorkerThread& worker) noexcept {
   try {
-    // No context's event runs until the next frame starts, so the drain
-    // destroys the callbacks of cancelled events outside any context.
+    // No context's event runs until the next frame starts.
     worker.currentContext = nullptr;
     drainOutboxesTo(worker.threadId);
     // An event in the next frame may register a new context, so the worker
@@ -653,7 +660,7 @@ void PdesEngine::runContextFrame(
       // popped above takes far longer than a load from memory, so the load
       // completes first.
       eventQ.prefetchFront();
-      if (event->queueIndex == RawEvent::kCancelled) {
+      if (event->cancelled) {
         EventPool::get().push(event);
         continue;
       }
@@ -704,8 +711,8 @@ void PdesEngine::runOwnContexts(detail::WorkerThread& worker) noexcept {
   // runs its other contexts, so each one that throws is reported.
   for (auto* const context : worker.frameContexts) {
     runContextFrame(worker, context, worker.threadId);
-    // Events scheduled on other contexts wait in outboxes, so the context's
-    // queue does not change again until the frame ends.
+    // Remote events wait in outboxes until the frame ends, so the context's
+    // queue does not change again until then.
     worker.pendingEventsAtFrameEnd += context->pendingEventCount();
   }
 }

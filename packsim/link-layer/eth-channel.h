@@ -103,13 +103,11 @@ class EthernetChannel {
    * matching `startSerialize`: `now` has already advanced by
    * `txCompleteTime`, so `now + propDelay` is the receiver arrival time.
    *
-   * Returns the handle of the receive event, which belongs to the receiving
-   * port's context: like any `Scheduler::EventHandle`, use it only from that
-   * context or while the engine is not running. A link flap or BER change
-   * needs no cancel: the receiving port applies link state and bit errors
-   * when the frame arrives. Caller is responsible for not invoking this twice
-   * for the same `startSerialize` call — the channel keeps no state to detect
-   * that.
+   * Returns no handle, so the receive cannot be cancelled. None is needed: the
+   * receiving port applies link state and bit errors when the frame arrives,
+   * so a link flap or a BER change takes effect then. The caller must not call
+   * this twice for one `startSerialize` call; the channel keeps no state to
+   * detect that.
    *
    * @param frame             Frame whose receive event will fire on
    *                          the remote port.
@@ -118,28 +116,38 @@ class EthernetChannel {
    *                          port.
    * @param delayUntilReceive Remaining sim-time until the receiver
    *                          should see the last bit of `frame`.
-   * @return                  Handle of the scheduled receive, owned by the
-   *                          receiving port's context.
    */
-  Scheduler::EventHandle scheduleRemoteReceive(
+  void scheduleRemoteReceive(
       const EthernetFrame& frame,
       EthernetPort* FOLLY_NONNULL src,
       Time delayUntilReceive) const;
 
   /**
    * Schedule the receive of `frame` at `dst`, one of the two ports attached to
-   * this channel, after `pktDelay`. Unlike scheduleRemoteReceive(), it does not
-   * resolve a peer: `dst` may be the sending port itself. Both ends must be
-   * attached.
+   * this channel, after `pktDelay`. Both ends must be attached. While the
+   * engine runs, call it from the sending port's context.
+   *
+   * When both ports run on one context, the receive is a local event on that
+   * context. Unlike scheduleRemoteReceive(), this call does not pick the peer,
+   * so `dst` may be the sending port itself.
+   *
+   * When the ports run on different contexts, `dst` must be the other port.
+   * The sending port's context then schedules a remote event
+   * (`SimContext::scheduleRemote`), so while the engine runs, `pktDelay` must
+   * reach the next frame. A link's delay does when the lookahead is no longer
+   * than the smallest link delay, which is how `PackSimSimulation` sets it.
    *
    * @param frame     Frame whose receive event will fire on `dst`.
    * @param dst       Port that receives `frame`.
    * @param pktDelay  Sim-time until `dst` receives `frame`.
-   * @return          Handle of the scheduled receive, owned by `dst`'s
-   *                  context: use it only from that context or while the
-   *                  engine is not running.
+   *
+   * @throw std::invalid_argument if, while the engine runs, both ports run on
+   *        one context and the caller runs on another.
+   * @throw std::runtime_error if, while the engine runs, the ports run on
+   *        different contexts and the receive would be due before the end of
+   *        the current frame.
    */
-  Scheduler::EventHandle sendPacket(
+  void sendPacket(
       const EthernetFrame& frame,
       EthernetPort* FOLLY_NONNULL dst,
       Time pktDelay) const;

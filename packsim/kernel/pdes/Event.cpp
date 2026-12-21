@@ -37,24 +37,12 @@ void Event::cancel() const noexcept {
              "its own context",
              runningContext->nameWithPtr(),
              rawEvent->context->nameWithPtr());
-  switch (rawEvent->queueIndex) {
-    case RawEvent::kCancelled:
-      return;
-    case RawEvent::kNotQueued:
-      // An event waiting in an outbox is recycled at the frame boundary
-      // (PdesEngine::queueNewEvents()). A running event is recycled when
-      // its callback returns.
-      rawEvent->queueIndex = RawEvent::kCancelled;
-      return;
-    default:
-      // The event stays in its context's queue until it reaches the front,
-      // where its worker recycles it, or until the queue drops cancelled
-      // entries (EventQueue::compact()). As recycling would, end the handles
-      // now and destroy what the callback holds.
-      rawEvent->context->eventQ_.markCancelled(rawEvent);
-      rawEvent->endHandles();
-      rawEvent->func = nullptr;
-  }
+  // A valid handle names an event that still waits in its context's queue
+  // (see EventQueue). Marking the event cancelled ends its handles before the
+  // callback is destroyed. So if a destructor of something the callback holds
+  // cancels this event again, that second cancel does nothing.
+  rawEvent->context->eventQ_.markCancelled(rawEvent);
+  rawEvent->func = nullptr;
 }
 
 } // namespace packsim::pdes

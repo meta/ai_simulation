@@ -34,21 +34,29 @@ class NicStatsTest : public ::testing::TestWithParam<
     srcId_ = src_->getFlexId();
     dstId_ = dst_->getFlexId();
 
-    std::vector<std::unique_ptr<packsim::Message>> msgs;
-    for (uint32_t i = 0; i < numMsgs_; i++) {
-      auto msg = std::make_unique<packsim::Message>();
-      msg->sizeBytes = kPktSize;
-      msg->connectionMessageId = 0;
-      msg->srcRank = srcIdx_;
-      msg->dstRank = dstIdx_;
-      msg->srcIdx = srcId_;
-      msg->dstIdx = dstId_;
-      msg->localQPN = 0;
-      msg->remoteQPN = 0;
+    sendMsgs_.resize(numMsgs_);
+    receiveMsgs_.resize(numMsgs_);
+    for (uint32_t i = 0; i < numMsgs_; ++i) {
+      auto& sendMsg = sendMsgs_[i];
+      sendMsg.sizeBytes = kPktSize;
+      sendMsg.connectionMessageId = 0;
+      sendMsg.srcRank = srcIdx_;
+      sendMsg.dstRank = dstIdx_;
+      sendMsg.srcIdx = srcId_;
+      sendMsg.dstIdx = dstId_;
+      sendMsg.localQPN = 0;
+      sendMsg.remoteQPN = 0;
+      // Contexts can run at the same time on different threads, so each node
+      // gets its own copy of the message.
+      auto& receiveMsg = receiveMsgs_[i];
+      receiveMsg = sendMsg;
 
-      simCtx_.scheduleNow(&WorkloadNode::makeSendRequest, src_, msg.get());
-      simCtx_.scheduleNow(&WorkloadNode::makeReceiveRequest, dst_, msg.get());
-      msgs.emplace_back(std::move(msg));
+      // Each node runs on its own context, and only that context may call
+      // into the node.
+      src_->getSimCtx()->scheduleNow(
+          &WorkloadNode::makeSendRequest, src_, &sendMsg);
+      dst_->getSimCtx()->scheduleNow(
+          &WorkloadNode::makeReceiveRequest, dst_, &receiveMsg);
     }
 
     scheduler_.run();
@@ -68,6 +76,10 @@ class NicStatsTest : public ::testing::TestWithParam<
   packsim::thrift::Simulation simCfg_;
   uint32_t nHosts_{};
 
+  // Declared before flexTopo_ so the nodes, which hold pointers to these
+  // messages, are destroyed first.
+  std::vector<Message> sendMsgs_;
+  std::vector<Message> receiveMsgs_;
   std::unique_ptr<packsim::FlexTopology> flexTopo_;
   WorkloadNode* src_{};
   WorkloadNode* dst_{};

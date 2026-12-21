@@ -62,7 +62,7 @@ TEST_F(SchedulerRunTest, ScheduleAfterUsesTheStopTimeForANewContext) {
   EXPECT_EQ(sched_.timeNow(), Time(13));
 }
 
-TEST_F(SchedulerRunTest, ScheduleAfterOrdersFrameBoundaryEventsBySource) {
+TEST_F(SchedulerRunTest, EventsDueAtAFrameBoundaryRunInSourceOrder) {
   // ctx_ was created first, so its event sorts before the receiver's own
   // event, and both sort before the one scheduled between runs.
   Scheduler::SimulationContext receiver;
@@ -74,7 +74,7 @@ TEST_F(SchedulerRunTest, ScheduleAfterOrdersFrameBoundaryEventsBySource) {
     sched_.scheduleAfter(&receiver, Duration(8), record, "local");
   });
   sched_.scheduleAfter(&ctx_, Duration(7), [&] {
-    sched_.scheduleAfter(&receiver, Duration(3), record, "remote");
+    sched_.scheduleRemote(&receiver, Duration(3), record, "remote");
   });
 
   sched_.run();
@@ -91,17 +91,31 @@ TEST_F(SchedulerRunTest, ScheduleAfterRejectsWrappedLocalTime) {
       ThrowsMessage<std::runtime_error>(HasSubstr("Time overflow")));
 }
 
-TEST_F(SchedulerRunTest, ScheduleAfterRejectsRemoteTimeBeforeFrameEnd) {
+TEST_F(SchedulerRunTest, ScheduleRemoteRejectsATimeBeforeTheFrameEnd) {
   Scheduler::SimulationContext receiver;
   sched_.registerContext(&receiver);
   sched_.scheduleAfter(&ctx_, Duration(7), [&] {
-    sched_.scheduleAfter(&receiver, Duration(2), [] {});
+    sched_.scheduleRemote(&receiver, Duration(2), [] {});
   });
 
   EXPECT_THAT(
       [this] { sched_.run(); },
       ThrowsMessage<std::runtime_error>(
           HasSubstr("before the end of the current frame")));
+}
+
+TEST_F(SchedulerRunTest, ScheduleAfterRejectsAnotherContextDuringARun) {
+  Scheduler::SimulationContext receiver;
+  sched_.registerContext(&receiver);
+  bool received = false;
+  sched_.scheduleAfter(&ctx_, Duration(7), [&] {
+    sched_.scheduleAfter(&receiver, Time(20), [&received] { received = true; });
+  });
+
+  EXPECT_THAT(
+      [this] { sched_.run(); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr("scheduleRemote")));
+  EXPECT_FALSE(received);
 }
 
 TEST_F(SchedulerRunTest, ScheduleAfterRejectsNonWorkerDuringRun) {

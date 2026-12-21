@@ -7,17 +7,25 @@
 
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "packsim/kernel/duration.h"
+#include "packsim/kernel/pdes/RunningContext.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
 
 namespace packsim {
 namespace {
+
+using ::testing::HasSubstr;
+using ::testing::ThrowsMessage;
 
 // Appends `value` to `out`; scheduled as a plain function.
 void appendValue(std::vector<int>& out, int value) {
@@ -33,6 +41,16 @@ struct AppendBumped {
     out.emplace_back(value + bump);
   }
 };
+
+// Neither call that schedules on another context returns a handle, so neither
+// event can be cancelled.
+static_assert(std::is_void_v<
+              decltype(std::declval<SimContext&>().scheduleNextFrame([] {}))>);
+static_assert(
+    std::is_void_v<decltype(std::declval<SimContext&>().scheduleRemote(
+        std::declval<SimContext&>(),
+        Duration(),
+        [] {}))>);
 
 } // namespace
 
@@ -186,16 +204,16 @@ TEST_F(SimContextTest, ScheduleNowAddsNoDelay) {
   EXPECT_EQ(innerFs, 5'000'000u);
 }
 
-TEST_F(SimContextTest, ScheduleRemoteDelaysByExactlyLookahead) {
+TEST_F(SimContextTest, ScheduleNextFrameDelaysByExactlyLookahead) {
   // Arrange: the causality guarantee. An event pushed onto another context
-  // must be at least one lookahead period in the future, and scheduleRemote
+  // must be at least one lookahead period in the future, and scheduleNextFrame
   // must supply exactly that much.
   SimContext sender(&scheduler_, "sender");
   SimContext receiver(&scheduler_, "receiver");
   uint64_t receivedFs = 0;
 
   sender.schedule(Time::fromNs(5), [&]() {
-    receiver.scheduleRemote([&]() { receivedFs = receiver.now().getFs(); });
+    receiver.scheduleNextFrame([&]() { receivedFs = receiver.now().getFs(); });
   });
 
   // Act.
@@ -203,6 +221,121 @@ TEST_F(SimContextTest, ScheduleRemoteDelaysByExactlyLookahead) {
 
   // Assert.
   EXPECT_EQ(receivedFs, 5'000'000u + kLookaheadFs);
+}
+
+TEST_F(SimContextTest, ScheduleFromAnotherContextDuringARunThrows) {
+  // Arrange: during a run, schedule() schedules only on the running context.
+  SimContext sender(&scheduler_, "sender");
+  SimContext receiver(&scheduler_, "receiver");
+  bool received = false;
+
+  sender.schedule(Time::fromNs(5), [&]() {
+    receiver.schedule(Time::fromNs(20), [&]() { received = true; });
+  });
+
+  // Act and assert.
+  EXPECT_THAT(
+      [this] { scheduler_.run(); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr("scheduleRemote")));
+  EXPECT_FALSE(received);
+}
+
+TEST_F(SimContextTest, ScheduleNowFromAnotherContextDuringARunThrows) {
+  // Arrange: as above, for scheduleNow().
+  SimContext sender(&scheduler_, "sender");
+  SimContext receiver(&scheduler_, "receiver");
+  bool received = false;
+
+  sender.schedule(Time::fromNs(5), [&]() {
+    receiver.scheduleNow([&]() { received = true; });
+  });
+
+  // Act and assert.
+  EXPECT_THAT(
+      [this] { scheduler_.run(); },
+      ThrowsMessage<std::invalid_argument>(HasSubstr("scheduleRemote")));
+  EXPECT_FALSE(received);
+}
+
+TEST_F(SimContextTest, ScheduleNextFrameReachesTheRunningContextToo) {
+  // Arrange: a context schedules an event on itself for the next frame.
+  SimContext ctx(&scheduler_, "self");
+  uint64_t ranFs = 0;
+
+  ctx.schedule(Time::fromNs(5), [&]() {
+    ctx.scheduleNextFrame([&]() { ranFs = ctx.now().getFs(); });
+  });
+
+  // Act.
+  scheduler_.run();
+
+  // Assert.
+  EXPECT_EQ(ranFs, 5'000'000u + kLookaheadFs);
+}
+
+TEST_F(SimContextTest, ScheduleRemoteRunsOnTheDestinationAfterTheDelay) {
+  // Arrange: the sending context schedules on another context, once with a
+  // Duration delay and once with a Time delay.
+  SimContext sender(&scheduler_, "sender");
+  SimContext receiver(&scheduler_, "receiver");
+  std::vector<uint64_t> receivedFs;
+  std::vector<const pdes::SimulationContext*> ranOn;
+  const auto record = [&]() {
+    receivedFs.emplace_back(receiver.now().getFs());
+    ranOn.emplace_back(pdes::RunningContext::get());
+  };
+
+  sender.schedule(Time::fromNs(5), [&]() {
+    sender.scheduleRemote(receiver, Duration::fromNs(25), record);
+    sender.scheduleRemote(receiver, Time::fromNs(30), record);
+  });
+
+  // Act.
+  scheduler_.run();
+
+  // Assert.
+  EXPECT_EQ(receivedFs, (std::vector<uint64_t>{30'000'000, 35'000'000}));
+  const pdes::SimulationContext* const receiverCtx = &receiver;
+  EXPECT_THAT(ranOn, ::testing::Each(receiverCtx));
+}
+
+TEST_F(SimContextTest, ScheduleRemoteBeforeTheFrameEndThrows) {
+  // Arrange: the first frame ends at the lookahead, 10ns. A remote event sent
+  // at 5ns for 6ns would reach the receiver's queue only after its time.
+  SimContext sender(&scheduler_, "sender");
+  SimContext receiver(&scheduler_, "receiver");
+  bool received = false;
+
+  sender.schedule(Time::fromNs(5), [&]() {
+    sender.scheduleRemote(
+        receiver, Duration::fromNs(1), [&]() { received = true; });
+  });
+
+  // Act and assert.
+  EXPECT_THAT(
+      [this] { scheduler_.run(); },
+      ThrowsMessage<std::runtime_error>(
+          HasSubstr("before the end of the current frame")));
+  EXPECT_FALSE(received);
+}
+
+TEST(SimContextDeathTest, ScheduleRemoteOnAContextThatIsNotRunningDies) {
+  // Debug builds only: the check compiles out of optimized builds, where the
+  // event is still scheduled. Construct the worker pool in the child, not
+  // before the fork.
+  // NOLINTNEXTLINE(facebook-gtest-expect-death)
+  EXPECT_DEBUG_DEATH(
+      {
+        Scheduler scheduler;
+        SimContext sender(&scheduler, "sender");
+        SimContext bystander(&scheduler, "bystander");
+        SimContext receiver(&scheduler, "receiver");
+        sender.schedule(Time::fromNs(5), [&]() {
+          bystander.scheduleRemote(receiver, Time::fromNs(5), [] {});
+        });
+        scheduler.run();
+      },
+      "call scheduleRemote\\(\\) on the context whose event is running");
 }
 
 } // namespace packsim

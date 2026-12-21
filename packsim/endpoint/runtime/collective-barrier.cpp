@@ -31,7 +31,7 @@ CollectiveBarrier::CollectiveBarrier(
       leaderBarrier_(leaderBarrier) {}
 
 void CollectiveBarrier::arrive(std::function<void()> callback) {
-  leaderContext_->scheduleRemote(
+  leaderContext_->scheduleNextFrame(
       &CollectiveBarrier::postRankArrived,
       (leaderBarrier_ == nullptr) ? this : leaderBarrier_,
       rank_,
@@ -63,7 +63,7 @@ void CollectiveBarrier::postRankArrived(
                 remoteRank,
                 *workCfg_->workloadId()));
       }
-      remoteContext->scheduleRemote(std::move(remoteCallback));
+      remoteContext->scheduleNextFrame(std::move(remoteCallback));
     }
     rankState_.clear();
   }

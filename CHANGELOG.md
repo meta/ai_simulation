@@ -234,6 +234,10 @@ on `main` has the detail.
 - `Scheduler::runUntil(Time)`, which runs the simulation up to a point in time.
   `Scheduler::run(Time)` runs for a span, and its zero runs until no events are
   left; `runUntil` at the current time runs nothing.
+- Remote scheduling with a chosen delay, which reaches any context and returns
+  no handle: `PdesEngine::scheduleRemote()`, `Scheduler::scheduleRemote()`, and
+  `SimContext::scheduleRemote(destination, delay, ...)`, which is called on the
+  sending context.
 - `packsim/examples/make_example_config.py`, the Python script that writes
   `packsim/examples/incast-2host.json`, using nothing beyond the standard
   library.
@@ -445,6 +449,24 @@ on `main` has the detail.
   restarted by cancelling and rescheduling its event. Results do not change.
   In every build, `cancel()` aborts when a context cancels another context's
   event during a run.
+- A `Scheduler::EventHandle` now ends when its event starts running: inside the
+  event's own callback, `isActive()` returns false, `getEventTimeFs()` returns
+  0 and `cancel()` does nothing.
+- Local and remote scheduling are separate calls. During a run,
+  `SimContext::schedule()`, `SimContext::scheduleNow()`,
+  `Scheduler::scheduleAfter()` and `PdesEngine::scheduleAfter()` schedule only
+  on the running context, and throw `std::invalid_argument` for any other, so
+  every handle they return is valid. To schedule on another context, use
+  `scheduleRemote()`. It returns no handle, so the event cannot be cancelled.
+  During a run, a remote event waits in the caller's outbox until the frame
+  ends, even when its context is the running one, so it must be due in a later
+  frame; a delay of one lookahead always is. Between runs, both calls reach any
+  context. `EthernetChannel::scheduleRemoteReceive()` and
+  `EthernetChannel::sendPacket()` return nothing. When a channel's ports run on
+  different contexts, `sendPacket()` accepts only the other port as `dst`.
+- `SimContext::scheduleRemote(func, args...)` is now
+  `SimContext::scheduleNextFrame(func, args...)`, and returns nothing: it
+  schedules on that context one lookahead later, in the next frame.
 - `SimpleNicDatapath` can no longer be copied or moved, since it may hold the
   event that ends a busy period; hold it by pointer.
 - `RoceSocketBase::ackRcvd` takes the receive credit the ACK carries, and
@@ -529,9 +551,12 @@ on `main` has the detail.
   `SimContext::getTimeUntilEvent` in `packsim/kernel/sim-context.h`, which
   nothing in PackSim calls any more. A pending event's due time is still on its
   handle, `Scheduler::EventHandle::getEventTimeFs()`.
-- `RawEvent::isActive` in `packsim/kernel/pdes/Event.h`. `RawEvent::queueIndex`
-  records whether the event is in its context's queue, and whether it was
-  cancelled.
+- `RawEvent::isActive` in `packsim/kernel/pdes/Event.h`.
+  `Scheduler::EventHandle::isActive()` tells whether the handle's event is still
+  pending.
+- `RawEvent::queueIndex` and its constants `kNotQueued`, `kQueued` and
+  `kCancelled` in `packsim/kernel/pdes/RawEvent.h`. `RawEvent::cancelled`
+  records whether a queued event was cancelled.
 - `PdesEngine::eventPool()` in `packsim/kernel/pdes/PdesEngine.h`.
   `EventPool::get()`, in `packsim/kernel/pdes/EventPool.h`, returns the same
   per-thread pool.

@@ -383,9 +383,14 @@ void GoBackNRecovery::onRetransmitTimeout() {
       reTxPtr_ = tailIndex;
       retransmitTrigger_ = RetransmitTrigger::TIMER;
       retransmitPacketLimit_ = 1;
-      socket_->wakeupForSend();
+      // Schedule the next timeout before waking the socket. The wakeup may
+      // send a new packet that asks for an ACK, and onPacketScheduled() then
+      // starts a timer unless one is pending. The handle of this running
+      // timeout already reads as inactive, so if the wakeup came first, the
+      // packet would reset the timeout count and start a second timer.
       retransmitEvent_ = simCtx_->schedule(
           retransmitTimeout_, &GoBackNRecovery::onRetransmitTimeout, this);
+      socket_->wakeupForSend();
       return;
     }
   }

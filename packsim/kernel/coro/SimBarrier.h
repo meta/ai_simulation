@@ -47,7 +47,7 @@ namespace packsim::coro {
  *      then atomically increments the arrival counter.
  *   2. The participant whose fetch_add returns N is the dispatcher. For
  *      each (participantCtx, resume_cb) pair in the queue, the dispatcher
- *      calls participantCtx->scheduleRemote(resume_cb) — one cross-context
+ *      calls participantCtx->scheduleNextFrame(resume_cb) — one cross-context
  *      hop per participant, +1 × lookahead. All resumes fire at sim-time
  *      T+lookahead.
  *
@@ -193,7 +193,7 @@ class SimBarrier : public std::enable_shared_from_this<SimBarrier> {
      * unwinding into a partially-suspended coroutine. The two real
      * allocation sites here are (1) `WaiterEntry`'s `std::function`
      * capture (SBO usually covers a single coroutine_handle, but is
-     * implementation-defined) and (2) scheduleRemote's internal
+     * implementation-defined) and (2) scheduleNextFrame's internal
      * allocation. DMPSCQueue is pre-allocated at construction and
      * does not allocate per-enqueue.
      *
@@ -251,7 +251,7 @@ class SimBarrier : public std::enable_shared_from_this<SimBarrier> {
     SimContext* ctx{};
 
     // Resume callback ([h]{ h.resume(); }) the dispatcher hands to
-    // ctx->scheduleRemote on the Nth arrival.
+    // ctx->scheduleNextFrame on the Nth arrival.
     std::function<void()> resumeCb;
   };
 

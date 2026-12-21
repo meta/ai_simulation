@@ -67,7 +67,7 @@ class SimScheduleOnMultiThreadTest : public CoroTestFixture {
 };
 
 // Single-thread cross-context migration: coroutine moves from ctxA to ctxB.
-// Lookahead delay is added by scheduleRemote.
+// Lookahead delay is added by scheduleNextFrame.
 TEST_F(SimScheduleOnTest, BasicMigration) {
   Scheduler scheduler;
   // Set lookahead larger than 0 so cross-context scheduling has room.
@@ -231,7 +231,7 @@ TEST_F(SimScheduleOnMultiThreadTest, MultiThreadStressNoLostWakeups) {
   }
 }
 
-// simScheduleOn from a context to itself: still goes through scheduleRemote
+// simScheduleOn from a context to itself: still goes through scheduleNextFrame
 // (with lookahead). Documents that there is no same-context optimization
 // in the awaiter itself — callers should avoid simScheduleOn(currentCtx).
 //
@@ -293,7 +293,7 @@ TEST_F(SimScheduleOnTest, CrossContextSimSignalViaSimScheduleOn) {
 
   // Assert the wake time, not just that it resumed — a regression that
   // dropped the lookahead delay (e.g., simScheduleOn becoming a no-op
-  // for same-context, or scheduleRemote stopping its lookahead add)
+  // for same-context, or scheduleNextFrame stopping its lookahead add)
   // would still resume the consumer, just at the wrong logical time.
   ASSERT_TRUE(consumerWakeNs.has_value()) << "consumer never resumed";
   EXPECT_EQ(*consumerWakeNs, kSignalFireDelayNs)

@@ -15,35 +15,38 @@
 namespace packsim::pdes {
 
 /**
- * Handle returned by `PdesEngine::scheduleAfter`. Use it to cancel the event
- * before it runs or ask whether it is still pending. It holds the event's
- * pointer and version, so it may outlive the event: once the event has run or
- * been cancelled, cancel() does nothing and isActive() returns false, and once
- * its slot is recycled under a new version, the handle reads as stale.
+ * Handle to an event that `PdesEngine::scheduleAfter` scheduled. Use it to
+ * cancel the event before it runs, or to ask whether it is still pending.
+ *
+ * The handle holds the event's pointer and version, so it may outlive the
+ * event. It is valid only while the event waits in its context's queue. Once
+ * the event starts running or is cancelled, the handle is stale: cancel() does
+ * nothing and isActive() returns false. This holds inside the event's own
+ * callback too.
  *
  * Example usage:
  *
  *      auto timeout = engine.scheduleAfter(ctx, delayFs, onTimeout);
  *      ...
- *      timeout.cancel(); // no-op if onTimeout already ran
+ *      timeout.cancel(); // no-op once onTimeout has started
  *
- * NOTE: Use a handle only from its event's own context, or between runs;
- * cancel() checks this in every build, except for a cancel made during a run
- * from a thread outside the worker pool or while new events are moved into
- * their queues (for example by the destructor of something a cancelled
- * callback held), which is just as unsafe.
- * Destructors of what a cancelled callback holds run inside cancel() or while
- * new events are moved into their queues, possibly outside any context, so
- * they must not schedule events or read the engine's clock
- * (PdesEngine::nowFs()).
- * Every handle packsim keeps comes from scheduling on its owner's own context
- * and stays there, so the event is cancelled through it, run and recycled by
- * the worker that runs that context, in program order. The engine's barriers
- * order the rare accesses made between runs, and a change of the worker that
- * runs a context: rebalancing reassigns contexts between frames, and work
- * sharing lets another worker run a context's frame once every worker has
- * queued that frame's events. The accessors rely on this rule and use relaxed
- * atomics (see RawEvent::endHandles()); a handle used from another worker
+ * NOTE: Use a handle only from its event's own context, or between runs.
+ * cancel() checks this in every build. The one case it cannot check is a
+ * cancel made during a run from a thread outside the worker pool, which is
+ * just as unsafe.
+ *
+ * NOTE: cancel() destroys what the callback holds, possibly outside any
+ * context. Those destructors must not schedule events or read the engine's
+ * clock (PdesEngine::nowFs()).
+ *
+ * The accessors use relaxed atomics (see RawEvent::endHandles()). That is
+ * enough because only scheduleAfter() returns a handle, and during a run it
+ * schedules only on the running context; scheduleRemote() returns none. So one
+ * worker cancels, runs and recycles each event, in program order. The engine's
+ * barriers order the rare accesses made between runs, and every change of the
+ * worker that runs a context: rebalancing moves contexts between frames, and
+ * work sharing lets another worker run a context's frame only after every
+ * worker has queued that frame's events. A handle used from another worker
  * during a frame races the event under any memory order.
  */
 struct Event {
@@ -54,26 +57,22 @@ struct Event {
         rawEventVersion(rawEventPtr->version.load(std::memory_order_relaxed)) {}
 
   /**
-   * Stop the event's callback from running. A queued event's callback, and
-   * everything it holds, is destroyed at once; the event stays in its
-   * context's queue, no longer counted, until it reaches the front, where its
-   * worker recycles it, or until the queue drops cancelled entries
-   * (EventQueue::compact()). An event still waiting in an outbox is only
-   * marked and is recycled with its callback when the outbox is drained.
-   * No-op on a default-constructed handle, on a stale handle (the event
-   * already ran or was cancelled and its slot was recycled), and on an
-   * already-cancelled event, so callers need not check isActive() first.
-   * Called from the event's own callback, it does not stop that run; it only
-   * makes isActive() return false. Unless the handle is default-constructed
-   * or stale, aborts when called during a run from a context other than the
-   * event's own.
+   * Stop the event's callback from running. The callback, and everything it
+   * holds, is destroyed at once. The event itself stays in its context's
+   * queue, no longer counted, until it reaches the front and its worker
+   * recycles it, or until the queue drops cancelled entries
+   * (EventQueue::compact()).
+   *
+   * Does nothing on an empty handle or a stale one (its event has started
+   * running or was cancelled), so callers need not check isActive() first. On
+   * a valid handle, aborts when called during a run from a context other than
+   * the event's own.
    */
   void cancel() const noexcept;
 
-  // True from scheduling until the event is cancelled or its callback has
-  // returned; still true while the callback itself runs.
+  // True from scheduling until the event is cancelled or starts running.
   bool isActive() const noexcept {
-    return isValid() && rawEvent->queueIndex != RawEvent::kCancelled;
+    return isValid();
   }
 
   uint64_t getEventTimeFs() const noexcept {

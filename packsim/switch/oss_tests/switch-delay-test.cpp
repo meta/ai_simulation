@@ -26,6 +26,10 @@ uint64_t getCompletionTime(
   Scheduler scheduler;
   SimContext simCtx{&scheduler, 0};
 
+  // Declared before the topology, so that its nodes, which hold pointers to
+  // these messages, are destroyed first.
+  Message sendMsg{};
+  Message receiveMsg{};
   auto flexTopo = std::make_unique<packsim::FlexTopology>(
       &scheduler, &simCtx.random, simCfg);
 
@@ -35,16 +39,21 @@ uint64_t getCompletionTime(
   auto srcId = src->getFlexId();
   auto dstId = dst->getFlexId();
 
-  auto msg = std::make_unique<packsim::Message>();
-  msg->sizeBytes = kMsgSizeBytes;
-  msg->connectionMessageId = 0;
-  msg->srcRank = kSrcRank;
-  msg->dstRank = dstRank;
-  msg->srcIdx = srcId;
-  msg->dstIdx = dstId;
+  sendMsg.sizeBytes = kMsgSizeBytes;
+  sendMsg.connectionMessageId = 0;
+  sendMsg.srcRank = kSrcRank;
+  sendMsg.dstRank = dstRank;
+  sendMsg.srcIdx = srcId;
+  sendMsg.dstIdx = dstId;
+  // Contexts can run at the same time on different threads, so each node
+  // gets its own copy of the message.
+  receiveMsg = sendMsg;
 
-  simCtx.scheduleNow(&WorkloadNode::makeSendRequest, src, msg.get());
-  simCtx.scheduleNow(&WorkloadNode::makeReceiveRequest, dst, msg.get());
+  // Each node runs on its own context, and only that context may call
+  // into the node.
+  src->getSimCtx()->scheduleNow(&WorkloadNode::makeSendRequest, src, &sendMsg);
+  dst->getSimCtx()->scheduleNow(
+      &WorkloadNode::makeReceiveRequest, dst, &receiveMsg);
 
   scheduler.run();
   uint64_t runtimeNs = simCtx.nowNs();

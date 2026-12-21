@@ -39,17 +39,6 @@ TEST(Event, ValidHandleReflectsRawEventState) {
   EXPECT_EQ(event.getEventTimeFs(), 42u);
 }
 
-TEST(Event, CancelOutsideAQueueMarksTheEventCancelled) {
-  RawEvent raw;
-  raw.timeFs = 10;
-  Event event(&raw);
-
-  event.cancel();
-
-  EXPECT_EQ(raw.queueIndex, RawEvent::kCancelled);
-  EXPECT_FALSE(event.isActive());
-}
-
 TEST(Event, StaleHandleAfterResetIsInvalidAndCancelIsNoOp) {
   RawEvent raw;
   raw.timeFs = 99;
@@ -65,7 +54,7 @@ TEST(Event, StaleHandleAfterResetIsInvalidAndCancelIsNoOp) {
 
   // Cancelling through a stale handle must not touch the recycled RawEvent.
   event.cancel();
-  EXPECT_EQ(raw.queueIndex, RawEvent::kNotQueued);
+  EXPECT_FALSE(raw.cancelled);
 }
 
 } // namespace packsim::pdes
