@@ -348,6 +348,31 @@ TEST_F(QueuesPopPacketTest, PopPacketDoesNotReportANonEctPacketAsMarked) {
   EXPECT_FALSE(marked);
 }
 
+using QueuesConstructorTest = QueuesTestBase;
+
+// The constructor checks the filter's field before its DSCP keys, so a config
+// with both errors is reported for its field.
+TEST_F(QueuesConstructorTest, ReportsAnUnknownFilterFieldBeforeABadDscpKey) {
+  // `QueueFilterField` reserves id 2, and a stored config may still carry it.
+  constexpr auto kReservedField =
+      static_cast<packsim::thrift::QueueFilterField>(2);
+  // DSCP is 6 bits, so 64 is the smallest key that is not a DSCP value.
+  constexpr uint8_t kFirstNonDscpKey = 64;
+  auto filterCfg = makeFilterCfg(1, kMinPkts * pktBytes_, kMaxPkts * pktBytes_);
+  filterCfg.field() = kReservedField;
+  filterCfg.fieldToQueue()[kFirstNonDscpKey] = 0;
+  EXPECT_THAT(
+      [&]() {
+        const Queues queues(
+            &simCtx_,
+            filterCfg,
+            SchedulingAlgorithmType::RR,
+            makeNoDropQueueCfgs(1));
+      },
+      ThrowsMessage<std::runtime_error>(
+          HasSubstr("Unknown queue filter type")));
+}
+
 using QueuesPushPacketByMoveTest = QueuesTestBase;
 
 TEST_F(QueuesPushPacketByMoveTest, MovesAnEnqueuedPacketIntoItsQueue) {

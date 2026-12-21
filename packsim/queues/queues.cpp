@@ -49,15 +49,10 @@ Queues::Queues(
   cosQueues_.resize(numQueues_);
   minQSizeThreshold_ = *filterCfg.minQSizeThreshold();
   maxQSizeThreshold_ = *filterCfg.maxQSizeThreshold();
-  const auto filterType = *filterCfg.field();
-  // initialize filter
-  switch (filterType) {
-    case packsim::thrift::QueueFilterField::DSCP:
-      filter_ = std::make_unique<DscpQueueFilter>(filterCfg);
-      break;
-    default:
-      throw std::runtime_error("Unknown queue filter type");
+  if (*filterCfg.field() != packsim::thrift::QueueFilterField::DSCP) {
+    throw std::runtime_error("Unknown queue filter type");
   }
+  filter_.emplace(filterCfg);
 
   useColor_ = !filterCfg.fieldToColor()->empty();
 

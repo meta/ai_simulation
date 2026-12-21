@@ -466,7 +466,6 @@ class Queues : private folly::NonCopyableNonMovable {
 
   // cosQueues_[i] is the queue for cos == qId == i
   std::vector<CosQMetaData> cosQueues_;
-  std::unique_ptr<QueueFilter> filter_;
   std::unique_ptr<QueueScheduler> scheduler_;
   // Empty means every occupied, XON queue is eligible; see `isQueueEligible()`.
   TxGate txGate_;
@@ -490,6 +489,13 @@ class Queues : private folly::NonCopyableNonMovable {
   OnTxQueueSpaceAvailableCallback onTxQueueSpaceAvailable_;
   uint32_t minQSizeThreshold_{0};
   uint32_t maxQSizeThreshold_{0};
+  // The filter is held by value, so that a lookup reads a table entry without
+  // first loading the filter's address. Only `filter()`, when there is more
+  // than one queue, and the coloring of a pushed packet read it; no pop does.
+  // It is the last member so that its tables do not separate the members that
+  // every pop reads. It is empty in a `Queues` built from a `SimContext` alone,
+  // which has no queues and no colors, so nothing reads it there.
+  std::optional<DscpQueueFilter> filter_;
 };
 
 /*** Inline Definitions ***/

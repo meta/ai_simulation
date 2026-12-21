@@ -479,6 +479,11 @@ on `main` has the detail.
 - `Queues::popPacket()`, in `packsim/queues/queues.h`, sets its output packet
   to null whenever it returns `std::nullopt`. Until a packet was first queued
   in a `Queues`, it used to leave the output unchanged.
+- `DscpQueueFilter`, in `packsim/queues/queue-filter.h`, is a final class
+  without virtual functions. It looks up a packet's queue and color in two
+  64-entry tables indexed by DSCP value, which it builds from its
+  `QueueFilterConfig`, and no longer keeps a copy of the config. Results do not
+  change.
 - A `Dataflow` rank no longer posts a receive for the notify message, which no
   Dataflow rank sends. The transport then never creates the notify queue pair
   of a Dataflow rank pair, so a NIC's `perDestStats` loses one all-zero row per
@@ -538,6 +543,8 @@ on `main` has the detail.
   and `popFront()` read and take a queue's earliest event, and a cancelled event
   stays queued, marked by `markCancelled()`, until it reaches the front or
   `compact()` drops it.
+- `QueueFilter`, the abstract base class in `packsim/queues/queue-filter.h`.
+  `DscpQueueFilter`, its only subclass, stays.
 
 ### Fixed
 

@@ -17,26 +17,19 @@
 #include <folly/container/detail/F14Policy.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 
-#include "packsim/packet/base.h"
-#include "packsim/packet/ptr/PacketPtr.h"
-
 namespace packsim {
 
-namespace {
-// Queue index used when a packet does not match any configured filter rule.
-constexpr uint8_t kDefaultQueueIndex = 0;
-} // namespace
-
-QueueFilter::~QueueFilter() = default;
-
 DscpQueueFilter::DscpQueueFilter(
-    const packsim::thrift::QueueFilterConfig& filterCfg)
-    : filterCfg_(filterCfg) {
-  for (const auto& [dscp, queue] : *filterCfg_.fieldToQueue()) {
+    const packsim::thrift::QueueFilterConfig& filterCfg) {
+  queueByDscp_.fill(kDefaultQueueIndex);
+  for (const auto& [dscp, queue] : *filterCfg.fieldToQueue()) {
     requireDscpKey("fieldToQueue", dscp);
+    queueByDscp_[dscp] = queue;
   }
-  for (const auto& [dscp, color] : *filterCfg_.fieldToColor()) {
+  colorByDscp_.fill(kDefaultColor);
+  for (const auto& [dscp, color] : *filterCfg.fieldToColor()) {
     requireDscpKey("fieldToColor", dscp);
+    colorByDscp_[dscp] = color;
   }
 }
 
@@ -52,28 +45,6 @@ void DscpQueueFilter::requireDscpKey(
             dscp,
             kNumDscpValues));
   }
-}
-
-uint8_t DscpQueueFilter::selectQueueToPush(const PacketPtr& pkt) const {
-  const auto* ipv6 = pkt.tryAs<Ipv6Packet>();
-  if (!ipv6) {
-    return kDefaultQueueIndex;
-  }
-  const auto it = filterCfg_.fieldToQueue()->find(ipv6->getDscpVal());
-  return (it != filterCfg_.fieldToQueue()->end()) ? it->second
-                                                  : kDefaultQueueIndex;
-}
-
-void DscpQueueFilter::colorize(const PacketPtr& pkt) const {
-  // A non-IPv6 packet carries no DSCP, so it gets the unmapped-DSCP color.
-  packsim::thrift::PacketColor color{packsim::thrift::PacketColor::GREEN};
-  if (const auto* ipv6 = pkt.tryAs<Ipv6Packet>()) {
-    const auto itc = filterCfg_.fieldToColor()->find(ipv6->getDscpVal());
-    if (itc != filterCfg_.fieldToColor()->end()) {
-      color = itc->second;
-    }
-  }
-  pkt->tag.color = color;
 }
 
 } // namespace packsim

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <folly/Utility.h>
 #include <folly/lang/Hint.h>
@@ -87,7 +88,7 @@ TEST(DscpQueueFilterTest, ColorizeDefaultsToGreenForUnmappedDscp) {
   EXPECT_EQ(pkt.as<EthernetPacket>()->tag.color, PacketColor::GREEN);
 }
 
-// DSCP is 6 bits, so 64 is the smallest key no packet can carry.
+// DSCP is 6 bits, so 64 is the smallest key that is not a DSCP value.
 constexpr uint8_t kFirstNonDscpKey = 64;
 
 TEST(DscpQueueFilterTest, ColorizeDefaultsToGreenForNonIpv6Packet) {
@@ -101,6 +102,83 @@ TEST(DscpQueueFilterTest, ColorizeDefaultsToGreenForNonIpv6Packet) {
   pkt.as<EthernetPacket>()->tag.color = PacketColor::RED;
   filter.colorize(pkt);
   EXPECT_EQ(pkt.as<EthernetPacket>()->tag.color, PacketColor::GREEN);
+}
+
+// A DSCP field holds a value of 64 or more only through a cast, and no mapping
+// can name such a value.
+constexpr auto kAboveDscpRange = static_cast<DscpType>(kFirstNonDscpKey);
+
+// Every DSCP value maps to queue 1 and RED, so only a packet whose DSCP value
+// is not looked up gets queue 0 or GREEN.
+packsim::thrift::QueueFilterConfig makeEveryDscpMappedCfg() {
+  packsim::thrift::QueueFilterConfig cfg;
+  for (uint8_t dscp = 0; dscp < kFirstNonDscpKey; ++dscp) {
+    cfg.fieldToQueue()[dscp] = 1;
+    cfg.fieldToColor()[dscp] = PacketColor::RED;
+  }
+  return cfg;
+}
+
+TEST(DscpQueueFilterTest, ReturnsDefaultQueueForValueAboveDscpRange) {
+  const DscpQueueFilter filter(makeEveryDscpMappedCfg());
+  EXPECT_EQ(filter.selectQueueToPush(makeUdpPacket(kAboveDscpRange)), 0u);
+}
+
+TEST(DscpQueueFilterTest, ColorizeDefaultsToGreenForValueAboveDscpRange) {
+  const DscpQueueFilter filter(makeEveryDscpMappedCfg());
+  auto pkt = makeUdpPacket(kAboveDscpRange);
+  pkt.as<EthernetPacket>()->tag.color = PacketColor::RED;
+  filter.colorize(pkt);
+  EXPECT_EQ(pkt.as<EthernetPacket>()->tag.color, PacketColor::GREEN);
+}
+
+// These return the queue and the color that `makeDistinctMappingsCfg()` gives
+// DSCP value `dscp`.
+// Neighbouring values get different ones, so that a lookup of the wrong value
+// shows.
+uint8_t distinctQueue(uint8_t dscp) {
+  return static_cast<uint8_t>(dscp % 8);
+}
+PacketColor distinctColor(uint8_t dscp) {
+  return static_cast<PacketColor>(dscp % 3);
+}
+
+packsim::thrift::QueueFilterConfig makeDistinctMappingsCfg() {
+  packsim::thrift::QueueFilterConfig cfg;
+  for (uint8_t dscp = 0; dscp < kFirstNonDscpKey; ++dscp) {
+    cfg.fieldToQueue()[dscp] = distinctQueue(dscp);
+    cfg.fieldToColor()[dscp] = distinctColor(dscp);
+  }
+  return cfg;
+}
+
+TEST(DscpQueueFilterTest, SelectsTheQueueOfEachDscpValue) {
+  const DscpQueueFilter filter(makeDistinctMappingsCfg());
+  std::vector<uint8_t> expected;
+  std::vector<uint8_t> queues;
+  expected.reserve(kFirstNonDscpKey);
+  queues.reserve(kFirstNonDscpKey);
+  for (uint8_t dscp = 0; dscp < kFirstNonDscpKey; ++dscp) {
+    expected.emplace_back(distinctQueue(dscp));
+    queues.emplace_back(
+        filter.selectQueueToPush(makeUdpPacket(static_cast<DscpType>(dscp))));
+  }
+  EXPECT_EQ(queues, expected);
+}
+
+TEST(DscpQueueFilterTest, ColorizeAppliesTheColorOfEachDscpValue) {
+  const DscpQueueFilter filter(makeDistinctMappingsCfg());
+  std::vector<PacketColor> expected;
+  std::vector<PacketColor> colors;
+  expected.reserve(kFirstNonDscpKey);
+  colors.reserve(kFirstNonDscpKey);
+  for (uint8_t dscp = 0; dscp < kFirstNonDscpKey; ++dscp) {
+    expected.emplace_back(distinctColor(dscp));
+    auto pkt = makeUdpPacket(static_cast<DscpType>(dscp));
+    filter.colorize(pkt);
+    colors.emplace_back(pkt.as<EthernetPacket>()->tag.color);
+  }
+  EXPECT_EQ(colors, expected);
 }
 
 TEST(DscpQueueFilterTest, AcceptsTheLargestDscpKey) {
