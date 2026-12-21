@@ -7,6 +7,7 @@
 
 #include "packsim/transport/adp-retx.h"
 
+#include <algorithm>
 #include <compare>
 #include <limits>
 
@@ -30,7 +31,10 @@ AdpRetx::AdpRetx(
     ErrorRecoverySocket& socket,
     SimContext& simCtx,
     const uint8_t initExponent)
-    : socket_(&socket), simCtx_(&simCtx), schedule_(profile, initExponent) {}
+    : socket_(&socket),
+      simCtx_(&simCtx),
+      schedule_(profile, initExponent),
+      totalBudget_(AdpRetxTimeoutSchedule::totalBudget(profile)) {}
 
 AdpRetx::~AdpRetx() {
   timerEvent_.cancel();
@@ -91,22 +95,31 @@ RetransmitBatch AdpRetx::getRetransmitBatch(const uint64_t quota) {
 
 void AdpRetx::restartDeadline() {
   deadline_ = addSaturating(simCtx_->now(), schedule_.currentTimeout());
-  if (!timerEvent_.isActive() || deadline_ < timerFireTime_) {
+  totalDeadline_ = addSaturating(simCtx_->now(), totalBudget_);
+  if (!timerEvent_.isActive() || nextDeadline() < timerFireTime_) {
     timerEvent_.cancel();
     scheduleTimer();
   }
 }
 
+Time AdpRetx::nextDeadline() const noexcept {
+  return std::min(deadline_, totalDeadline_);
+}
+
 void AdpRetx::scheduleTimer() {
-  timerFireTime_ = deadline_;
+  timerFireTime_ = nextDeadline();
   timerEvent_ = simCtx_->schedule(
-      Duration(deadline_.getFs() - simCtx_->now().getFs()),
+      Duration(timerFireTime_.getFs() - simCtx_->now().getFs()),
       &AdpRetx::onTimer,
       this);
 }
 
 void AdpRetx::onTimer() {
-  if (reTxQ_.empty()) {
+  if (failed_ || reTxQ_.empty()) {
+    return;
+  }
+  if (simCtx_->now() >= totalDeadline_) {
+    failed_ = true;
     return;
   }
   if (simCtx_->now() >= deadline_) {

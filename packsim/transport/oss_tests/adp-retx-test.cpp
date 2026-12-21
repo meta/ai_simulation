@@ -35,13 +35,16 @@ class WakeupRecordingSocket final : public ErrorRecoverySocket {
  public:
   explicit WakeupRecordingSocket(SimContext& simCtx) : simCtx_(&simCtx) {}
 
-  void emitNackPacket(uint32_t, uint32_t, std::optional<uint8_t>) override {}
+  void emitNackPacket(uint32_t, uint32_t, std::optional<uint8_t>) override {
+    ++nackCalls;
+  }
 
   void wakeupForSend() override {
     wakeupTimes.emplace_back(simCtx_->now());
   }
 
   std::vector<Time> wakeupTimes;
+  uint32_t nackCalls{0};
 
  private:
   SimContext* simCtx_;
@@ -261,6 +264,64 @@ TEST_F(AdpRetxTest, RestartAfterIdleTimesTheCurrentTimeout) {
   const std::vector<Time> expected{
       Time::fromUs(4), Time::fromUs(8), Time::fromUs(16), Time::fromUs(22)};
   EXPECT_EQ(socket_.wakeupTimes, expected);
+}
+
+// With a 16 us cap and two tries the budget is 32 us: timeouts at 4, 8 and
+// 16 us, then the queue pair fails at 32 us unless an ACK makes progress.
+class AdpRetxBudgetTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    recovery_.onPacketScheduled(makeSendInfo(1, 10, /*isLastPkt=*/false));
+    recovery_.onPacketScheduled(makeSendInfo(2, 10, /*isLastPkt=*/true));
+  }
+
+  static AdpRetxTimeoutProfile makeBudgetProfile() {
+    AdpRetxTimeoutProfile profile = makeProfile();
+    profile.maxTimeout = Duration::fromUs(16);
+    profile.retryCnt = 2;
+    return profile;
+  }
+
+  Scheduler scheduler_;
+  SimContext simCtx_{&scheduler_, 0};
+  WakeupRecordingSocket socket_{simCtx_};
+  const AdpRetxTimeoutProfile profile_{makeBudgetProfile()};
+  AdpRetx recovery_{profile_, socket_, simCtx_, /*initExponent=*/0};
+};
+
+TEST_F(AdpRetxBudgetTest, NoProgressForTheBudgetFailsTheQueuePair) {
+  scheduler_.runUntil(Time::fromUs(100));
+
+  const std::vector<Time> expected{
+      Time::fromUs(4), Time::fromUs(8), Time::fromUs(16)};
+  EXPECT_EQ(socket_.wakeupTimes, expected);
+  EXPECT_TRUE(recovery_.isFailed());
+  EXPECT_FALSE(recovery_.hasRetransmitPending());
+}
+
+TEST_F(AdpRetxBudgetTest, ProgressRestartsTheBudget) {
+  simCtx_.schedule(Time::fromUs(20), [this] { recovery_.onAck(/*psn=*/1); });
+
+  scheduler_.runUntil(Time::fromUs(40));
+
+  EXPECT_FALSE(recovery_.isFailed());
+}
+
+TEST_F(AdpRetxBudgetTest, NewSendDoesNotRestartTheBudget) {
+  simCtx_.schedule(Time::fromUs(20), [this] {
+    recovery_.onPacketScheduled(makeSendInfo(3, 11, /*isLastPkt=*/true));
+  });
+
+  scheduler_.runUntil(Time::fromUs(33));
+
+  EXPECT_TRUE(recovery_.isFailed());
+}
+
+TEST_F(AdpRetxTest, RnrRequestDropsThePacketWithoutANack) {
+  recovery_.onSendRnrRequested(/*psn=*/7);
+
+  EXPECT_EQ(recovery_.rnrDrops(), 1u);
+  EXPECT_EQ(socket_.nackCalls, 0u);
 }
 
 } // namespace packsim

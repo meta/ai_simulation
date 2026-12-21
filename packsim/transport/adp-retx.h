@@ -12,6 +12,7 @@
 
 #include <folly/memory/not_null.h>
 
+#include "packsim/kernel/duration.h"
 #include "packsim/kernel/scheduler.h"
 #include "packsim/kernel/sim-context.h"
 #include "packsim/kernel/time.h"
@@ -26,9 +27,10 @@ namespace packsim {
  * Adaptive retransmission for one RoCE queue pair: when no cumulative ACK has
  * made forward progress for the current timeout, the sender resends every
  * unacknowledged packet from the oldest (Go-Back-N) and escalates the timeout
- * as AdpRetxTimeoutSchedule says; the receiver accepts packets in PSN order.
- * Progress only moves the timer's deadline: the pending event re-arms itself
- * when the deadline moved later, and is replaced when it moved earlier. Usage:
+ * as AdpRetxTimeoutSchedule says, failing after the profile's total budget
+ * without progress; the receiver accepts packets in PSN order. Progress only
+ * moves the timer's deadline: the pending event re-arms itself when the
+ * deadline moved later, and is replaced when it moved earlier. Usage:
  *
  *     AdpRetx recovery(profile, socket, simCtx, initExponent);
  *     recovery.onPacketScheduled(info);
@@ -81,7 +83,22 @@ class AdpRetx final : public ErrorRecovery {
   }
 
   bool hasRetransmitPending() const noexcept override {
-    return reTxQ_.hasPending();
+    return !failed_ && reTxQ_.hasPending();
+  }
+
+  // No RNR NACK is sent: the packet is dropped and the sender's timeout
+  // recovers it, as for any lost packet.
+  void onSendRnrRequested(uint32_t) override {
+    ++rnrDrops_;
+  }
+
+  bool isFailed() const noexcept override {
+    return failed_;
+  }
+
+  // Packets dropped where an RNR NACK would have been sent.
+  uint64_t rnrDrops() const noexcept {
+    return rnrDrops_;
   }
 
   // Retransmit timer expiries that resent packets.
@@ -90,16 +107,22 @@ class AdpRetx final : public ErrorRecovery {
   }
 
  private:
-  // Restart the deadline from now, rescheduling the timer if it moved earlier.
+  // Restart both deadlines from now, rescheduling the timer if they moved
+  // earlier.
   void restartDeadline();
-  // Schedule the timer at the deadline.
+  // The earlier of the retransmit and total deadlines.
+  Time nextDeadline() const noexcept;
+  // Schedule the timer at nextDeadline().
   void scheduleTimer();
-  // Resend from the oldest packet once the deadline has passed, else re-arm.
+  // Fail past the total deadline, resend from the oldest packet past the
+  // retransmit deadline, else re-arm.
   void onTimer();
 
   const folly::not_null<ErrorRecoverySocket*> socket_;
   const folly::not_null<SimContext*> simCtx_;
   AdpRetxTimeoutSchedule schedule_;
+  // How long the queue pair may go without progress before it fails.
+  const Duration totalBudget_;
   RetransmitQueue reTxQ_;
   // The highest cumulatively acknowledged PSN; PSNs start at 1.
   uint32_t lastAckedPsn_{0};
@@ -107,11 +130,15 @@ class AdpRetx final : public ErrorRecovery {
   std::optional<uint32_t> completionWatermark_;
   // When the current timeout runs out.
   Time deadline_;
+  // When the total budget runs out.
+  Time totalDeadline_;
   // When the pending timer event fires.
   Time timerFireTime_;
   Scheduler::EventHandle timerEvent_;
   RetransmitStats retransmitStats_;
   uint64_t timeouts_{0};
+  uint64_t rnrDrops_{0};
+  bool failed_{false};
 };
 
 } // namespace packsim
