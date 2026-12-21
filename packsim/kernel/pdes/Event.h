@@ -10,7 +10,13 @@
 #include <atomic>
 #include <cstdint>
 
+#include <folly/CPortability.h>
+#include <folly/logging/xlog.h>
+
+#include "packsim/kernel/pdes/EventQueue.h"
 #include "packsim/kernel/pdes/RawEvent.h"
+#include "packsim/kernel/pdes/RunningContext.h"
+#include "packsim/kernel/pdes/SimulationContext.h"
 
 namespace packsim::pdes {
 
@@ -52,7 +58,7 @@ namespace packsim::pdes {
 struct Event {
   Event() = default;
 
-  explicit Event(RawEvent* rawEventPtr)
+  FOLLY_ALWAYS_INLINE explicit Event(RawEvent* rawEventPtr)
       : rawEvent(rawEventPtr),
         rawEventVersion(rawEventPtr->version.load(std::memory_order_relaxed)) {}
 
@@ -68,15 +74,34 @@ struct Event {
    * an active handle, aborts when called during a run from a context other
    * than the event's own.
    */
-  void cancel() const noexcept;
+  FOLLY_ALWAYS_INLINE void cancel() const noexcept {
+    if (!isActive()) {
+      return;
+    }
+    // From another context, marking the event would change a queue that
+    // another worker may be using (see the NOTE on Event).
+    const SimulationContext* const runningContext = RunningContext::get();
+    if (runningContext == nullptr || runningContext == rawEvent->context) {
+      // An active handle names an event that still waits in its context's
+      // queue (see EventQueue). Marking the event cancelled ends its handles
+      // before the callback is destroyed. So if a destructor of something the
+      // callback holds cancels this event again, that second cancel does
+      // nothing.
+      rawEvent->context->eventQ_.markCancelled(rawEvent);
+      rawEvent->func = nullptr;
+    } else {
+      abortNotTheRunningContext(*runningContext, *rawEvent->context);
+    }
+  }
 
   // True from scheduling until the event is cancelled or starts running.
-  bool isActive() const noexcept {
+  FOLLY_ALWAYS_INLINE bool isActive() const noexcept {
     return rawEvent != nullptr &&
         rawEvent->version.load(std::memory_order_relaxed) == rawEventVersion;
   }
 
-  uint64_t getEventTimeFs() const noexcept {
+  // The event's time in femtoseconds while the handle is active; 0 otherwise.
+  FOLLY_ALWAYS_INLINE uint64_t getEventTimeFs() const noexcept {
     if (isActive()) {
       return rawEvent->timeFs;
     }
@@ -85,6 +110,28 @@ struct Event {
 
   RawEvent* rawEvent{nullptr};
   uint32_t rawEventVersion{};
+
+ private:
+  /**
+   * Abort the program for a cancel made during a run from a context other
+   * than the event's own. cancel() calls this instead of using XCHECK: an
+   * XCHECK tests the FATAL log level, which calls into folly, on every cancel
+   * of an active handle, and the code that formats the message would be
+   * copied into every inlined cancel().
+   *
+   * @param runningContext  The context whose event called cancel().
+   * @param context         The context of the event it tried to cancel.
+   */
+  [[noreturn]] FOLLY_NOINLINE static void abortNotTheRunningContext(
+      const SimulationContext& runningContext,
+      const SimulationContext& context) noexcept {
+    XLOGF(
+        FATAL,
+        "Context {} cancelled an event of context {}; cancel it from its own "
+        "context",
+        runningContext.nameWithPtr(),
+        context.nameWithPtr());
+  }
 };
 
 } // namespace packsim::pdes
