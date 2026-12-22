@@ -280,7 +280,7 @@ ibv_mr& LsmrHost::registerMemory(
   return *mr;
 }
 
-folly::coro::Task<bool> LsmrHost::waitToSend(OutputQueue& queue) {
+folly::coro::movable_task<bool> LsmrHost::waitToSend(OutputQueue& queue) {
   // A frame is built when it is claimed, so lsmr claims one only once the
   // output queue has room for it and any pacing interval has ended.
   while (!hasStoppedSending()) {

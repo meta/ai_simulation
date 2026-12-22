@@ -309,7 +309,7 @@ class LsmrHost {
    * @return       True when the send loop may claim a frame, or false once the
    *               host stops sending.
    */
-  folly::coro::Task<bool> waitToSend(OutputQueue& queue);
+  folly::coro::movable_task<bool> waitToSend(OutputQueue& queue);
   // Returns true once the host shuts down or the send-frame function throws.
   bool hasStoppedSending() const noexcept;
   /**

@@ -24,7 +24,7 @@ namespace {
 using ::testing::StrEq;
 using ::testing::ThrowsMessage;
 
-folly::coro::Task<void> markAfterBaton(
+folly::coro::movable_task<void> markAfterBaton(
     folly::coro::Baton& baton,
     bool& resumed) {
   co_await baton;
