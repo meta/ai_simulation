@@ -9,13 +9,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 #include <fmt/format.h>
+#include <folly/Portability.h>
 #include <folly/Utility.h>
+#include <folly/lang/Align.h>
 #include <folly/logging/xlog.h>
 #include <folly/memory/not_null.h>
 #include <thrift/lib/cpp2/FieldRef.h>
@@ -82,11 +85,29 @@ EthernetPort::EthernetPort(
     SimContext* simCtx,
     const std::string& dataRate,
     const FlexDeviceId& id)
-    : flexId_(id),
-      pfc_(*this),
+    : simCtx_(simCtx),
       txArbiter_(*this),
-      dataRate_(dataRate),
-      simCtx_(simCtx) {
+      pfc_(*this),
+      flexId_(id),
+      dataRate_(dataRate) {
+  // The members every frame reads come first; see eth-port.h. This class is
+  // not standard-layout, since it has virtual functions, so the standard
+  // leaves offsetof() on it to the compiler: GCC and Clang support it, with a
+  // warning.
+  FOLLY_PUSH_WARNING
+  FOLLY_GNU_DISABLE_WARNING("-Winvalid-offsetof")
+  static_assert(
+      offsetof(EthernetPort, txArbiter_) <=
+          2 * folly::hardware_constructive_interference_size,
+      "the members every frame reads, queues_ through "
+      "hasTxQueueSpaceSubscriber_, no longer fit in the port's first two "
+      "cache lines");
+  static_assert(
+      offsetof(EthernetPort, pfc_) + sizeof(pfc_) <=
+          4 * folly::hardware_constructive_interference_size,
+      "txArbiter_ and pfc_, which every frame also reads, no longer end "
+      "within the port's first four cache lines");
+  FOLLY_POP_WARNING
   reinitializeQueues();
 }
 

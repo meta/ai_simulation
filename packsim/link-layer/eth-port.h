@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <folly/CppAttributes.h>
+#include <folly/lang/Align.h>
 
 #include "packsim/if/gen-cpp2/config_types.h"
 #include "packsim/if/gen-cpp2/switches_types.h"
@@ -77,7 +78,7 @@ class NicRxCreditBridge;
  * NOTE: Not thread-safe. Used only from its own `SimContext`; frames from the
  * peer arrive as events scheduled there.
  */
-class EthernetPort : public TxPacketSource {
+class alignas(folly::cacheline_align_v) EthernetPort : public TxPacketSource {
  public:
   // `PfcController` is this class, split out: it drives `queues_`, bumps
   // `portStats_` and wakes the scheduler, all of which stay here because
@@ -561,6 +562,79 @@ class EthernetPort : public TxPacketSource {
    */
   void installCbfcQueueGate();
 
+  // ===== Members read for every frame =====
+  //
+  // Between them, the transmit path (`TxArbiter::nextOutboundFrame()` and
+  // `TxArbiter::onFrameTransmitted()`), the enqueue path (`send()`), the
+  // receive path (`receive()` through `deliverData()`) and `getPortNum()`,
+  // which the observer calls for every frame it receives, read every member
+  // from here through `pfc_`, so they come first and fill as few cache lines
+  // as possible. The class is aligned to a cache line, and the members through
+  // `hasTxQueueSpaceSubscriber_` fill, with the vtable pointer, the port's
+  // first two cache lines; `pfc_` ends within its first four. The constructor
+  // checks both. Declare a member that these paths do not read after `pfc_`.
+
+  std::unique_ptr<Queues> queues_;
+
+  // The `llr::Llr` module owns the entire LLR layer:
+  //   - TX state machine (TX SM) per UEC 1.0.3 §5.1.5 Fig 5-3
+  //   - ACK/NACK transmit state machine (AN-SM) per UEC §5.1.6 Fig 5-4
+  //   - The three spec timers (replay_timer, data_age_timer,
+  //     pcs_lost_status_timer) per UEC §5.1.5 Tbl 5-10
+  //   - Periodic LLR_ACK / LLR_INIT Control Ordered Set (CtlOS) emission
+  //   - The replay buffer (holds LLR-eligible frames pending ACK).
+  // nullptr when LLR is not enabled on this port.
+  std::unique_ptr<llr::Llr> llr_;
+
+  // The `cbfc::Cbfc` module owns the CBFC layer (UEC 1.0.3 §5.2): the per-VC
+  // credit ledger (sender) + tracker (receiver), the TX credit gate, and
+  // CF_Update / CC_Update generation and reception. nullptr when CBFC is not
+  // enabled on this port. Independent of `llr_`; the two coexist.
+  std::unique_ptr<cbfc::Cbfc> cbfc_;
+
+  std::vector<PortStats> portStats_;
+
+  // The layer above. Non-owning; must outlive this port.
+  IPortObserver* observer_{nullptr};
+
+  EthernetChannel* channel_{nullptr};
+  SimContext* const simCtx_{nullptr};
+
+  // The coroutine wire driver: every port's TX path goes through the
+  // `LinkLayerScheduler`. The scheduler pulls frames via
+  // `TxArbiter::nextOutboundFrame()` / `TxArbiter::nextCtlosFrame()` and
+  // reports completion via `TxArbiter::onFrameTransmitted()`. `enableLlr()`
+  // (before `llr_->start()`) and `enableCbfc()` init it eagerly, and
+  // `disableLlr()` rebuilds it on a port that keeps CBFC; other ports init
+  // lazily on the first wake via `onDataEnqueued()` / `onCtlosPosted()`.
+  std::unique_ptr<wire::LinkLayerScheduler> linkLayerScheduler_;
+
+  // The bit error rate applied to received frames in place of the channel's
+  // (see `setRxLog10BerOverride`); unset while the channel's applies.
+  std::optional<double> rxBerOverride_;
+
+  std::optional<int> portIndex_;
+  uint32_t txLatencyNs_{0};
+  uint32_t rxLatencyNs_{0};
+  ChannelState channelState_{ChannelState::UP};
+  uint16_t switchPortNum_{kUnattachedPort};
+
+  // Set by `enableVoqEcnMarking()`. Kept on the port rather than in `queues_`,
+  // which every queue reconfiguration replaces.
+  bool isVoqEcnMarkingEnabled_{false};
+
+  // Whether onTxQueueSpaceAvailable_ holds a subscriber, for
+  // updateTxQueueAvailability(); only the setter and the raiser touch the
+  // member itself.
+  bool hasTxQueueSpaceSubscriber_{false};
+
+  TxArbiter txArbiter_;
+  // Of this member, the per-frame paths read only whether a PFC frame is
+  // pending, so it comes last among them.
+  PfcController pfc_;
+
+  // ===== Members the per-frame paths do not read =====
+
   // Minimum wire distance in bytes between two CtlOS on this port's combined
   // LLR + CBFC stream (UEC 1.0.3 §5.2.11.2). 0 leaves the rule unenforced and
   // is the default; see `thrift::CtlosInsertionConfig` for why. Staged on the
@@ -591,39 +665,25 @@ class EthernetPort : public TxPacketSource {
   // Mark callback
   OnPacketMarkedCallback onPacketMarked_;
 
-  // The layer above. Non-owning; must outlive this port.
-  IPortObserver* observer_{nullptr};
-
-  EthernetChannel* channel_{nullptr};
-
-  // The bit error rate applied to received frames in place of the channel's
-  // (see `setRxLog10BerOverride`); unset while the channel's applies.
-  std::optional<double> rxBerOverride_;
-
-  PfcController pfc_;
-  TxArbiter txArbiter_;
-  std::unique_ptr<Queues> queues_;
-  uint16_t switchPortNum_{kUnattachedPort};
-
-  std::vector<PortStats> portStats_;
-
-  packsim::thrift::SchedulingAlgorithmType queueSchedulingAlgoCfg_{
-      packsim::thrift::SchedulingAlgorithmType::RR};
-  packsim::thrift::QueueFilterConfig queueFilterCfg_;
-  std::vector<packsim::thrift::PortQueueConfig> portQueueCfg_;
-  // Set by `enableVoqEcnMarking()`. Kept on the port rather than in `queues_`,
-  // which every queue reconfiguration replaces.
-  bool isVoqEcnMarkingEnabled_{false};
-
   // Line rate this port serializes frames at.
   const DataRate dataRate_;
 
   OnTxQueueSpaceAvailableCallback onTxQueueSpaceAvailable_;
-  // Whether onTxQueueSpaceAvailable_ holds a subscriber, for
-  // updateTxQueueAvailability(); only the setter and the raiser touch the
-  // member itself.
-  bool hasTxQueueSpaceSubscriber_{false};
+  FlexNode* node_{};
 
+  // NOT tied to `cbfc_`: created on the first `enableCbfc`, detached but kept
+  // alive on `disableCbfc` because transport-owned buffers hold a raw pointer
+  // to it, and destroyed only with this port. Ask `cbfc_`, not this, to know
+  // whether CBFC is on. Hands NIC buffer store/drain events to the module on
+  // endpoint ports.
+  std::unique_ptr<cbfc::NicRxCreditBridge> rxCreditBridge_;
+
+  // Configuration and tracing state, which only reinitializeQueues() and the
+  // periodic trace read.
+  packsim::thrift::SchedulingAlgorithmType queueSchedulingAlgoCfg_{
+      packsim::thrift::SchedulingAlgorithmType::RR};
+  packsim::thrift::QueueFilterConfig queueFilterCfg_;
+  std::vector<packsim::thrift::PortQueueConfig> portQueueCfg_;
   void updatePeriodicStats();
   std::string name_;
   // Bytes sent, summed over every class of service, at the last trace sample.
@@ -633,48 +693,6 @@ class EthernetPort : public TxPacketSource {
   uint64_t prevRxBytes_{0};
   // Runs updatePeriodicStats; empty while the trace is off.
   std::optional<Ticker> statsTicker_;
-
-  FlexNode* node_{};
-  SimContext* const simCtx_{nullptr};
-
-  ChannelState channelState_{ChannelState::UP};
-
-  uint32_t txLatencyNs_{0};
-  uint32_t rxLatencyNs_{0};
-  std::optional<int> portIndex_;
-
-  // The `llr::Llr` module owns the entire LLR layer:
-  //   - TX state machine (TX SM) per UEC 1.0.3 §5.1.5 Fig 5-3
-  //   - ACK/NACK transmit state machine (AN-SM) per UEC §5.1.6 Fig 5-4
-  //   - The three spec timers (replay_timer, data_age_timer,
-  //     pcs_lost_status_timer) per UEC §5.1.5 Tbl 5-10
-  //   - Periodic LLR_ACK / LLR_INIT Control Ordered Set (CtlOS) emission
-  //   - The replay buffer (holds LLR-eligible frames pending ACK).
-  // nullptr when LLR is not enabled on this port.
-  std::unique_ptr<llr::Llr> llr_;
-
-  // The `cbfc::Cbfc` module owns the CBFC layer (UEC 1.0.3 §5.2): the per-VC
-  // credit ledger (sender) + tracker (receiver), the TX credit gate, and
-  // CF_Update / CC_Update generation and reception. nullptr when CBFC is not
-  // enabled on this port. Independent of `llr_`; the two coexist.
-  std::unique_ptr<cbfc::Cbfc> cbfc_;
-  // NOT tied to `cbfc_`: created on the first `enableCbfc`, detached but kept
-  // alive on `disableCbfc` because transport-owned buffers hold a raw pointer
-  // to it, and destroyed only with this port. Ask `cbfc_`, not this, to know
-  // whether CBFC is on. Hands NIC buffer store/drain events to the module on
-  // endpoint ports.
-  std::unique_ptr<cbfc::NicRxCreditBridge> rxCreditBridge_;
-
-  // ===== Coroutine wire driver =====
-  //
-  // Every port's TX path goes through the `LinkLayerScheduler`. The
-  // scheduler pulls frames via `TxArbiter::nextOutboundFrame()` /
-  // `TxArbiter::nextCtlosFrame()` and reports completion via
-  // `TxArbiter::onFrameTransmitted()`. `enableLlr()` (before
-  // `llr_->start()`) and `enableCbfc()` init it eagerly, and `disableLlr()`
-  // rebuilds it on a port that keeps CBFC; other ports init lazily on the
-  // first wake via `onDataEnqueued()` / `onCtlosPosted()`.
-  std::unique_ptr<wire::LinkLayerScheduler> linkLayerScheduler_;
 
   /**
    * Construct the wire driver, apply the staged CtlOS insertion rules, point
