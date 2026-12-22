@@ -73,9 +73,9 @@ option(PACKSIM_HEAVY_TESTS "Also run PACKSIM_HEAVY_TEST_SOURCES (always built)" 
 set(PACKSIM_METAROCE_SOURCE_DIR "" CACHE PATH
   "facebookincubator/metaroce checkout to build the lsmr transport against; empty builds packsim without lsmr")
 
-# packsim uses C++20 coroutines (folly::coro), std::source_location and
-# std::barrier. Nothing in the export needs C++23 -- the one `std::expected`
-# mention is inside a comment.
+# packsim uses C++20 coroutines (folly::coro) and std::source_location.
+# Nothing in the export needs C++23 -- the one `std::expected` mention is
+# inside a comment.
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 20)
 endif()

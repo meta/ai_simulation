@@ -8,7 +8,6 @@
 #include "packsim/kernel/pdes/PdesEngine.h"
 
 #include <algorithm>
-#include <barrier>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +36,7 @@
 #include <gflags/gflags.h>
 
 #include "packsim/kernel/pdes/EventPool.h"
+#include "packsim/kernel/pdes/FrameBarrier.h"
 #include "packsim/kernel/stack-trace.h"
 
 DEFINE_double(
@@ -74,6 +74,28 @@ std::atomic_uint64_t nextEngineId{1};
 
 // Time and sort id in the key of an exception that no event threw.
 constexpr uint64_t kNoEventKey = std::numeric_limits<uint64_t>::max();
+
+// How long a thread polls a frame barrier before it sleeps. The budget is
+// longer than a frame of a large simulation, which takes milliseconds, so the
+// main thread, which waits at the end barrier for a whole frame, rarely sleeps
+// during a run, and when it is the last to arrive at the start barrier, no
+// wake-up from the kernel delays the frame unless a worker lost its CPU while
+// it waited.
+constexpr std::chrono::milliseconds kBarrierPollBudget{50};
+
+// A polling thread keeps its CPU busy, so the engine's threads poll only when
+// each of them, the workers and the thread that drives the engine, can have a
+// CPU of its own; otherwise a polling thread would take a CPU from a worker
+// that has work. The CPUs counted are those in the affinity mask, capped by
+// FOLLY_AVAILABLE_CONCURRENCY_MAX when it is set. A cgroup CPU quota is not
+// counted: when frames are short, polling under a quota is much faster than
+// sleeping, and a waiter that loses its CPU to the quota stops polling.
+std::chrono::nanoseconds chooseBarrierPollBudget(const size_t numWorkers) {
+  if (numWorkers + 1 > folly::available_concurrency()) {
+    return std::chrono::nanoseconds{0};
+  }
+  return kBarrierPollBudget;
+}
 } // namespace
 
 PdesEngine::PdesEngine(const uint64_t lookaheadTimeFs, const size_t numThreads)
@@ -81,8 +103,14 @@ PdesEngine::PdesEngine(const uint64_t lookaheadTimeFs, const size_t numThreads)
       lookaheadTimeFs_(lookaheadTimeFs),
       numThreads_(numThreads > 0 ? numThreads : folly::available_concurrency()),
       useWorkSharing_(FLAGS_pdes_work_sharing && numThreads_ > 1),
-      startSyncPointPtr_(std::make_unique<std::barrier<>>(numThreads_ + 1)),
-      endSyncPointPtr_(std::make_unique<std::barrier<>>(numThreads_ + 1)) {
+      startSyncPointPtr_(
+          std::make_unique<detail::FrameBarrier>(
+              numThreads_ + 1,
+              chooseBarrierPollBudget(numThreads_))),
+      endSyncPointPtr_(
+          std::make_unique<detail::FrameBarrier>(
+              numThreads_ + 1,
+              chooseBarrierPollBudget(numThreads_))) {
   if (lookaheadTimeFs == 0) {
     throw std::invalid_argument("Lookahead time must be a positive value.");
   }
@@ -435,7 +463,7 @@ void PdesEngine::runFrame(uint64_t const durationFs) {
   // NOTE: Wrapping function call in void() to silence nodiscard warning.
   void(startSyncPointPtr_->arrive());
   // Wait until all threads finish.
-  endSyncPointPtr_->arrive_and_wait();
+  endSyncPointPtr_->arriveAndWait();
   // The workers now move this frame's events into their contexts' queues while
   // this thread carries on. Until the next frame starts, it must not read or
   // change the queues, the outboxes or the snapshots.
@@ -550,7 +578,7 @@ void PdesEngine::waitForQueueFill() noexcept {
   // only after filling its queues.
   isSyncOnlyFrame_ = true;
   void(startSyncPointPtr_->arrive());
-  endSyncPointPtr_->arrive_and_wait();
+  endSyncPointPtr_->arriveAndWait();
   isSyncOnlyFrame_ = false;
   isQueueFillPending_ = false;
 }
@@ -743,7 +771,7 @@ void PdesEngine::createThreadPool() {
           CurrentWorker::set(engineId_, workerPtr->threadId);
           for (;;) {
             // Wait for the main thread to signal run.
-            startSyncPointPtr_->arrive_and_wait();
+            startSyncPointPtr_->arriveAndWait();
 
             // Terminate the execution if signaled by destructor.
             if (nextFrameTimeFs_ == kTerminationFs) {
@@ -773,7 +801,7 @@ void PdesEngine::createThreadPool() {
             // Waits until every worker has finished the frame, so no worker
             // still appends to an outbox of this worker's contexts while it
             // drains them.
-            endSyncPointPtr_->arrive_and_wait();
+            endSyncPointPtr_->arriveAndWait();
             fillQueuesForNextFrame(*workerPtr);
           }
         });

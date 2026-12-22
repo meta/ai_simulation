@@ -8,7 +8,6 @@
 #pragma once
 
 #include <atomic>
-#include <barrier>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -52,6 +51,8 @@ DECLARE_bool(pdes_work_sharing);
 namespace packsim::pdes {
 
 namespace detail {
+
+class FrameBarrier;
 
 struct ExceptionTrace {
   std::string stackTrace;
@@ -923,8 +924,8 @@ class PdesEngine {
   // frame's events into their contexts' queues before arriving at the next
   // start barrier. Every queue is therefore complete when the next frame
   // starts, before any worker claims a context.
-  const std::unique_ptr<std::barrier<>> startSyncPointPtr_;
-  const std::unique_ptr<std::barrier<>> endSyncPointPtr_;
+  const std::unique_ptr<detail::FrameBarrier> startSyncPointPtr_;
+  const std::unique_ptr<detail::FrameBarrier> endSyncPointPtr_;
 
   // Set by the main thread for a frame that runs nothing: each worker only
   // queues its fill exception, if any, and arrives at the end barrier, which

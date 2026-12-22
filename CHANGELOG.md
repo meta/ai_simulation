@@ -535,6 +535,19 @@ on `main` has the detail.
 - `Queues::popPacket()`, in `packsim/queues/queues.h`, sets its output packet
   to null whenever it returns `std::nullopt`. Until a packet was first queued
   in a `Queues`, it used to leave the output unchanged.
+- When the simulation engine has fewer worker threads (`--pdes_threads`) than
+  the CPUs the process may run on, its threads poll a frame barrier for up to
+  50 ms before they sleep: a thread waiting for the others at the start or end
+  of a frame keeps its CPU busy, and the main thread, which waits out every
+  frame, keeps one CPU busy while frames last less than 50 ms. A polling thread
+  yields its CPU after every 64 polls, so that when other processes keep every
+  CPU busy, the threads it waits for still get to run. A polling thread that
+  loses its CPU for 100 microseconds or more stops polling and sleeps. The CPUs
+  counted are those in the process's affinity mask; a CPU quota on its cgroup
+  is not taken into account. In open-source builds, the default of four
+  workers polls wherever the process may run on five or more CPUs. With as
+  many workers as CPUs or more, each thread polls 64 times and then sleeps,
+  about as before. Results do not change.
 - `DscpQueueFilter`, in `packsim/queues/queue-filter.h`, is a final class
   without virtual functions. It looks up a packet's queue and color in two
   64-entry tables indexed by DSCP value, which it builds from its
