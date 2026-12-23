@@ -132,7 +132,10 @@ struct AdpRetxTimeoutRange {
 // on to the next range past a range's top, and steps down once
 // acknowledgements make progress again. A queue pair with no progress for the
 // total budget fails. The receiver acknowledges cumulatively and never sends a
-// NACK.
+// NACK. With NicConfig.outofOrderPktSupport off, the receiver drops every
+// packet past a gap, so on a fabric that reorders a queue pair's packets each
+// reordering costs a timeout. That combination is not supported: keep
+// outofOrderPktSupport on wherever the fabric reorders a queue pair's packets.
 // There is no default profile: timeoutRanges must be set. The queue pair
 // timeout and retry count default to NCCL's defaults.
 struct AdpRetxLrConfig {
