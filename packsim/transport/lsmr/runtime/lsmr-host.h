@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include <folly/CppAttributes.h>
@@ -279,6 +280,20 @@ class LsmrHost {
    * @throw                  What runLsmr() throws.
    */
   void setActivePortSet(uint16_t activePortSet);
+
+  // One data frame dropped by a local egress port.
+  struct LocalEgressDrop {
+    // The 24-bit lsmr local QP number.
+    uint32_t localQpNum{0};
+    // The MetaRoCE flow id.
+    uint16_t flowId{0};
+    // The flow sequence number.
+    uint16_t fsn{0};
+  };
+
+  // Record locally dropped data frames so lsmr replays still-unacknowledged
+  // frames on a live port on the next transmit visit.
+  void onLocalEgressDrops(std::span<const LocalEgressDrop> drops);
 
  private:
   // Tracks NIC-wide occupancy and pacing for one traffic class.

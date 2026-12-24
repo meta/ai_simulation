@@ -1754,4 +1754,168 @@ TEST_F(LsmrTransportTest, EveryProtocolConfigFieldMapsToALiveFlag) {
          "libsoftmetaroce flag";
 }
 
+TEST_F(
+    LsmrTransportTest,
+    ADataFrameDroppedOnADownLocalPortReplaysImmediatelyOnALivePort) {
+  packsim::thrift::LsmrTransportConfig config;
+  config.protocol()->slowReceiver() = false;
+  config.protocol()->initialEstRttUs() = 100;
+  config.protocol()->initialMdevRttUs() = 100;
+  config.protocol()->minRtoUs() = 10'000;
+  start(config);
+  for (Side& side : sides_) {
+    side.transport->addAvailableNicPort(0);
+    side.transport->addAvailableNicPort(1);
+  }
+  bool port0Live = true;
+  sides_[kA].transport->setPortTopology(
+      Transport::PortTopology{.isEgressPortLive = [&port0Live](uint16_t port) {
+        return port != 0 || port0Live;
+      }});
+  finishTopology();
+  (void)socketOf(kA);
+  (void)socketOf(kB);
+
+  // Drop A's first frame, which leaves on port 0, and take port 0 down while
+  // that frame is at the port.
+  sides_[kA].framesToDrop = 1;
+  ctx_.schedule(kSerialization / 2u, [&] {
+    port0Live = false;
+    sides_[kA].transport->onEgressPortStateChanged(nullptr);
+  });
+
+  Message& receive = makeMessage(kB, kOneFrameBytes);
+  Message& send = makeMessage(kA, kOneFrameBytes);
+  socketOf(kB).recv(&receive);
+  socketOf(kA).send(&send);
+  // Far shorter than the 10 ms minRtoUs so only local-drop replay can finish.
+  scheduler_.runUntil(Time::fromUs(500));
+
+  ASSERT_FALSE(sides_[kA].sent.empty())
+      << "precondition: A sent the frame the port drops";
+  ASSERT_EQ(sides_[kA].sent.front().egressNicPort, std::optional<uint16_t>{0})
+      << "precondition: the dropped frame left on port 0, the port that goes "
+         "down";
+  ASSERT_EQ(sides_[kA].ackedAt.size(), 1u)
+      << "a data frame dropped on a down local port must replay immediately "
+         "on a live port without waiting for the 10 ms RTO";
+  EXPECT_EQ(*statsOf(kA).timeoutRetransmissions(), 0u)
+      << "the send must complete through local-drop replay before any RTO "
+         "expires";
+  ASSERT_GE(sides_[kA].sent.size(), 2u)
+      << "precondition: A sent the dropped frame and its replay";
+  EXPECT_EQ(sides_[kA].sent.back().egressNicPort, std::optional<uint16_t>{1})
+      << "the replayed data frame must leave on the surviving port 1";
+}
+
+TEST_F(
+    LsmrTransportTest,
+    ADataFrameDroppedWhenAllLocalPortsAreDownWaitsForLinkRecovery) {
+  packsim::thrift::LsmrTransportConfig config;
+  config.protocol()->slowReceiver() = false;
+  config.protocol()->initialEstRttUs() = 100;
+  config.protocol()->initialMdevRttUs() = 100;
+  config.protocol()->minRtoUs() = 10'000;
+  start(config);
+  for (Side& side : sides_) {
+    side.transport->addAvailableNicPort(0);
+    side.transport->addAvailableNicPort(1);
+  }
+  bool port0Live = true;
+  bool port1Live = true;
+  sides_[kA].transport->setPortTopology(
+      Transport::PortTopology{
+          .isEgressPortLive = [&port0Live, &port1Live](uint16_t port) {
+            return port == 0 ? port0Live : port1Live;
+          }});
+  finishTopology();
+  (void)socketOf(kA);
+  (void)socketOf(kB);
+
+  // Both ports go down while A's first frame is at the port, and port 1 comes
+  // back up at 50 us.
+  sides_[kA].framesToDrop = 1;
+  ctx_.schedule(kSerialization / 2u, [&] {
+    port0Live = false;
+    port1Live = false;
+    sides_[kA].transport->onEgressPortStateChanged(nullptr);
+  });
+  ctx_.schedule(Time::fromUs(50), [&] {
+    port1Live = true;
+    sides_[kA].transport->onEgressPortStateChanged(nullptr);
+  });
+
+  Message& receive = makeMessage(kB, kOneFrameBytes);
+  Message& send = makeMessage(kA, kOneFrameBytes);
+  socketOf(kB).recv(&receive);
+  socketOf(kA).send(&send);
+  scheduler_.runUntil(Time::fromUs(500));
+
+  ASSERT_EQ(sides_[kA].ackedAt.size(), 1u)
+      << "once a local port comes back up, the held local-drop frame must "
+         "replay without waiting for the 10 ms RTO";
+  EXPECT_GE(sides_[kA].ackedAt[0], Time::fromUs(50))
+      << "replay must wait until a local port is live rather than looping at "
+         "0 ns while all ports are down";
+  EXPECT_EQ(*statsOf(kA).timeoutRetransmissions(), 0u)
+      << "the send must complete through local-drop replay before any RTO "
+         "expires";
+  ASSERT_GE(sides_[kA].sent.size(), 2u)
+      << "precondition: A sent the dropped frame and its replay";
+  EXPECT_EQ(sides_[kA].sent.back().egressNicPort, std::optional<uint16_t>{1})
+      << "the replayed frame must leave on recovered port 1";
+}
+
+TEST_F(
+    LsmrTransportTest,
+    ABurstOfEncodedDataFramesDroppedOnADownLocalPortReplaysBeforeRto) {
+  packsim::thrift::LsmrTransportConfig config;
+  config.adaptor()->packetMode() = packsim::thrift::LsmrPacketMode::BYTES;
+  config.protocol()->txFlows() = 1;
+  config.protocol()->slowReceiver() = false;
+  config.protocol()->initialEstRttUs() = 100;
+  config.protocol()->initialMdevRttUs() = 100;
+  config.protocol()->minRtoUs() = 10'000;
+  start(config);
+  for (Side& side : sides_) {
+    side.transport->addAvailableNicPort(0);
+    side.transport->addAvailableNicPort(1);
+  }
+  bool port0Live = true;
+  sides_[kA].transport->setPortTopology(
+      Transport::PortTopology{.isEgressPortLive = [&port0Live](uint16_t port) {
+        return port != 0 || port0Live;
+      }});
+  finishTopology();
+  (void)socketOf(kA);
+  (void)socketOf(kB);
+
+  constexpr size_t kBurstFrames = 4;
+  sides_[kA].framesToDrop = kBurstFrames;
+  ctx_.schedule(kSerialization / 2u, [&] {
+    port0Live = false;
+    sides_[kA].transport->onEgressPortStateChanged(nullptr);
+  });
+
+  Message& receive = makeMessage(kB, kBurstFrames * kOneFrameBytes);
+  Message& send = makeMessage(kA, kBurstFrames * kOneFrameBytes);
+  socketOf(kB).recv(&receive);
+  socketOf(kA).send(&send);
+  scheduler_.runUntil(Time::fromUs(500));
+
+  ASSERT_EQ(sides_[kA].framesToDrop, 0u)
+      << "precondition: all " << kBurstFrames
+      << " initial encoded frames were dropped at the port";
+  EXPECT_GE(sides_[kA].encodedSent, 2 * kBurstFrames)
+      << "A must transmit the initial burst and retry every dropped encoded "
+         "frame";
+  ASSERT_EQ(sides_[kA].ackedAt.size(), 1u)
+      << "every dropped BYTES-mode data frame must be retried on port 1 so the "
+         "send completes without waiting for the 10 ms RTO";
+  EXPECT_EQ(sides_[kA].acked[0], &send) << "the completion names the SEND";
+  EXPECT_EQ(*statsOf(kA).timeoutRetransmissions(), 0u)
+      << "the send must complete through local-drop replay before any RTO "
+         "expires";
+}
+
 } // namespace packsim::lsmr

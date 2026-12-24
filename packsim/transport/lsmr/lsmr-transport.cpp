@@ -413,7 +413,9 @@ LsmrTransport::LsmrTransport(
       sendMapping_(anonymousMapping(*config.adaptor()->maxMessageBytes())),
       receiveMapping_(anonymousMapping(*config.adaptor()->maxMessageBytes())) {}
 
-LsmrTransport::~LsmrTransport() = default;
+LsmrTransport::~LsmrTransport() {
+  localDropReplayEvent_.cancel();
+}
 
 void LsmrTransport::onTopologyBuilt() {
   if (runFlags_ != nullptr) {
@@ -693,8 +695,19 @@ bool LsmrTransport::onPacketRcvd(
 }
 
 void LsmrTransport::onPacketDropped(const PacketPtr& pkt) {
-  if (pkt->pktType == PacketType::LSMR_FRAME) {
-    builtHost().onFrameLeftOutputQueue(pkt.as<LsmrFramePacket>()->outputQueue);
+  if (pkt->pktType != PacketType::LSMR_FRAME) {
+    return;
+  }
+  const auto* const framePkt = pkt.as<LsmrFramePacket>();
+  builtHost().onFrameLeftOutputQueue(framePkt->outputQueue);
+  if (framePkt->dataIdentity.has_value() &&
+      framePkt->egressNicPort.has_value() && isEgressPortLiveFn_ &&
+      !isEgressPortLiveFn_(*framePkt->egressNicPort)) {
+    pendingLocalDrops_.emplace_back(
+        framePkt->dataIdentity->lsmrQpNum,
+        framePkt->dataIdentity->flowId,
+        framePkt->dataIdentity->fsn);
+    scheduleLocalDropReplayIfLive();
   }
 }
 
@@ -715,7 +728,33 @@ void LsmrTransport::updateActivePortSet() {
       activePortSet |= static_cast<uint16_t>(1u << index);
     }
   }
-  host_->setActivePortSet(activePortSet);
+  activePortSet_ = activePortSet;
+  host_->setActivePortSet(activePortSet_);
+  scheduleLocalDropReplayIfLive();
+}
+
+void LsmrTransport::scheduleLocalDropReplayIfLive() {
+  if (activePortSet_ == 0 || pendingLocalDrops_.empty() ||
+      localDropReplayEvent_.isActive()) {
+    return;
+  }
+  // Defer by 0 ns so replay runs after EthernetPort::setChannelState(DOWN)
+  // finishes draining the port queue rather than re-entering mid-drain.
+  localDropReplayEvent_ =
+      simCtx_->schedule(Time::fromNs(0), [this] { replayPendingLocalDrops(); });
+}
+
+void LsmrTransport::replayPendingLocalDrops() {
+  // Clear the handle before invoking lsmr so any drop recorded during the
+  // callback can schedule a follow-up event.
+  localDropReplayEvent_ = {};
+  // Every local port may have gone down since the replay was scheduled.
+  if (activePortSet_ == 0) {
+    return;
+  }
+  std::vector<LsmrHost::LocalEgressDrop> drops;
+  drops.swap(pendingLocalDrops_);
+  host_->onLocalEgressDrops(drops);
 }
 
 void LsmrTransport::addAvailableNicPort(uint16_t egressNicPort) {
@@ -762,6 +801,7 @@ bool LsmrTransport::verifyComplete() {
 
 void LsmrTransport::sendFrame(LsmrFrame frame) {
   libsoftmetaroce::BaseHeader& base = frame.packet->getBaseHeader();
+  const uint32_t lsmrQpNum = base.getSrcQp() & libsoftmetaroce::kQpIdMask;
   const LsmrQp& qp = qpOfLsmrNumber(base.getSrcQp());
   base.setSrcQp(withQpId(base.getSrcQp(), qp.getLocalQPN()));
   const libsoftmetaroce::DataPacket* const dataFrame =
@@ -817,6 +857,13 @@ void LsmrTransport::sendFrame(LsmrFrame frame) {
   framePkt->setDscpFromCos(
       isData ? *nicConfig_->dataCos() : *nicConfig_->ackCos());
   framePkt->hopLimit = frame.hopLimit;
+  if (dataFrame != nullptr) {
+    framePkt->dataIdentity = LsmrFramePacket::DataFrameIdentity{
+        .lsmrQpNum = lsmrQpNum,
+        .flowId = base.getFlowId(),
+        .fsn = dataFrame->getDataHeader().getFsn(),
+    };
+  }
   if (packetMode_ == packsim::thrift::LsmrPacketMode::BYTES) {
     framePkt->encoded = encode(*frame.packet);
   } else {

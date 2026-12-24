@@ -321,6 +321,11 @@ class LsmrTransport final : public Transport {
   [[nodiscard]] uint64_t nicRateBps() const;
   // Bit i describes nicPorts()[i], matching the host's GID table.
   void updateActivePortSet();
+  // Schedules a 0 ns deferred replay when local drops are queued and at least
+  // one local egress port is live.
+  void scheduleLocalDropReplayIfLive();
+  // Hands queued local egress drops to the lsmr host after port drain unwinds.
+  void replayPendingLocalDrops();
   void sendFrame(LsmrFrame frame);
   void onCompletion(const ibv_wc& completion);
   void deliver(
@@ -375,6 +380,13 @@ class LsmrTransport final : public Transport {
   std::set<uint16_t> availableNicPorts_;
   // Whether each local egress NIC port currently has its link up, if supplied.
   IsEgressPortLiveFn isEgressPortLiveFn_;
+  // Most recently pushed local active-port bitmask.
+  uint16_t activePortSet_{0};
+  // Local egress drops queued while draining a down port or waiting for a port
+  // to come back up.
+  std::vector<LsmrHost::LocalEgressDrop> pendingLocalDrops_;
+  // Coalesced 0 ns replay event for pendingLocalDrops_.
+  Scheduler::EventHandle localDropReplayEvent_;
   // Keyed by the 24-bit queue pair number lsmr assigned; never iterated.
   folly::F14FastMap<uint32_t, LsmrQp*> qpByLsmrNumber_;
   packsim::thrift::LsmrTransportStats stats_;

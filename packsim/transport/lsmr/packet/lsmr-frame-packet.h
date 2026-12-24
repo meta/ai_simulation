@@ -43,6 +43,17 @@ namespace packsim::lsmr {
  *      // The receiving transport moves the frame out again.
  */
 struct LsmrFramePacket : public UdpPacket {
+  // Identifies a transmitted data frame so lsmr can retry a dropped frame in
+  // both OBJECT and BYTES modes without decoding.
+  struct DataFrameIdentity {
+    // The 24-bit lsmr local QP number.
+    uint32_t lsmrQpNum{0};
+    // The MetaRoCE flow id.
+    uint16_t flowId{0};
+    // The flow sequence number.
+    uint16_t fsn{0};
+  };
+
   LsmrFramePacket() : UdpPacket(PacketType::LSMR_FRAME, 0) {}
 
   void reset() override {
@@ -52,6 +63,7 @@ struct LsmrFramePacket : public UdpPacket {
     egressNicPort.reset();
     dstNicPort.reset();
     outputQueue = 0;
+    dataIdentity.reset();
   }
 
   [[nodiscard]] std::optional<uint16_t> chosenEgressNicPort()
@@ -79,6 +91,9 @@ struct LsmrFramePacket : public UdpPacket {
   // Output queue class charged for this frame (0 for data, 1 for ACK),
   // preserved across encoding.
   uint8_t outputQueue{0};
+  // Set for outgoing data frames so lsmr can retry a frame dropped on a down
+  // egress port on a live port.
+  std::optional<DataFrameIdentity> dataIdentity;
 };
 
 } // namespace packsim::lsmr

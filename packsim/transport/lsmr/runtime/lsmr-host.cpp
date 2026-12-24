@@ -91,6 +91,12 @@ LsmrHost::LsmrHost(
   outputQueues_[kAckOutputQueue].limit = queueConfig.ackLimit;
   SimClockSource::install();
   const SimClockSource::Scope scope(ctx_);
+  // The caller reports readiness by address order, including when an AV uses
+  // only a subset of the host's GIDs.
+  std::vector<std::optional<uint8_t>> localApsBitsByGid(gidEntries_.size());
+  for (size_t index = 0; index < localApsBitsByGid.size(); ++index) {
+    localApsBitsByGid[index] = static_cast<uint8_t>(index);
+  }
   verbs_ = std::make_unique<libsoftmetaroce::MetaRoceVerbs>(
       libsoftmetaroce::VerbsRuntime{
           .timer = &timer_,
@@ -101,6 +107,7 @@ LsmrHost::LsmrHost(
                     std::chrono::nanoseconds(ctx.now().getNs()));
               },
           .gidTable = gidEntries_,
+          .localApsBitsByGid = std::move(localApsBitsByGid),
           .socketMaker =
               [this](folly::EventBase* /* evb */) { return makeLsmrSocket(); },
           .receiveLoops = libsoftmetaroce::ReceiveLoops::OMIT,
@@ -338,6 +345,17 @@ void LsmrHost::putOnWire(LsmrFrame frame) noexcept {
 void LsmrHost::setActivePortSet(uint16_t activePortSet) {
   runLsmr([activePortSet](libsoftmetaroce::MetaRoceVerbs& verbs) {
     verbs.setActivePortSet(activePortSet);
+  });
+}
+
+void LsmrHost::onLocalEgressDrops(std::span<const LocalEgressDrop> drops) {
+  if (drops.empty()) {
+    return;
+  }
+  runLsmr([drops](libsoftmetaroce::MetaRoceVerbs& verbs) {
+    for (const LocalEgressDrop& drop : drops) {
+      verbs.onLocalEgressDrop(drop.localQpNum, drop.flowId, drop.fsn);
+    }
   });
 }
 
