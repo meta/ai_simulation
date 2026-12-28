@@ -56,6 +56,7 @@
 #include "packsim/kernel/random.h"
 // @oss-disable
 // @oss-disable
+// @oss-disable
 #include "packsim/switch/fb-switch.h"
 #include "packsim/topology/flex-topology.h"
 #include "packsim/transport/transport.h"
@@ -792,7 +793,7 @@ std::string PackSimSimulation::profileTraceStem() const {
   // @oss-disable
     // @oss-disable
         // @oss-disable
-      // @oss-disable
+    // @oss-disable
       // @oss-disable
           // @oss-disable
           // @oss-disable

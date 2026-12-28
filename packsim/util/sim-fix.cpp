@@ -153,6 +153,7 @@ railConfigForWorkload(const Workload& w) {
     // @oss-disable
     // @oss-disable
     // @oss-disable
+    // @oss-disable
     case WorkloadSpecificConfig::Type::compute:
     case WorkloadSpecificConfig::Type::dataflow:
       break;
@@ -1476,6 +1477,7 @@ std::vector<Workload> fixOneWorkload(Workload& w, Random& random) {
     // @oss-disable
     // @oss-disable
     // @oss-disable
+    // @oss-disable
     case WorkloadSpecificConfig::Type::compute:
       break;
   }
@@ -1537,11 +1539,9 @@ void buildQPNMap(std::vector<packsim::workload::thrift::Workload>& workloads) {
       throw std::runtime_error("WorkloadID mismatch");
     }
     // @oss-disable
-            // @oss-disable
-            // @oss-disable
+    // @oss-disable
         // @oss-disable
-            // @oss-disable
-            // @oss-disable
+        // @oss-disable
       // @oss-disable
       // @oss-disable
     // @oss-disable
