@@ -494,6 +494,7 @@ union WorkloadSpecificConfig {
   // @oss-disable
   // @oss-disable
   // @oss-disable
+  // @oss-disable
 }
 
 struct QPNPair {
